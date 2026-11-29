@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,6 +63,7 @@ from app.agent.graphs.regenerate import graph as regenerate_graph
 from app.agent.guards import ContentRejectedError, TurnCanceledSignal, TurnDeadline
 from app.agent.nodes.synthesis import SynthesisError, SynthesisFallback
 from app.agent.safety import SafetyConfig, detect_pii, load_safety_config, sanitize
+from app.agent.state import QueryType
 from app.agent.tools.registry import SearchChainUnavailable, ToolRegistry, get_tools_registry
 from app.agent.tools.url_reader import _neutralize_content
 from app.config_center import AssetSnapshot, get_asset_center
@@ -986,6 +987,21 @@ def _clamp_source_item(item: Mapping[str, Any], *, face: str) -> dict[str, Any]:
     return out
 
 
+# ---- turns.query_type 落库值域（0015 迁移 / data-model §1.3 v1.24）----
+#: 八值枚举唯一事实源=app.agent.state.QueryType（与节点 fast_rewrite.QueryType
+#: 双源锁死）；本集合只做落库前比对，不从字面重复枚举。
+_QUERY_TYPE_VALUES: frozenset[str] = frozenset(get_args(QueryType))
+
+
+def _query_type_or_none(value: Any) -> str | None:
+    """turns.query_type 落库值：契约八值原样，其它值/非 str 一律 None。
+
+    **不写 "other" 兜底**（v1.24：无效即 null——避免把未知形态伪装成合法题型
+    污染标定分组）；rewrite 前失败轮无该键自然落 null。
+    """
+    return value if isinstance(value, str) and value in _QUERY_TYPE_VALUES else None
+
+
 class ThreadScheduler:
     """同线程并发四策略调度 + TurnRunner 图执行管线（进程内单例，短事务自持）。
 
@@ -1851,9 +1867,15 @@ class ThreadScheduler:
         T 标定〔hitl-OQ-17〕与弹窗率观测）。
 
         - 轮状态零触碰（web 直达轮照常完成/shadow 轮行为现状）——仅插审计行；
-        - gate_payload=None（无阶段 2 恢复面）；expires_at 仍按 hitl.timeout_s 填
-          （列 NOT NULL，审计行请求/过期时刻=落行时刻）；UNIQUE(turn_id) 一轮一行
-          ——门轮纠错第二趟不进门（armed 排除），结构性无重行。
+        - **gate_payload=审计形态**（v1.24）：取 `final_state["kb_gate_audit"]`
+          （门节点装配的 `{schema_version, form:"audit", mode, gate, verdict,
+          subqueries, gate_ms, query_type, noise_floor}`——**为 SSE extra.hitl 判定
+          帧的超集**〔判定帧四键之外增 schema_version/form/mode/noise_floor〕，
+          审计行自含，替代旧硬编码 None）；缺该键（防御形态）回落 None +
+          AgentLog WARN 一次；存量审计行保持 null，不回填；
+        - expires_at 仍按 hitl.timeout_s 填（列 NOT NULL，审计行请求/过期时刻=
+          落行时刻）；UNIQUE(turn_id) 一轮一行——门轮纠错第二趟不进门（armed
+          排除），结构性无重行。
         """
         hitl = (
             ctx.spec_payload.get("hitl")
@@ -1867,6 +1889,18 @@ class ThreadScheduler:
         verdict = str(final_state.get("kb_gate_verdict") or "no_hit")
         previews = final_state.get("kb_gate_previews")
         previews = list(previews) if isinstance(previews, list) else []
+        # v1.24 审计形态持久化（门节点装配；审计形态永不进入阶段 2 恢复读取面——
+        # _resume 对 form="audit" 载荷防御失败收口）。缺键或非 Mapping 同族防御：
+        # gate_payload 回落 null + WARN 一次（P3 两形态合一）
+        gate_audit = final_state.get("kb_gate_audit")
+        if not isinstance(gate_audit, Mapping):
+            AgentLog(
+                message=(
+                    f"kb_gate 审计行 gate_payload 非审计形态（{row_status}）——"
+                    "回落 null（防御形态）"
+                ),
+                graph="turn_runner",
+            ).warning()
         try:
             async with self._session_factory() as session:
                 session.add(
@@ -1876,7 +1910,7 @@ class ThreadScheduler:
                         verdict=verdict,
                         hits_summary=final_state.get("kb_gate_subqueries") or [],
                         previews=previews,
-                        gate_payload=None,
+                        gate_payload=gate_audit if isinstance(gate_audit, Mapping) else None,
                         requested_at=now,
                         expires_at=now + timedelta(seconds=timeout_s),
                         responded_at=now,
@@ -2085,7 +2119,13 @@ class ThreadScheduler:
                 )
                 return {"turn_id": turn_id, "status": "failed"}
             payload = dict(approval.gate_payload)
-            if payload.get("schema_version") != GATE_PAYLOAD_SCHEMA_VERSION:
+            # R30 + 审计形态防御（v1.24，终验 P2）：版本不符或 `form="audit"`
+            # （shadow/no_hit 审计行被外部翻 approved 的形态——审计形态永不进恢复
+            # 读取面）同走 _fail_resumed_payload（与脏形状同族口径：不猜、不消费）
+            if (
+                payload.get("schema_version") != GATE_PAYLOAD_SCHEMA_VERSION
+                or payload.get("form") == "audit"
+            ):
                 await self._fail_resumed_payload(
                     turn_id, str(row.thread_id), duration_offset_ms=awaiting_ms
                 )
@@ -2689,6 +2729,7 @@ class ThreadScheduler:
         stages: list[dict[str, Any]] | None = None,
         degraded_reason: str | None = None,
         rewritten_queries: list[str] | None = None,
+        query_type: str | None = None,
         merge_stages: bool = False,
         preserve_duration: bool = False,
         clear_error: bool = False,
@@ -2761,6 +2802,12 @@ class ThreadScheduler:
                 row.degraded_reason = None
             if rewritten_queries is not None:
                 row.rewritten_queries = rewritten_queries
+            # 0015（v1.24 落痕）：题型随终态写入；None=不写（无 final_state 的收尾面
+            # ——直接落库的取消/R30 收口/regenerate 失败等——保持列现值：首跑取消轮
+            # 列值从未写过恒 null，regenerate 二次终态不得把首跑题型覆写为 NULL；
+            # 有 final_state 的收尾面（completed/degraded/failed/兜底）显式传值）
+            if query_type is not None:
+                row.query_type = query_type
             await session.commit()
             return now, int(row.duration_ms or 0)
 
@@ -2909,7 +2956,13 @@ class ThreadScheduler:
 
     # ---- 终态收尾（不变式：先落 turns 再 publish done）----
 
-    async def _finish_completed(self, ctx: _RunContext, final_state: dict[str, Any]) -> None:
+    async def _finish_completed(
+        self,
+        ctx: _RunContext,
+        final_state: dict[str, Any],
+        *,
+        query_type: str | None = None,
+    ) -> None:
         answer_md = final_state.get("answer_md")
         # deep 熔断降级分流（M2 批次 1，api.md §7.2 degraded_reason 枚举）：deep 成功
         # 收束读 DeepState.degraded_reason——guards 触发（timeout|budget）→
@@ -2955,6 +3008,14 @@ class ThreadScheduler:
             else None
         )
         persisted_answer = answer_md if isinstance(answer_md, str) else None
+        # 0015（v1.24 落痕）：题型落库值——state 八值枚举内原样，其余/非 str 落
+        # null（不写 "other" 兜底）；rewrite 前失败轮无该键自然 None。恢复轮
+        # （阶段 2 跳过 rewrite）调用方经 query_type 参数注入载荷值（终验 P1）
+        persisted_query_type = (
+            query_type
+            if query_type is not None
+            else _query_type_or_none(final_state.get("query_type"))
+        )
         # 轮级 usage 累计（M2 批次 1 方案 A，fast/deep 通用）：collector 在 astream
         # 运行期随 callbacks 累计（on_llm_end），done 时刻原子可得（探针 §3 方案 A
         # 「done.usage 同轮同事务原子携带」）；零用量轮（桩流）→ {} 旧形态。
@@ -2980,6 +3041,7 @@ class ThreadScheduler:
             stages=ctx.stages,
             degraded_reason=degraded_reason,
             rewritten_queries=rewritten,
+            query_type=persisted_query_type,
             # regenerate 口径（§2.12 v1.19）：stages 追加、duration_ms 不覆写、
             # 成功后清旧 error/degraded_reason（旧值属上一轮失败留痕）
             merge_stages=ctx.regenerate or ctx.resumed,
@@ -3145,6 +3207,7 @@ class ThreadScheduler:
         stages: list[dict[str, Any]] | None = None,
         merge_stages: bool = False,
         duration_offset_ms: int = 0,
+        query_type: str | None = None,
     ) -> None:
         """canceled 收尾：queued 轮立即出队（user）与运行中轮节点边界收尾（superseded/
         rolled_back/user）共用；保留已产出（sources 已随事件即时落库）。
@@ -3153,6 +3216,8 @@ class ThreadScheduler:
         （§2.12「regenerate 期间可取消」——时间线不因取消丢失历史），duration_ms
         不覆写。`duration_offset_ms`（评审 medium#2/F2）：带审批轮的 canceled 终态
         同样扣除 awaiting 时长（api.md §2.5 扣除口径不限 completed）。
+        `query_type`（终验 P2）：流中取消（rewrite/planner 已完成）由调用方传入；
+        无 state 的取消路径（queued/awaiting/regenerate）缺省 None=不改列值。
         """
         ctx_like = _RunContext(turn_id=turn_id, thread_id=thread_id)
         outcome = await self._persist_terminal(
@@ -3163,6 +3228,7 @@ class ThreadScheduler:
             merge_stages=merge_stages,
             preserve_duration=merge_stages,
             duration_offset_ms=duration_offset_ms,
+            query_type=query_type,
         )
         if outcome is None:
             return  # 终态竞态落败（图收尾已完成）：跳过 done 发布，防双终态
@@ -3182,7 +3248,11 @@ class ThreadScheduler:
         )
 
     async def _finish_synthesis_fallback(
-        self, ctx: _RunContext, fallback: SynthesisFallback
+        self,
+        ctx: _RunContext,
+        fallback: SynthesisFallback,
+        *,
+        query_type: str | None = None,
     ) -> None:
         """synthesis 兜底收束（v1.59 增量 A，api.md §7.4 兜底收束形态）。
 
@@ -3204,6 +3274,8 @@ class ThreadScheduler:
           终局失败类别 / 物理尝试次数 / partial 字符数 / digest 来源条数）。
         - followups 不触发（`should_generate_followups` 仅 status=completed——degraded 轮
           不产增强面，沿既有口径）。
+        - `query_type`（v1.24 落痕）：有 final_state 的收尾面传入（_query_type_or_none
+          过滤后的题型）；regenerate/组装段异常形态缺省 None → 不改列值。
         """
         kind = fallback.kind
         AgentLog(
@@ -3229,6 +3301,7 @@ class ThreadScheduler:
             usage=usage,
             # 评审 medium#2/F2：兜底收束 degraded 终态同样扣除 awaiting 时长
             duration_offset_ms=ctx.awaiting_ms,
+            query_type=query_type,
         )
         if outcome is None:
             return  # 终态竞态落败：winner 已发布终态事件，本方零事件退出
@@ -3261,12 +3334,14 @@ class ThreadScheduler:
         exc: Exception | None = None,
         degraded_reason: str | None = None,
         stage_key: str | None = None,
+        query_type: str | None = None,
     ) -> None:
         """部分内容降级收束：error 事件 + turns.status=degraded + done(finish=degraded)。
 
         api.md §7.2 error 收束括注（v1.10 ⑥）：有部分内容（已收集 sources/部分答案）时
         error 后跟 done(finish=degraded)；终态条件落库先行（竞态落败方零事件退出）。
         `stage_key` 透传语义同 _fail_turn（403002 按契约派生，其余维持 None）。
+        `query_type`（v1.24 落痕）：有 final_state 的收尾面传入；None=不改列值。
         """
         AgentLog(message=f"轮次降级收束：{message}", graph="turn_runner").error(exc)
         error_payload: dict[str, Any] = {
@@ -3287,6 +3362,7 @@ class ThreadScheduler:
             # 评审 medium#2/F2：degraded 终态同样扣除 awaiting 时长（计入 P90 抽样
             # 与 degraded 占比——口径失真面）
             duration_offset_ms=ctx.awaiting_ms,
+            query_type=query_type,
         )
         if outcome is None:
             return
@@ -3796,6 +3872,20 @@ class ThreadScheduler:
             )
             return
         final_state: dict[str, Any] = {}
+
+        def _terminal_query_type() -> str | None:
+            """终态落库题型（v1.24；终验 P1 修复）：final_state 优先（首跑 rewrite/
+            planner 产出），恢复轮回落持久化载荷 `gate_payload.query_type`——阶段 2
+            跳过 rewrite/planner，final_state 结构性无该键（initial_state 注入值不
+            进 updates 合并面）。非法/缺失一律 None（_query_type_or_none 同口径）。
+            """
+            value = final_state.get("query_type")
+            if value is None and resume is not None:
+                payload = resume.get("gate_payload")
+                if isinstance(payload, Mapping):
+                    value = payload.get("query_type")
+            return _query_type_or_none(value)
+
         try:
             async with asyncio.timeout(timeout_s):
                 graph_stream = self._graph.astream(
@@ -3892,20 +3982,32 @@ class ThreadScheduler:
         except TimeoutError as exc:
             # 500301：零内容 failed+close；有部分内容（sources 已发布）→ 降级收束（timeout）
             await self._fail_turn(
-                ctx, code="500301", message="轮次执行超时，请稍后重试", exc=exc
+                ctx,
+                code="500301",
+                message="轮次执行超时，请稍后重试",
+                exc=exc,
+                query_type=_terminal_query_type(),
             )
             return
         except SearchChainUnavailable as exc:
             # 全源失败短路（ARCH §4.1 A1 情形 3）：error 事件由 TurnRunner 出（500201）
             await self._fail_turn(
-                ctx, code="500201", message="全部搜索源不可用，请稍后重试", exc=exc
+                ctx,
+                code="500201",
+                message="全部搜索源不可用，请稍后重试",
+                exc=exc,
+                query_type=_terminal_query_type(),
             )
             return
         except SynthesisFallback as exc:
             # 兜底产出收束（v1.59 增量 A）：fused 非空的 synthesis 终局失败（重试耗尽 /
             # 窗闸 / TurnDeadline 放弃 / 不可重试类）——节点已产出 digest/partial 并发
             # stage(write,done,extra.fallback)，此处零 error 事件直接落 degraded（api.md §7.4）。
-            await self._finish_synthesis_fallback(ctx, exc)
+            await self._finish_synthesis_fallback(
+                ctx,
+                exc,
+                query_type=_terminal_query_type(),
+            )
             return
         except SynthesisError as exc:
             # 500101 语义收窄（v1.59）后仅零源轮可达：零内容收束（error 后直接关闭、
@@ -3914,12 +4016,17 @@ class ThreadScheduler:
             # 按「有部分内容」降级收束，保留来源可见性）。
             if ctx.sources_count == 0:
                 await self._fail_turn(
-                    ctx, code="500101", message="综合生成失败，请稍后重试", exc=exc
+                    ctx,
+                    code="500101",
+                    message="综合生成失败，请稍后重试",
+                    exc=exc,
+                    query_type=_terminal_query_type(),
                 )
                 return
             await self._finish_degraded_with_error(
                 ctx, code="500101", message="综合生成失败，请稍后重试", exc=exc,
                 degraded_reason=None,  # 枚举（timeout/budget/source_failure）外不上报
+                query_type=_terminal_query_type(),
             )
             return
         except TurnCanceledSignal as exc:
@@ -3934,6 +4041,8 @@ class ThreadScheduler:
                 # 评审第 2 轮 F2 残余：阶段 2 流内取消（带审批轮最常见取消路径）
                 # 同样扣除 awaiting 时长（api.md §2.5 扣除口径不限 completed）
                 duration_offset_ms=ctx.awaiting_ms,
+                # 终验 P2：流中取消（rewrite/planner 已完成）同样落题型
+                query_type=_terminal_query_type(),
             )
             self._nudge_thread(thread_id)
             return
@@ -3964,10 +4073,17 @@ class ThreadScheduler:
                 message=exc.reply if exc.reply else "内容安全拒绝",
                 exc=exc,
                 stage_key=stage_key,
+                query_type=_terminal_query_type(),
             )
             return
         except Exception as exc:
-            await self._fail_turn(ctx, code="500001", message="内部错误", exc=exc)
+            await self._fail_turn(
+                ctx,
+                code="500001",
+                message="内部错误",
+                exc=exc,
+                query_type=_terminal_query_type(),
+            )
             return
         self._cancel_flags.pop(turn_id, None)  # 防御：清理运行中登记的残留标志
         if cancel_reason is not None:
@@ -3979,6 +4095,8 @@ class ThreadScheduler:
                 stages=ctx.stages,
                 # 评审第 2 轮 F2 残余：事件边界 break 收尾面同样扣除 awaiting 时长
                 duration_offset_ms=ctx.awaiting_ms,
+                # 终验 P2：事件边界取消（rewrite/planner 已完成）同样落题型
+                query_type=_terminal_query_type(),
             )
             self._nudge_thread(thread_id)
             return
@@ -4021,7 +4139,9 @@ class ThreadScheduler:
             await self._persist_gate_audit_row(
                 ctx, final_state, row_status="shadow"
             )
-        await self._finish_completed(ctx, final_state)
+        await self._finish_completed(
+            ctx, final_state, query_type=_terminal_query_type()
+        )
 
     async def _translate_custom(self, ctx: _RunContext, payload: dict[str, Any]) -> None:
         """custom 信号 → SSE 事件（一对一翻译；未知类型告警忽略）。
@@ -4140,6 +4260,7 @@ class ThreadScheduler:
         message: str,
         exc: Exception | None = None,
         stage_key: str | None = None,
+        query_type: str | None = None,
     ) -> None:
         """失败路径（api.md §7.2 v1.10 error 收束两句）：
 
@@ -4150,6 +4271,8 @@ class ThreadScheduler:
         `stage_key`：error 帧定位失败时间线节点（缺省 None 沿既有口径）；403002
         内容安全拒绝按契约派生 rewrite|plan（api.md §7.2/§7.4 v1.23），其余错误码
         不传（时间线节点未必有对应失败点，维持 None 不误导前端时间线）。
+        `query_type`（v1.24 落痕）：有 final_state 的失败面传入（2.5 可读题型——
+        rewrite 后失败轮仍留痕）；装载段失败（final_state 未建）缺省 None=不改列值。
 
         条件落库先行：终态竞态落败（并发取消已收口）→ 不发 error、不 close——
         winner 的 done 已把流收口，失败方零事件退出。
@@ -4167,6 +4290,7 @@ class ThreadScheduler:
                 exc=exc,
                 degraded_reason=degraded_reason,
                 stage_key=stage_key,
+                query_type=query_type,
             )
             return
         AgentLog(message=f"轮次执行失败：{message}", graph="turn_runner").error(exc)
@@ -4182,6 +4306,7 @@ class ThreadScheduler:
             stages=ctx.stages,
             # 评审 medium#2/F2：failed 终态同样扣除 awaiting 时长（口径不限 completed）
             duration_offset_ms=ctx.awaiting_ms,
+            query_type=query_type,
         )
         if outcome is None:
             return

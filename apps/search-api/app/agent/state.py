@@ -81,9 +81,10 @@ class MainState(TypedDict, total=False):
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）——synthesis 用户角色消费
     kb_gate_action: str  # 门节点判定动作：await|web_only|hybrid（route_after_gate 消费）
     kb_gate_verdict: str  # 门判定面：has_hit|no_hit（extra.hitl + turn_approvals 投影源）
-    kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?}]
+    kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?, top1_vector_sim?}]
     kb_gate_previews: list[dict[str, Any]]  # 预览物化 ≤preview_count 条（§7.2 previews 形态）
     kb_gate_payload: dict[str, Any] | None  # 阶段 2 恢复载荷（schema_version+kb_candidates，no_hit 轮 None）
+    kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（shadow/no_hit 行 gate_payload 持久化源——为 extra.hitl 判定帧的超集〔+schema_version/form/mode/noise_floor〕）
     kb_gate_ms: int  # 门段耗时（timing 观测面——extra.hitl.gate_ms 同源）
     time_range: TimeRange
     rewritten_queries: list[str]
@@ -159,6 +160,7 @@ class FastState(TypedDict, total=False):
     kb_gate_subqueries: list[dict[str, Any]]
     kb_gate_previews: list[dict[str, Any]]
     kb_gate_payload: dict[str, Any] | None
+    kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（TurnRunner 审计行 gate_payload 源）
     kb_gate_ms: int
     time_range: TimeRange
     rewritten_queries: list[str]
@@ -206,9 +208,10 @@ class DeepState(TypedDict, total=False):
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）
     kb_gate_action: str  # deep 门节点判定动作：await|web_only|hybrid（deep_route_after_gate 消费）
     kb_gate_verdict: str  # 门判定面：has_hit|no_hit（extra.hitl + turn_approvals 投影源）
-    kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?}]
+    kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?, top1_vector_sim?}]
     kb_gate_previews: list[dict[str, Any]]  # 预览物化 ≤preview_count 条（§7.2 previews 形态）
     kb_gate_payload: dict[str, Any] | None  # 阶段 2 恢复载荷（含 planner 键——R30 兼容扩展）
+    kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（mode="deep"；shadow/no_hit 行 gate_payload 源）
     kb_gate_ms: int  # 门段耗时（timing 观测面——extra.hitl.gate_ms 同源）
     # research/reflect 累积（deepagents 子代理，B4）
     subagent_reports: Annotated[list[dict[str, Any]], add]  # M2 批次 2 reducer 改造：

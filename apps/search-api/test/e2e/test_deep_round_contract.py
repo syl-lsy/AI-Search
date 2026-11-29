@@ -289,13 +289,15 @@ def _assert_deep_skeleton(frames: list[dict]) -> int:
       ARCH §4.3「首个 stage ≤1s」；deep 不发 stage(rewrite)）；
     - 全部 present 段相对序恰为 DEEP_TRUNK 的 present 子集序（read 数据依赖段缺席
       合法——见模块 docstring 判定口径）+ 硬核 {plan,search,reflect,write} 在场；
-    - stage(plan,done).extra.subtopics 数值在场（§7.4 钉死形态）且恰 1 帧；
+    - stage(plan,done) 产出帧（extra.subtopics 为整数过滤——与 B22 门帧区分）
+      extra.subtopics 数值在场（§7.4 钉死形态）且恰 1 帧；门帧 extra.hitl ≤1 帧；
     - stage(search).extra.subagents[] 推进形态：键面恰 {subtopic,status}、status
       值域内、最终帧全终态、条目数==plan 子课题数（子代理按子课题扇出）；
     - sources 全部先于 stage(write,running)、token 流全部始于其后（§7.4 相对序）；
     - stage(write,done) 恰 1 帧且 extra.sections≥1（finalize 唯一收束帧——deep.py
       docstring「write done 帧唯一归属本节点」）；
-    - reflect ≥1 running + done 退出帧（反思回路在场——§7.4 骨架判定同口径）；
+    - reflect done 退出帧必在；running 为条件帧（sufficient 短路轮零 running 合法，
+      在场时须成对——§7.4 典型序列语义）；
     - read 段 present 时 running/done 配对（形态压面）；
     - 末帧 done。
     返回 plan 子课题数（供跨断言复用）。
@@ -315,18 +317,37 @@ def _assert_deep_skeleton(frames: list[dict]) -> int:
     missing_core = set(DEEP_TRUNK_CORE) - set(order)
     assert not missing_core, f"深度骨架硬核缺段：{sorted(missing_core)}（实测序 {order}）"
 
-    # plan done：恰 1 帧 + extra.subtopics 数值在场（§7.4:872 钉死形态）
+    # plan done：planner 产出帧按 extra.subtopics 为 int 过滤（恰 1 帧 +
+    # §7.4:872 钉死形态）。B22 门帧（armed 态）同 stage_key=plan/done 且携带
+    # extra.hitl（无 subtopics）——单独收集，armed 态 0/1 帧不硬钉环境态
     plan_done = [
         f for f in stage_frames
-        if f["data"]["stage_key"] == "plan" and f["data"]["status"] == "done"
+        if f["data"]["stage_key"] == "plan"
+        and f["data"]["status"] == "done"
+        and isinstance((f["data"].get("extra") or {}).get("subtopics"), int)
     ]
-    assert len(plan_done) == 1, f"stage(plan,done) 应恰 1 帧，实测 {len(plan_done)}"
+    assert len(plan_done) == 1, (
+        f"stage(plan,done).extra.subtopics 产出帧应恰 1 帧，实测 {len(plan_done)}"
+    )
     subtopics = (plan_done[0]["data"].get("extra") or {}).get("subtopics")
     assert isinstance(subtopics, int) and subtopics >= 1, (
         f"stage(plan,done).extra.subtopics 应为 ≥1 整数，实测 {subtopics!r}"
     )
+    # B22 判定面帧（extra.hitl）：门 armed 时 0/1 帧（shadow/triggered 同形），
+    # 环境态（hitl 关闭/跳过题型）为 0——不硬钉
+    hitl_frames = [
+        f for f in stage_frames
+        if f["data"]["status"] == "done"
+        and isinstance((f["data"].get("extra") or {}).get("hitl"), dict)
+    ]
+    assert len(hitl_frames) <= 1, (
+        f"stage(*,done).extra.hitl 判定帧应 ≤1，实测 {len(hitl_frames)}"
+    )
 
-    # reflect 回路：≥1 running + done 退出帧（§7.4:875 反思段）
+    # reflect 回路：done 退出帧必在（§7.4:875）；running 为**条件帧**——reflect
+    # 判 sufficient（gaps 空 / 置信度门控全绿 / 失败兜底）直接 done 不进 supplement，
+    # 该轮零 running 属合法形态（api.md §7.4:866「典型序列」语义；M3 退出档 §10
+    # 「reflect 回路 sufficient 短路条件帧」定案同口径——不硬钉环境/LLM 行为态）
     reflect_running = [
         f for f in stage_frames
         if f["data"]["stage_key"] == "reflect" and f["data"]["status"] == "running"
@@ -335,8 +356,23 @@ def _assert_deep_skeleton(frames: list[dict]) -> int:
         f for f in stage_frames
         if f["data"]["stage_key"] == "reflect" and f["data"]["status"] == "done"
     ]
-    assert reflect_running, "无 stage(reflect,running)——反思回路未运行"
     assert reflect_done, "无 stage(reflect,done)——反思回路未收束"
+    if reflect_running:
+        # running 在场时必须与 done 成对（running 先于末 done——§7.4 回路推进序）
+        reflect_seq = [
+            (i, f["data"]["status"])
+            for i, f in enumerate(stage_frames)
+            if f["data"]["stage_key"] == "reflect"
+        ]
+        first_running_position = next(
+            pos for pos, (_, status) in enumerate(reflect_seq) if status == "running"
+        )
+        last_done_position = max(
+            pos for pos, (_, status) in enumerate(reflect_seq) if status == "done"
+        )
+        assert first_running_position < last_done_position, (
+            "stage(reflect,running) 应先于 reflect done 退出帧"
+        )
 
     # read 段（数据依赖）：present 时 running/done 配对在位
     read_running = [
@@ -611,9 +647,35 @@ def test_e2e_deep_zh_research_full_contract(deep_round):
     _assert_report_structure(answer_md)
     _assert_citations_align(answer_md, detail["sources"])  # [n]↔sources 双向（含零悬空）
 
-    # §2.5 stages[] REST 镜像（timing 落库面）：骨架段在场 + extra 契约键透传
+    # §2.5 stages[] REST 镜像（timing 落库面 = _absorb_stage 配对聚合：running 开档 →
+    # done·failed 合档）。恒配对段=plan/write（planner/finalize 必发成对帧）；
+    # search/reflect 为**条件配对段**——deep 的 `search done` 仅 supplement 发、
+    # `reflect running` 仅回路续发（sufficient 短路轮零配对，M3 退出档 §10 定案
+    # 同口径）→ 不硬钉环境/LLM 行为态，但 SSE 面已成对时 REST 镜像必须透传
     rest_keys = {s["stage_key"] for s in detail["stages"]}
-    assert set(DEEP_TRUNK_CORE) <= rest_keys, f"§2.5 stages 缺骨架段：{sorted(rest_keys)}"
+    assert {"plan", "write"} <= rest_keys, f"§2.5 stages 缺恒配对骨架段：{sorted(rest_keys)}"
+    assert rest_keys <= set(DEEP_TRUNK), (
+        f"§2.5 stages 含契约外段：{sorted(rest_keys - set(DEEP_TRUNK))}"
+    )
+    sse_paired = {
+        key
+        for key in DEEP_TRUNK
+        if any(
+            f["event"] == "stage"
+            and f["data"]["stage_key"] == key
+            and f["data"]["status"] == "running"
+            for f in frames
+        )
+        and any(
+            f["event"] == "stage"
+            and f["data"]["stage_key"] == key
+            and f["data"]["status"] == "done"
+            for f in frames
+        )
+    }
+    assert sse_paired <= rest_keys, (
+        f"§2.5 stages 未镜像 SSE 已成对段：缺 {sorted(sse_paired - rest_keys)}"
+    )
     rest_plan = next(s for s in detail["stages"] if s["stage_key"] == "plan" and s["status"] == "done")
     assert isinstance(rest_plan.get("extra", {}).get("subtopics"), int), (
         f"§2.5 stages[].extra.subtopics 应透传（§2.5 extra 透传条款）：{rest_plan.get('extra')!r}"

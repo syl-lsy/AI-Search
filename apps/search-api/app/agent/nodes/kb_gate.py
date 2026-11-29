@@ -30,9 +30,10 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
-from typing import Any
+from typing import Any, get_args
 
 import asyncio
+import math
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
@@ -44,6 +45,7 @@ from app.agent.nodes.kb_search import _candidate_from_row
 from app.agent.nodes.merge_dedupe import rrf_fuse_kb
 from app.agent.safety.content_guard import ContentGuardConfig, filter_candidates
 from app.agent.safety.config import load_content_guard_config
+from app.agent.state import QueryType
 from app.core.logger import AgentLog
 from app.db.models.approval import GATE_PAYLOAD_SCHEMA_VERSION
 from app.rag.retrieval import KbRetriever, kb_available, kb_channels_enabled
@@ -232,10 +234,17 @@ async def retrieve_top_k_single_query(
     kept, filter_errors = filter_candidates(candidates, guards, stage="search")
 
     # 向量腿 top1 余弦相似度（retrieval.py vector_search score=1-余弦距离=相似度
-    # 本身；取自原始通道行、先于 RRF——地板向量腿输入）
+    # 本身；取自原始通道行、先于 RRF——地板向量腿输入）。非有限值（NaN/INF）按
+    # 「键可省不伪造」口径丢弃（安全审计 P3：NaN 落 jsonb 会静默丢审计行）
     top1_vector_sim: float | None = None
     if vec_rows:
-        top1_vector_sim = max(float(row.get("score") or 0.0) for row in vec_rows)
+        finite_scores = [
+            score
+            for score in (float(row.get("score") or 0.0) for row in vec_rows)
+            if math.isfinite(score)
+        ]
+        if finite_scores:
+            top1_vector_sim = max(finite_scores)
 
     fused = rrf_fuse_kb(kept, rrf_k=rrf_k, kb_fuse_top_k=kb_fuse_top_k, weights=weights)
 
@@ -259,12 +268,18 @@ async def retrieve_top_k_single_query(
         query, documents, model_alias=rerank_alias, timeout_s=rerank_timeout_s
     )
 
-    non_null = [float(s) for s in scores if s is not None]
+    # 非有限 rerank 分（NaN/INF）不参与 top1 聚合（键可省口径；NaN 落 jsonb 会
+    # 静默丢审计行——安全审计 P3）；预览排序剔除非有限分（同源口径）
+    non_null = [
+        score
+        for score in (float(s) for s in scores if s is not None)
+        if math.isfinite(score)
+    ]
     top1_rerank: float | None = max(non_null) if non_null else None
     scored_preview = [
         dict(item, rerank_score=float(s))
         for item, s in zip(subset, scores)
-        if s is not None
+        if s is not None and math.isfinite(float(s))
     ]
     # rerank 分降序（None 分已剥除——预览序只用有分条目；同分稳定保 RRF 原序）
     scored_preview.sort(key=lambda item: item["rerank_score"], reverse=True)
@@ -495,6 +510,58 @@ def _gate_error(code: str, detail: dict[str, Any]) -> dict[str, Any]:
     return {"code": code, "detail": detail}
 
 
+#: 落痕题型白名单=state.QueryType 八值（与 TurnRunner turns.query_type 落库面同源
+#: 判定；本模块不 import services——依赖方向 agent → 无上层，白名单各自从
+#: state.QueryType 取 args，双面同源常量）
+_QUERY_TYPE_VALUES: frozenset[str] = frozenset(get_args(QueryType))
+
+
+def _audit_query_type(value: Any) -> str | None:
+    """审计快照题型：契约八值原样，其它值/非 str 一律 None（与 turns 侧
+    `_query_type_or_none` 同口径——不写 "other" 兜底，避免污染标定分组）。"""
+    return value if isinstance(value, str) and value in _QUERY_TYPE_VALUES else None
+
+
+def _audit_payload(
+    *,
+    mode: str,
+    gate: str,
+    verdict: str,
+    subqueries: list[dict[str, Any]],
+    gate_ms: int,
+    query_type: str | None,
+    noise_floor: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """审计形态 gate_payload（data-model §1.20 v1.24；shadow / no_hit 行专用）。
+
+    **为 SSE `extra.hitl` 判定帧的超集**（判定帧四键 gate/verdict/subqueries/
+    gate_ms 之外增 schema_version/form/mode/noise_floor），落库自含（标定脚本不
+    依赖 SSE 帧/turn_events）：`{schema_version, form, mode, gate, verdict,
+    subqueries, gate_ms, query_type, noise_floor}`——`form="audit"` 恒在，与阶段 2
+    恢复形态按键集互斥（恢复形态无 form 键、本形态无
+    kb_candidates/rewritten_queries/planner）。`noise_floor` 为判定时刻实际消费的
+    sanitized 三键快照（`_floor_params` 输出值，非 Nacos 原文——畸形值已回落
+    0.0/false）。`subqueries` 浅拷贝（与 hits_summary 等值但非同一对象——防未来
+    就地修改双向漂移）。纯落痕：verdict/action/事件面零触碰（G3）。
+    """
+    floor_enabled, vector_sim_min, rerank_top1_min = _floor_params(noise_floor)
+    return {
+        "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
+        "form": "audit",
+        "mode": mode,
+        "gate": gate,
+        "verdict": verdict,
+        "subqueries": list(subqueries),
+        "gate_ms": gate_ms,
+        "query_type": query_type,
+        "noise_floor": {
+            "enabled": floor_enabled,
+            "vector_sim_min": vector_sim_min,
+            "rerank_top1_min": rerank_top1_min,
+        },
+    }
+
+
 async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
     """KB 语料条件化审批门节点（api.md §7.4 带审批形态/web 直达形态的图内承载）。
 
@@ -517,7 +584,10 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
     verdict + subqueries + gate_ms——第二帧 done 同 key 多次出现合法 §7.2，SSE/
     turn_events 面携带判定留痕；turns.timing 无 running 开档自然不配对，2.5
     stages[].extra 自 turn_events 重建）；errors[] 诊断条随 errors 通道（均不置
-    degraded）；AgentLog WARN 同步（异常面）。
+    degraded）；AgentLog WARN 同步（异常面）。**v1.24 落痕增量**：state
+    `kb_gate_audit`（审计形态 dict——shadow/no_hit 审计行 gate_payload 持久化源，
+    **为 `extra.hitl` 判定帧的超集**〔+schema_version/form/mode/noise_floor〕）与
+    `hits_summary[].top1_vector_sim?`——纯观测、不参与判定（G3）。
     """
     ensure_not_canceled(config)  # 门在阶段 1 内有协程——节点边界取消感知（plan §9）
     spec = state.get("spec")
@@ -611,6 +681,9 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         entry: dict[str, Any] = {"query_index": index, "top_k_count": result.top_k_count}
         if result.top1_rerank is not None:
             entry["top1_score"] = result.top1_rerank
+        # v1.24 向量腿落痕（纯观测键不参与 verdict；无值省略键——不置 null 不伪造）
+        if result.top1_vector_sim is not None:
+            entry["top1_vector_sim"] = result.top1_vector_sim
         subqueries.append(entry)
     all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
@@ -652,6 +725,17 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         "kb_gate_verdict": verdict,
         "kb_gate_subqueries": subqueries,
         "kb_gate_ms": gate_ms,
+        # v1.24 审计形态（shadow/no_hit 行 gate_payload 持久化源；verdict 聚合后
+        # 方可装配——subqueries 与 hits_summary 同内容（_audit_payload 内浅拷贝））
+        "kb_gate_audit": _audit_payload(
+            mode="fast",
+            gate="shadow" if shadow else "triggered",
+            verdict=verdict,
+            subqueries=subqueries,
+            gate_ms=gate_ms,
+            query_type=_audit_query_type(state.get("query_type")),
+            noise_floor=hitl.get("noise_floor"),
+        ),
     }
     if not all_empty:
         # 预览物化仅 has_hit 形态（no_hit 无预览、shadow 有值留预览供观测——
@@ -752,7 +836,9 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
 
     留痕面：`stage(plan, done).extra.hitl` 判定帧（gate=triggered|shadow + verdict +
     subqueries + gate_ms——同 key 多次出现合法 §7.2；deep 侧 plan 帧归属随批次 4
-    契约增量钉正，api.md §7.4:1723 挂账注）；AgentLog graph="deep"。
+    契约增量钉正，api.md §7.4:1723 挂账注）；AgentLog graph="deep"。**v1.24 落痕
+    增量**：state `kb_gate_audit`（审计形态 dict，mode="deep"）与
+    `hits_summary[].top1_vector_sim?`——纯观测、不参与判定（G3）。
     """
     ensure_not_canceled(config)  # 门在阶段 1 内有协程——节点边界取消感知
     spec = state.get("spec")
@@ -846,6 +932,9 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
         entry: dict[str, Any] = {"query_index": index, "top_k_count": result.top_k_count}
         if result.top1_rerank is not None:
             entry["top1_score"] = result.top1_rerank
+        # v1.24 向量腿落痕（两门同构；无值省略键——不置 null 不伪造）
+        if result.top1_vector_sim is not None:
+            entry["top1_vector_sim"] = result.top1_vector_sim
         subqueries.append(entry)
     all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
@@ -890,6 +979,16 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
         "kb_gate_verdict": verdict,
         "kb_gate_subqueries": subqueries,
         "kb_gate_ms": gate_ms,
+        # v1.24 审计形态（deep 门同构；mode 硬编码本门标识）
+        "kb_gate_audit": _audit_payload(
+            mode="deep",
+            gate="shadow" if shadow else "triggered",
+            verdict=verdict,
+            subqueries=subqueries,
+            gate_ms=gate_ms,
+            query_type=_audit_query_type(state.get("query_type")),
+            noise_floor=hitl.get("noise_floor"),
+        ),
     }
     if not all_empty:
         update["kb_gate_previews"] = _materialize_previews(

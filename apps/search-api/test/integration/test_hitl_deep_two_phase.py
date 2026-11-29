@@ -515,7 +515,12 @@ async def test_deep_no_hit_audit_row(
     approval = _approval(migrated_db)
     assert approval is not None
     assert approval["status"] == "no_hit" and approval["verdict"] == "no_hit"
-    assert approval["gate_payload"] is None
+    # v1.24 审计形态（替代旧 null）：deep 门自含判定帧快照，mode="deep"
+    payload = approval["gate_payload"]
+    assert payload["form"] == "audit"
+    assert payload["mode"] == "deep"
+    assert payload["gate"] == "triggered"
+    assert payload["verdict"] == "no_hit"
     assert recorder.planner_calls == 1 and recorder.research_calls == 1  # research 继续
     events = _events(migrated_db)
     assert not [t for t, _ in events if t == "approval_requested"]  # 零弹窗

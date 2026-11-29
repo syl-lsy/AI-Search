@@ -402,6 +402,9 @@ _FAST_OUTPUT_KEYS = {
     "fused",
     "errors",
     "degraded",
+    # v1.24 落痕批新增产出键（TurnRunner 审计行 gate_payload 源）；历史 kb_gate_*
+    # 键未入本基线集属基线遗留面（本批只收录新键，不在同批扩围）
+    "kb_gate_audit",
 }
 #: DeepState 产出键（M2 批次 1 投影扩展：deep 子图产出 → 主图同名回填不丢失——
 #: planner/research/reflect/writer 产出 + 横切，api.md §7.4 深度序列的状态面）。
@@ -423,6 +426,8 @@ _DEEP_OUTPUT_KEYS = {
     "degraded",
     "degraded_reason",
     "errors",
+    # v1.24 落痕批：deep 门同构产出键（审计行 gate_payload 源，mode="deep"）
+    "kb_gate_audit",
 }
 #: 本批新增的 deep 投影键（普通类型逐键对齐 DeepState）；degraded/subagent_reports
 #: 不在内——degraded 维持普通布尔（两侧同型但批次 3 guards 再定）；subagent_reports

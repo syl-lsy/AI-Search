@@ -1,8 +1,9 @@
 """integration 层：迁移链（0001_m1_core → 0008_m1_turn_scheduler → 0009_m1_turn_followups
 → 0010_m2_turn_feedback → 0011_m2_thread_mgmt → 0012_m2_deep → 0013_m3_kb
-→ 0014_b22_hitl_gate）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0014_b22_hitl_gate → 0015_b22_turn_query_type）真库验证（requires_db；跑在
+.env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0014) + vector 扩展；downgrade
+链路：upgrade head → 断言核心表 + alembic_version=head(0015) + vector 扩展；downgrade
 base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
@@ -77,9 +78,9 @@ CORE_TABLES = (
     "turn_approvals",
 )
 
-#: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate——契约
-#: 逻辑名占位沿 0002/0003 先例，B22 批次 2 落地）
-CHAIN_HEAD = "0014"
+#: 链尾 revision（data-model.md §4 迁移表：0014 b22_hitl_gate → 0015 b22_turn_query_type
+#: ——B22 前置③向量腿落痕批落地，v1.24；契约逻辑名占位沿 0002/0003 先例）
+CHAIN_HEAD = "0015"
 
 
 def _connect(info):
@@ -869,4 +870,94 @@ def test_0014_hitl_gate_upgrade_downgrade_upgrade(alembic, test_db, db_truncate)
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _turn_status_type(cursor) == ("character varying", 24)
         assert _approval_columns(cursor)[0][0] == "id"
+    alembic(["check"])
+
+
+# ---- 0015（B22 前置③向量腿落痕：turns.query_type 增列，v1.24）----
+
+
+def _turn_query_type(cursor) -> list[tuple]:
+    """turns.query_type 列事实（data_type/长度/可空/默认）；information_schema 参数化。"""
+    cursor.execute(
+        "SELECT data_type, character_maximum_length, is_nullable, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = %s AND column_name = %s",
+        ("turns", "query_type"),
+    )
+    return cursor.fetchall()
+
+
+def test_0015_turn_query_type_upgrade_downgrade_upgrade(
+    alembic, test_db, db_truncate
+) -> None:
+    """0015（B22 落痕）三段真库验证（data-model.md §1.3 query_type 行 + §4 0015 行）。
+
+    段 1：0014→0015 增列 query_type varchar(16) nullable 无默认无索引；段 2：
+    downgrade 0015→0014 列消失（可逆）；段 3：再 upgrade head 可重复 + `alembic
+    check` 零漂移（ORM metadata 含 Turn.query_type）。
+    """
+    alembic(["upgrade", "head"])
+    alembic(["downgrade", "0014"])
+
+    # ── 起点：0014 态无 query_type 列 + 造一行存量数据（验证升级不回填）──
+    thread_id = uuid.uuid4()
+    turn_id = uuid.uuid4()
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0014",)]
+        assert _turn_query_type(cursor) == []
+        # 默认用户补种（幂等——迁移链用例不依赖 migrated_db 的补种侧；threads FK）
+        cursor.execute(
+            "INSERT INTO users (id, name) VALUES (%s, %s) "
+            "ON CONFLICT (id) DO NOTHING",
+            (common_settings.default_user_id, common_settings.default_user_name),
+        )
+        cursor.execute(
+            "INSERT INTO threads (id, user_id, title, mode_summary, turn_count) "
+            "VALUES (%s, %s, %s, %s, 1)",
+            (str(thread_id), common_settings.default_user_id, "0015 存量行", "fast"),
+        )
+        cursor.execute(
+            "INSERT INTO turns (id, thread_id, user_id, mode, status, query, "
+            "chat_model_key, model_name) "
+            "VALUES (%s, %s, %s, 'fast', 'completed', 'q', 'qwen', 'chat-standard')",
+            (str(turn_id), str(thread_id), common_settings.default_user_id),
+        )
+        conn.commit()
+
+    # ── 段 1：upgrade 0014→0015 ──
+    alembic(["upgrade", "0015"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0015",)]
+        columns = _turn_query_type(cursor)
+        assert len(columns) == 1
+        data_type, length, nullable, default = columns[0]
+        assert data_type == "character varying" and length == 16
+        assert nullable == "YES"  # nullable 无默认（不回填——存量行 null）
+        assert default is None
+        # 无索引（§1.3：审计/标定按题型分组用，无查询过滤需求不建索引）
+        cursor.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND tablename = %s AND indexdef LIKE %s",
+            ("turns", "%query_type%"),
+        )
+        assert cursor.fetchall() == []
+        # 不回填（§4 0015 行原文）：存量行保持 NULL
+        cursor.execute(
+            "SELECT query_type FROM turns WHERE id = %s", (str(turn_id),)
+        )
+        assert cursor.fetchone() == (None,)
+
+    # ── 段 2：downgrade 0015→0014 列消失（可逆）──
+    alembic(["downgrade", "0014"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0014",)]
+        assert _turn_query_type(cursor) == []
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert len(_turn_query_type(cursor)) == 1
     alembic(["check"])

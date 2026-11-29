@@ -212,6 +212,7 @@ def test_turns_columns():
         "status",
         "query",
         "query_lang",
+        "query_type",
         "rewritten_queries",
         "answer_md",
         "chat_model_key",
@@ -258,6 +259,15 @@ def test_turns_columns():
     query_lang = _col(turns, "query_lang")
     assert isinstance(query_lang.type, String) and query_lang.type.length == 4
     assert query_lang.nullable is True and query_lang.server_default is None
+
+    # query_type：0015（B22 落痕，v1.24）——轮次题型 varchar(16) nullable 无默认
+    # 无索引（§1.3 query_type 行；取值合法性在 service 层收敛为 state.QueryType 八值）
+    query_type = _col(turns, "query_type")
+    assert isinstance(query_type.type, String) and query_type.type.length == 16
+    assert query_type.nullable is True and query_type.server_default is None
+    assert not any(
+        "query_type" in [str(c) for c in index.columns] for index in turns.indexes
+    )
 
     rewritten = _col(turns, "rewritten_queries")
     assert isinstance(rewritten.type, JSONB) and rewritten.nullable is False

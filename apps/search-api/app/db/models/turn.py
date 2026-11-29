@@ -1,9 +1,9 @@
-"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009 增补）。
+"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009/0015 增补）。
 
 0005/0006 的增列（incognito/memory_hits）随对应迁移落地，本文件不得提前包含（护栏
 见 test_db_models.py）；cancel_reason 已随 0008（REQ-042）、followups 已随 0009
-（REQ-046）落地。status/枚举列一律 varchar 无 CHECK（§4 规则：避开 PG enum 变更痛苦；
-取值校验在 schema 层与 service 层）。
+（REQ-046）、query_type 已随 0015（B22 落痕，v1.24）落地。status/枚举列一律 varchar
+无 CHECK（§4 规则：避开 PG enum 变更痛苦；取值校验在 schema 层与 service 层）。
 """
 import uuid
 from datetime import datetime
@@ -49,6 +49,10 @@ class Turn(Base):
     status: Mapped[str] = mapped_column(String(24), server_default="pending")
     query: Mapped[str] = mapped_column(Text)  # 原始问题（≤2000 字符，api 层校验）
     query_lang: Mapped[str | None] = mapped_column(String(4))  # zh|en（TurnRunner 注入）
+    # 0015_b22_turn_query_type 增列（§1.3 v1.24，B22 落痕）：轮次题型 8 值枚举（与
+    # app.agent.state.QueryType 同源）；TurnRunner 终态落库时自 final_state 写入，
+    # rewrite 前失败轮为 null；nullable 无索引无 CHECK（§4 enum-varchar 规则）
+    query_type: Mapped[str | None] = mapped_column(String(16))
     rewritten_queries: Mapped[list[Any]] = mapped_column(JSONB, server_default=text("'[]'"))
     answer_md: Mapped[str | None] = mapped_column(Text)  # 流式增量 UPDATE，终态全量写一次
     chat_model_key: Mapped[str] = mapped_column(String(16))  # qwen|glm|deepseek（M4 视觉轮 vision）
