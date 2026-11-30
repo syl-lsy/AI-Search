@@ -643,3 +643,56 @@ def test_slim_output_schema_shape() -> None:
     assert slim.memory_directive is None
     with pytest.raises(Exception):
         RewriteSlimOutput(queries=[])  # queries min_length=1（与 RewriteOutput 同判）
+
+
+# ---- R-D2 哨兵：shadow 轮 done.extra 键集零变更锁（data-model §1.21 v1.26）----
+
+
+async def test_shadow_done_extra_key_set_frozen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shadow 轮 done.extra 键集锁定 == {strategy, decision_source, decision_shadow}。
+
+    防未来有人顺手把 light 分类字段（query_type / answerable / light_* 等）塞进
+    done.extra——采集器（TurnRunner）依赖该键集与 final_state 配对（light 侧只从
+    final_state 取），extra 增键会破坏「shadow 帧 = decision 观测载荷」的语义边界
+    （方案 §7 末行 unit 哨兵 / R-D2）。缺省 kb_route/correction 不出现（缺省 hybrid /
+    非纠错趟——键可省口径）。
+    """
+    chain = _FakeChain([
+        {
+            "queries": ["light q1"],
+            "query_type": "factoid",
+            "answerable_from_knowledge": False,
+            "search_strategy": "web",
+        }
+    ])
+    _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+    from app.agent.decision_client import DecisionParams
+
+    shadow_params = DecisionParams(
+        alias="decision-model",
+        questions=decision_client.load_questions(),
+        confidence_floor=0.5,
+        timeout_ms=1000,
+        shadow=True,
+    )
+    monkeypatch.setattr(
+        fast_rewrite, "resolve_decision_params", lambda mapping, questions=None: shadow_params
+    )
+
+    _, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+    monkeypatch.setattr(
+        fast_rewrite, "resolve_decision_params", lambda mapping, questions=None: shadow_params
+    )
+    await rewrite({**_STATE}, _config())
+
+    extra = emitted[-1][2]["extra"]
+    assert set(extra.keys()) == {"strategy", "decision_source", "decision_shadow"}
+    # 明确锁死：light 分类字段一律不进 extra（只在 final_state / update 本体）
+    for forbidden in ("query_type", "answerable", "answerable_from_knowledge", "light_query_type"):
+        assert forbidden not in extra

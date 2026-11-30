@@ -2,9 +2,15 @@
 
 周期体（每 24h，代码常量——api.md §4.7 钉注「间隔 24h（代码常量，不入 Nacos）」）：
 - 撞进行中任务（任意 pending/running）→ 本轮跳过不建行（G7）；
+- **多空间遍历**（2026-11-30 用户裁决，D11）：逐空间 walk+判定（每空间 walk 一次
+  供所有 user 共享）；完整性/空响应/首导三门 per-space（该空间零贡献其余照常）；
+  任一 (user,space) meaningful → 为该 user 建 1 行（单任务多空间）；建行前复查
+  has_active（G7 建行前复查）；建行日志跨空间聚合；
 - diff 零变更且无删除 → 不建行（仅日志）；仅删除（C5 差集非空）也建行
   （trigger=scheduled、建行五数为 0）；
 - 判定侧不重拉内容（content_hash 兜底判据在 worker 执行期精确判定）；
+- 首导不走 scheduled（D3 判定侧锁——用户零本地行空间跳过；执行侧同款锁在
+  worker.process_job trigger 作用域）；
 - 建行后经 worker 单例 enqueue 立即消费（与手动触发同缝——ADR-011 图外组件）。
 
 失败口径：本轮任何异常（网络/凭据）沿注册表语义「本周期放弃、下周期重试」

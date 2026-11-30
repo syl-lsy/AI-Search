@@ -1294,6 +1294,7 @@ class TestDecisionPromptsRules:
         )
         payload["prompts"].pop("fast.decision.timeout_ms", None)
         payload["prompts"].pop("fast.decision.shadow", None)
+        payload["prompts"].pop("fast.decision.shadow_collect", None)
         validate_asset(PROMPTS_DATA_ID, payload)  # 不抛即过
 
     @pytest.mark.parametrize(
@@ -1307,6 +1308,10 @@ class TestDecisionPromptsRules:
             lambda prompts: prompts.update({"fast.decision.timeout_ms": "1000"}),  # 字符串
             lambda prompts: prompts.update({"fast.decision.shadow": "false"}),  # 字符串形态
             lambda prompts: prompts.update({"fast.decision.shadow": 0}),  # 数字形态
+            # v1.53 shadow_collect 严格布尔（字符串 'true' / 数字 1 均拒收）
+            lambda prompts: prompts.update({"fast.decision.shadow_collect": "true"}),
+            lambda prompts: prompts.update({"fast.decision.shadow_collect": 1}),
+            lambda prompts: prompts.update({"fast.decision.shadow_collect": None}),
         ],
     )
     def test_scalar_type_violations_rejected(self, mutate):
@@ -1316,7 +1321,7 @@ class TestDecisionPromptsRules:
             validate_asset(PROMPTS_DATA_ID, payload)
 
     def test_scalar_valid_values_accepted(self):
-        """合法标量值（含边界 1 与 10000）→ 通过。"""
+        """合法标量值（含边界 1 与 10000，shadow_collect 双布尔形态）→ 通过。"""
         payload = _mutated(
             PROMPTS_DATA_ID,
             lambda p: p["prompts"].update(
@@ -1324,6 +1329,7 @@ class TestDecisionPromptsRules:
                     "fast.decision.confidence_floor": 1,
                     "fast.decision.timeout_ms": 10000,
                     "fast.decision.shadow": True,
+                    "fast.decision.shadow_collect": True,
                 }
             ),
         )

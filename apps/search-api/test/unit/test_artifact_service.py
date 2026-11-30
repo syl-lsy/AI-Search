@@ -200,3 +200,132 @@ async def test_export_same_turn_repeat_still_allowed(
     assert len(files) == 1
     assert files[0].read_text(encoding="utf-8") == turn.answer_md
     assert session.flushes == 1
+
+
+# ---- M4 批次 1 段 3：§5.2 产物列表端点 service 面（REQ-024）----
+
+
+def _artifact_row(
+    *,
+    artifact_type: str = "report",
+    thread_id: uuid.UUID | None = None,
+    turn_id: uuid.UUID | None = None,
+    filename: str = "report_20261101_1614.md",
+) -> SimpleNamespace:
+    """最小 artifacts 行假体（列表路径触碰的字段集——data-model §1.9）。"""
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        thread_id=thread_id or uuid.uuid4(),
+        turn_id=turn_id,
+        artifact_type=artifact_type,
+        filename=filename,
+        rel_path=f"threads/x/artifacts/{filename}",
+        size_bytes=18342,
+        content_type="text/markdown",
+        created_at=datetime.now(UTC),
+    )
+
+
+class TestListThreadArtifacts:
+    """§5.2 GET /threads/{thread_id}/artifacts service 面：thread 归属校验 404001
+    （不存在与越权同码不泄漏存在性）、report+code_output 全量、created_at DESC、
+    §5.2 冻结 schema 八键投影 + total、空 items 合法。"""
+
+    @staticmethod
+    def _service(batches: list[list[Any]]) -> tuple[ArtifactService, Any]:
+        session = _ScriptedSession(*batches)
+        return ArtifactService(session), session
+
+    async def test_mixed_types_projected_with_total(self) -> None:
+        thread_uuid = uuid.uuid4()
+        owner = uuid.uuid4()
+        thread_row = SimpleNamespace(id=thread_uuid, user_id=owner)
+        report_row = _artifact_row(
+            artifact_type="report", thread_id=thread_uuid, turn_id=uuid.uuid4(),
+        )
+        code_row = _artifact_row(
+            artifact_type="code_output", thread_id=thread_uuid, turn_id=uuid.uuid4(),
+            filename="artifacts/trend.png",
+        )
+        service, _ = self._service([[thread_row], [report_row, code_row]])
+
+        data = await service.list_thread_artifacts(str(thread_uuid), user_id=str(owner))
+
+        assert data.total == 2
+        assert {item.artifact_type for item in data.items} == {"report", "code_output"}
+        expected_keys = {
+            "artifact_id", "artifact_type", "filename", "size_bytes",
+            "content_type", "turn_id", "created_at", "download_path",
+        }
+        for item in data.items:
+            assert set(item.model_dump()) == expected_keys  # §5.2 冻结 schema 逐键（零多键）
+            assert item.download_path == (
+                f"/api/v1/threads/{thread_uuid}/artifacts/{item.artifact_id}/download"
+            )
+        assert data.items[0].artifact_type == "report"  # 行序保真（DESC 排序归 SQL 层）
+
+    async def test_order_by_created_at_desc_in_statement(self) -> None:
+        """列表语句带 created_at DESC（idx_artifacts_thread 同构——新在前）。"""
+        seen_statements: list[str] = []
+
+        class _StmtCaptureSession(_ScriptedSession):
+            async def scalars(self, statement: Any) -> Any:
+                seen_statements.append(str(statement))
+                return await super().scalars(statement)
+
+        thread_uuid = uuid.uuid4()
+        session = _StmtCaptureSession(
+            [SimpleNamespace(id=thread_uuid, user_id=uuid.uuid4())], []
+        )
+        service = ArtifactService(session)
+        await service.list_thread_artifacts(str(thread_uuid), user_id=str(uuid.uuid4()))
+        assert any("created_at DESC" in stmt for stmt in seen_statements)
+
+    async def test_unknown_or_forbidden_thread_same_404001(self) -> None:
+        """thread 归属校验：不存在与越权同码 404001——不泄漏存在性。"""
+        thread_uuid = uuid.uuid4()
+        service, _ = self._service([[]])  # 第一批（thread 归属查询）空 → 未找到
+        from app.exception import NotFoundException
+
+        with pytest.raises(NotFoundException):
+            await service.list_thread_artifacts(str(thread_uuid), user_id=str(uuid.uuid4()))
+        assert ERROR_MAP[NotFoundException][0] == "404001"
+
+    async def test_turn_id_null_projected_as_none(self) -> None:
+        """turn_id 可空（DDL nullable）→ 投影 None（§5.2 例形态含 turn_id 键，null 合法）。"""
+        thread_uuid = uuid.uuid4()
+        thread_row = SimpleNamespace(id=thread_uuid, user_id=uuid.uuid4())
+        orphan_row = _artifact_row(artifact_type="code_output", thread_id=thread_uuid, turn_id=None)
+        service, _ = self._service([[thread_row], [orphan_row]])
+        data = await service.list_thread_artifacts(str(thread_uuid), user_id=str(uuid.uuid4()))
+        assert data.items[0].turn_id is None
+
+    async def test_empty_items_legal(self) -> None:
+        """零产物线程 → total=0/items=[]（前端不渲染区块——A11 第二 GWT 语义）。"""
+        thread_uuid = uuid.uuid4()
+        service, _ = self._service([[SimpleNamespace(id=thread_uuid, user_id=uuid.uuid4())], []])
+        data = await service.list_thread_artifacts(str(thread_uuid), user_id=str(uuid.uuid4()))
+        assert data.total == 0 and data.items == []
+
+
+# ---- 只读约束路由表快照（沿 test_api_kb.py 路由枚举范式）----
+
+
+def test_artifacts_routes_are_read_only() -> None:
+    """/artifacts 路径下无 POST/PUT/PATCH/DELETE（REQ-024「对前端只读：可浏览、
+    可下载，不可上传/改名/删除」——路由表结构哨兵）。"""
+    from app.main import app
+
+    methods: dict[str, set[str]] = {}
+    for route in app.routes:
+        if hasattr(route, "methods") and hasattr(route, "path"):
+            methods.setdefault(route.path, set()).update(route.methods)  # type: ignore[attr-defined]
+    list_path = "/api/v1/threads/{thread_id}/artifacts"
+    download_path = "/api/v1/threads/{thread_id}/artifacts/{artifact_id}/download"
+    assert list_path in methods and download_path in methods
+    assert "GET" in methods[list_path]
+    assert "GET" in methods[download_path]
+    for path in (list_path, download_path):
+        for banned in ("POST", "PUT", "PATCH", "DELETE"):
+            assert banned not in methods[path], f"{path} 不得暴露 {banned}"

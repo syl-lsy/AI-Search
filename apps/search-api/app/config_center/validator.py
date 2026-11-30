@@ -147,12 +147,16 @@ DECISION_QUESTIONS_KEY = "fast.decision.questions_json"
 DECISION_CONFIDENCE_FLOOR_KEY = "fast.decision.confidence_floor"
 DECISION_TIMEOUT_MS_KEY = "fast.decision.timeout_ms"
 DECISION_SHADOW_KEY = "fast.decision.shadow"
+#: v1.53 分歧样本采集开关（严格布尔缺省 false；与 shadow 解耦——shadow=观测、
+#: shadow_collect=留存，nacos-config §1 v1.53）
+DECISION_SHADOW_COLLECT_KEY = "fast.decision.shadow_collect"
 
 #: 标量键组（类型越界拒收该 dataId——validator 白名单扩容的类型闸面）
 DECISION_SCALAR_KEYS: tuple[str, ...] = (
     DECISION_CONFIDENCE_FLOOR_KEY,
     DECISION_TIMEOUT_MS_KEY,
     DECISION_SHADOW_KEY,
+    DECISION_SHADOW_COLLECT_KEY,
 )
 
 #: SystemOne 方言题型枚举（R19 探针实证——litellm box 等方言上游 400 拒收）
@@ -266,12 +270,13 @@ def _check_decision_scalar(key: str, value: Any) -> None:
 
     - confidence_floor：数值（布尔拒收）且 0 < 值 ≤ 1；
     - timeout_ms：整数（布尔拒收）且 100 ≤ 值 ≤ 10000；
-    - shadow：严格布尔（SafetySpec.enabled 同款——字符串/数字形态拒收，kill switch
-      防 "false" 形态漂移）。
+    - shadow / shadow_collect：严格布尔（SafetySpec.enabled 同款——字符串/数字形态
+      拒收，kill switch 防 "false" 形态漂移）。
     """
-    if key == DECISION_SHADOW_KEY:
+    if key in (DECISION_SHADOW_KEY, DECISION_SHADOW_COLLECT_KEY):
         if not isinstance(value, bool):
-            raise ValueError(f"{key}：shadow 须为布尔（JSON true/false，字符串/数字形态拒收）")
+            field = "shadow" if key == DECISION_SHADOW_KEY else "shadow_collect"
+            raise ValueError(f"{key}：{field} 须为布尔（JSON true/false，字符串/数字形态拒收）")
         return
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{key}：须为数值（布尔/字符串形态拒收）")

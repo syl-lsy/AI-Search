@@ -327,6 +327,46 @@ async def test_walk_tree_subtree_error_does_not_kill_rest() -> None:
 
 
 @pytest.mark.asyncio
+async def test_walk_tree_root_error_flag_on_root_listing_failure() -> None:
+    """根层（parent 为根）列举失败 → root_error 显式置位（多空间工单 D7 原料）：
+    errors 仍留痕（与子树失败同形），root_error 是「整空间不可达」的显式判据——
+    worker 据此区分「空间级失败」（零导入零删除+space_walk_failed 条目）与
+    「子树部分失败」（导入照常、删除门兜住）。反例：仅子层失败不置位。"""
+
+    def list_by_parent_root_fail(request: Any) -> _Resp:
+        parent = getattr(request, "parent_node_token", "") or ""
+        if parent == "":
+            return _Resp(code=131006, msg="permission denied")  # 根层失败
+        return _Resp(code=0, data=_Page([]))
+
+    lister = _RecordingLister({})
+    lister.list = list_by_parent_root_fail  # type: ignore[method-assign]
+    result = await _client(_FakeLark(space_node=lister)).walk_space_tree("sp1")
+    assert result.root_error is True
+    assert result.nodes == []  # 根层失败零节点
+    assert len(result.errors) == 1
+    assert "131006" in result.errors[0]
+
+    # 反例：仅子层失败 → root_error 维持 False（errors 同形留痕、其余分支继续）
+    root = _WikiNode("root", parent="", has_child=True)
+    bad = _WikiNode("bad", parent="root", has_child=True)
+
+    def list_by_parent_child_fail(request: Any) -> _Resp:
+        parent = getattr(request, "parent_node_token", "") or ""
+        if parent == "bad":
+            return _Resp(code=131006, msg="permission denied")
+        got = {"": [_Page([root])], "root": [_Page([bad])]}.get(parent, [])
+        return _Resp(code=0, data=got[0] if got else _Page([]))
+
+    lister2 = _RecordingLister({})
+    lister2.list = list_by_parent_child_fail  # type: ignore[method-assign]
+    result2 = await _client(_FakeLark(space_node=lister2)).walk_space_tree("sp2")
+    assert result2.root_error is False
+    assert [n.node_token for n in result2.nodes] == ["root", "bad"]
+    assert len(result2.errors) == 1
+
+
+@pytest.mark.asyncio
 async def test_walk_tree_cycle_safe_and_node_cap() -> None:
     root = _WikiNode("root", parent="", has_child=True)
     a = _WikiNode("a", parent="root", has_child=True)

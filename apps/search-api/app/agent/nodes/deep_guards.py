@@ -66,6 +66,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 
 from app.agent.guards import ensure_not_canceled
+from app.agent.tools.code_exec import is_code_exec_enabled
 
 __all__ = [
     "DEGRADED_WRITER_ENVELOPE_S",
@@ -161,12 +162,24 @@ async def guards(state: Any, config: RunnableConfig | None = None) -> dict[str, 
 
 
 def route_guards(state: Any) -> str:
-    """guards 条件边路由（M2 批次 4 接线——ARCH §4.2:475-480 两出口；纯 state 函数，
+    """guards 条件边路由（M2 批次 4 两出口 + M4 批次 1 段 2 第三出口 code_exec；
+    ARCH §4.2 mermaid G→CX→WR / api.md §7.4 v1.42 code_exec 形态；纯 state 函数，
     langgraph 路由无 config 参数面）：
-    - "degraded_writer"：degraded_reason 已置（deep 图内结构性仅 timeout|budget 两值
-      ——guards 置位 + reflect._pre_trip 同源；§6.2 双检查点收敛出口）；
-    - "writer"：未 trip（正常轮结构性不可达 degraded_writer）。
+    - "degraded_writer"：degraded_reason 已置（trip 优先级最高——降级报告让位一切
+      后续工作，code_exec 亦不例外）；
+    - "code_exec"：双开关门三条件相与——.env SANDBOX_ENABLED（连接总闸）∧
+      spec.deep.code_exec_enabled（Agent Spec 行为开关热更）∧ state.needs_code_exec
+      （planner 第七字段信号）——任一缺省=False（REQ-023 快速模式永不挂载由 fast 图
+      结构哨兵另锁；本路由 deep 专属）；
+    - "writer"：其余一切（正常轮现状逐字节 G3——缺键/缺 spec 形态与 M2 批次 4
+      两出口行为零差异）。
     取消不经本路由：guards 入口 ensure_not_canceled 先于路由抛 TurnCanceledSignal
     （ADR-010 取消不进降级——done(finish=canceled) 零 error 保留已产出）。"""
     reason = state.get("degraded_reason") if isinstance(state, Mapping) else None
-    return "degraded_writer" if reason is not None else "writer"
+    if reason is not None:
+        return "degraded_writer"
+    if is_code_exec_enabled(state.get("spec") if isinstance(state, Mapping) else None) and (
+        isinstance(state, Mapping) and state.get("needs_code_exec") is True
+    ):
+        return "code_exec"
+    return "writer"

@@ -38,12 +38,14 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
 
 from app.agent.graphs.signals import emit_stage
+from app.agent.nodes.hitl_override import override_scope_of
 from app.agent.nodes.kb_gate import hitl_gate_armed
 from app.agent.nodes.kb_route import resolve_kb_route
 from app.agent.guards import ensure_not_canceled
 from app.agent.safety.content_guard import filter_candidates
 from app.agent.safety.config import load_content_guard_config
 from app.agent.tools.registry import SearchChainUnavailable
+from app.rag.retrieval import kb_available
 
 __all__ = ["WEB_SEARCH_TOP_K", "search_fanout", "web_search"]
 
@@ -51,10 +53,79 @@ __all__ = ["WEB_SEARCH_TOP_K", "search_fanout", "web_search"]
 WEB_SEARCH_TOP_K = 5
 
 
-def search_fanout(state: Any) -> list[Send] | str:
-    """rewrite 出边路由（v1.44 B9③ direct / v1.51 recall / B19 kb_route 三档）。
+def _override_web_sends(state: Any, queries: list[str]) -> list[Send]:
+    """override web Send×N（入参投影与现状 search_fanout web Send 逐键同构）。"""
+    spec = state.get("spec")
+    total = len(queries)
+    return [
+        Send(
+            "web_search",
+            {
+                "query": str(query),
+                "query_lang": state.get("query_lang") or "en",
+                "time_range": state.get("time_range"),
+                "search_query_index": index,
+                "search_query_total": total,
+                "spec": spec,
+            },
+        )
+        for index, query in enumerate(queries)
+    ]
 
-    判定顺序（契约钉死）：① `search_strategy ∈ {direct, recall}` → `"synthesis"`
+
+def _override_kb_sends(state: Any, queries: list[str]) -> list[Send]:
+    """override kb Send×N（入参投影与现状 kb Send 逐键同构——user_id/spec 自携）。"""
+    spec = state.get("spec")
+    total = len(queries)
+    return [
+        Send(
+            "kb_search",
+            {
+                "query": str(query),
+                "search_query_index": index,
+                "search_query_total": total,
+                "user_id": state.get("user_id"),
+                "spec": spec,
+            },
+        )
+        for index, query in enumerate(queries)
+    ]
+
+
+def _override_fanout(state: Any, scope: str) -> list[Send] | str:
+    """override 轮扇出（v1.46 HITL 手动重选——门判定跳过+按范围直跑）。
+
+    Send 入参投影与现状逐键同构（query/query_lang/time_range/search_query_index/
+    search_query_total/spec；kb 侧 user_id——web_search/kb_search 节点读取面不变）；
+    kb_only ∧ KB 不可用（kb_available=false 双通道全关）回落 web Send——errors[] 诊断
+    条（hitl_override_fallback_web，非降级）由 rewrite 节点写（router 无 state 写面）。
+    路由器零信号纪律（signals.py:47）：留痕帧归 rewrite 节点，不在本函数发射。
+    """
+    queries = [str(q) for q in (state.get("rewritten_queries") or [])]
+    if not queries:
+        return "merge_dedupe"  # 防御：空 queries 不悬挂（现状同款）
+    spec = state.get("spec")
+    if scope == "kb_only" and not kb_available(
+        spec if isinstance(spec, Mapping) else None
+    ):
+        scope = "web_only"  # 回落直跑（诊断条归 rewrite 节点）
+    if scope == "web_only":
+        return _override_web_sends(state, queries)
+    if scope == "kb_only":
+        return _override_kb_sends(state, queries)
+    # both：与现状 hybrid 双 Send 同构（web 段在前供给序）
+    return [*_override_web_sends(state, queries), *_override_kb_sends(state, queries)]
+
+
+def search_fanout(state: Any) -> list[Send] | str:
+    """rewrite 出边路由（v1.44 B9③ direct / v1.51 recall / B19 kb_route 三档 /
+    v1.46 HITL 手动重选 override 直跑）。
+
+    判定顺序（契约钉死）：⓪ override 在场 → `_override_fanout` 按范围直跑
+    （**在 B12 recall 判定与 hitl_gate_armed 判定之前分流**——门判定跳过：零门内
+    检索零弹窗零 awaiting，hitl.enabled/shadow 不参与判定；同 query 重问不被 recall
+    归类静默吞检索——B12 陷阱分流，api.md §2.1 v1.46；kb_only∧KB 不可用回落 web）；
+    ① `search_strategy ∈ {direct, recall}` → `"synthesis"`
     （免检索直达——direct 零事实面轮 / recall 回顾整理轮；**先于空 queries 判定**，
     两轮 queries 内容不参与路由）；② 空 queries → `"merge_dedupe"`（不悬挂，既有逻辑）；
     ③ `resolve_kb_route`（B19 kb_route 三档——缺省/非法/纠错第二趟/双通道全关一律
@@ -66,8 +137,12 @@ def search_fanout(state: Any) -> list[Send] | str:
 
     **目标复用**：recall 与 direct 共用 `"synthesis"` 目标（fast 子图条件边目标列表
     零改动语义——B19 目标列表 +`"kb_search"` 为 plan 钉定的第五目标，仍子图内扩展、
-    主图拓扑零改动，ADR-012 子图内扩展）。
+    主图拓扑零改动，ADR-012 子图内扩展）。**G3**：override 缺席=⓪不可达，①②③
+    现状逐字节。
     """
+    scope = override_scope_of(state)
+    if scope is not None:
+        return _override_fanout(state, scope)
     if state.get("search_strategy") in ("direct", "recall"):
         return "synthesis"
     queries = state.get("rewritten_queries") or []

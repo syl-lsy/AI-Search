@@ -521,7 +521,9 @@ def test_planner_output_rejects_navigational_and_illegal_values() -> None:
 def test_planner_output_has_no_fast_only_fields() -> None:
     """deep 零波及 schema 锁面（nacos §1 v1.20/v1.27 钉死）：不声明
     answerable_from_knowledge / search_strategy 字段（B13 增 `safety` 三值字段，
-    缺省 none——与 fast 零波及口径不冲突：safety 为输入安全初判，双节点对称产出）。"""
+    缺省 none——与 fast 零波及口径不冲突：safety 为输入安全初判，双节点对称产出；
+    M4 批次 1 段 2 增 `needs_code_exec` 第七字段缺省 false——nacos §1 v1.51，deep
+    专属信号非 fast 语义，零波及口径不冲突）。"""
     fields = set(deep_planner.PlannerOutput.model_fields)
     assert "answerable_from_knowledge" not in fields
     assert "search_strategy" not in fields
@@ -532,6 +534,7 @@ def test_planner_output_has_no_fast_only_fields() -> None:
         "safety",
         "time_range",
         "memory_directive",
+        "needs_code_exec",
     }
 
 
@@ -834,3 +837,60 @@ async def test_planner_passes_deep_thinking_mode(
     await planner(state, _config())
 
     assert seen.get("thinking") == expected
+
+
+# ---- M4 批次 1 段 2：needs_code_exec 第七字段（REQ-023 规划信号——双形态 fixture 锁）----
+
+
+class TestNeedsCodeExecSignal:
+    """api.md §7.4 v1.42 / nacos-config §1 v1.51：PlannerOutput.needs_code_exec
+    布尔缺省 False——旧模板（六字段）零行为（缺键 pydantic 兜底）、新模板显式
+    true 只作信号（消费=双开关门条件边，本节点不判开关）。"""
+
+    def _output(self, **overrides: Any) -> deep_planner.PlannerOutput:
+        payload = {
+            "subtopics": ["s1"],
+            "outline": [{"section": "a", "intent": "b"}],
+            "query_type": "factoid",
+            **overrides,
+        }
+        return deep_planner.PlannerOutput(**payload)
+
+    def test_default_is_false(self) -> None:
+        """缺字段（旧模板形态）→ pydantic 缺省 False——存量轮逐字节 G3。"""
+        assert self._output().needs_code_exec is False
+
+    def test_explicit_true_parsed(self) -> None:
+        """新模板形态：显式 true 合法解析（信号面）。"""
+        assert self._output(needs_code_exec=True).needs_code_exec is True
+
+    def test_success_update_carries_signal(self) -> None:
+        """_success_update 携带信号键（route_guards 消费面——state 传导）。"""
+        update = deep_planner._success_update(self._output(needs_code_exec=True), 3)
+        assert update["needs_code_exec"] is True
+        update_false = deep_planner._success_update(self._output(), 3)
+        assert update_false["needs_code_exec"] is False
+
+    def test_fallback_update_carries_false(self) -> None:
+        """两兜底路径恒 False（规划失败=保守不执行——direct 从严同款纪律）。"""
+        update = deep_planner._fallback_update("随便聊聊", reason="structured_output_invalid")
+        assert update["needs_code_exec"] is False
+
+    def test_planner_graph_emits_signal(self) -> None:
+        """端到端（LLM 假体）：needs_code_exec=true 输出 → update 携带 true。"""
+        payload = dict(_OK_OUTPUT)
+        payload["needs_code_exec"] = True
+        chain = _FakeChain([payload])
+        model = _FakeModel(chain)
+        original_build = deep_planner.build_chat_model
+        original_emit = deep_planner.emit_stage
+        deep_planner.build_chat_model = lambda alias, **kw: model  # type: ignore[assignment]
+        deep_planner.emit_stage = lambda key, status, **kw: None
+        try:
+            import asyncio
+
+            update = asyncio.run(planner(dict(_STATE), _config()))
+        finally:
+            deep_planner.build_chat_model = original_build
+            deep_planner.emit_stage = original_emit
+        assert update["needs_code_exec"] is True

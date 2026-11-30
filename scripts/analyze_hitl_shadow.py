@@ -172,6 +172,12 @@ def analyze_probe_jsonl(path: Path) -> dict:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    # v1.46 HITL 手动重选：gate=override 行不进分母（判定依据=请求显式携带非 TopK，
+    # api.md §7.2 v1.46——override 轮门未跑、行内 verdict 为空/无意义，弹窗率与地板
+    # 标定分母只收真实门判定行；db 源结构性天然排除——override 轮无 turn_approvals
+    # 行）。存量探针行无 gate 键零剔除（向后兼容批次 0 形态）。
+    override_excluded = sum(1 for r in records if r.get("gate") == "override")
+    records = [r for r in records if r.get("gate") != "override"]
     total = len(records)
     has_hit = sum(1 for r in records if r.get("verdict") == "has_hit")
     rerank_vals = []
@@ -200,6 +206,7 @@ def analyze_probe_jsonl(path: Path) -> dict:
             "gated_rounds": total,
             "has_hit_rounds": has_hit,
             "popup_rate": (has_hit / total) if total else None,
+            "override_excluded": override_excluded,
             "subquery_query_types": query_types,
         },
         "rerank_top1_dist": _dist_summary(rerank_vals),

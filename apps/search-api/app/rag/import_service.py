@@ -3,11 +3,14 @@
 覆盖面：
 - §4.7 建行：进行中（pending/running）判定 → 409007；落象 pending（trigger=manual）；
   connector 合法性与凭据前置在路由层（400001 / 500001）；
+  **多空间（2026-11-30，D1/D4）**：一次触发=一行任务、worker 侧全空间自动遍历
+  （FEISHU_SPACE_ID 已停止消费）——REST 建行面零变化（响应 {job_id,status}、
+  409007 per-user 语义不变）；
 - §4.8 列表：`(user_id, created_at)` 顺查 + created_at DESC（新任务在前）+ 分页转发
   （§0 分页约定：limit 默认 50 上限 200 + offset 默认 0）；
 - §4.9 详情：404001（不存在/越权/非法标识同码——不泄漏存在性）；
 - 投影：五数一一对应 + failure_summary 由 failures 按 category 派生不落列（G4）+
-  列表条目不含 failures（§4.8）。
+  列表条目不含 failures（§4.8）；stats（含 stats.spaces 分解）不进 REST 投影。
 
 分层纪律：DTO 进 DTO 出；service 只 flush 不 commit（事务边界在 get_db；路由层在
 BackgroundTasks 入队前显式 commit——评审 P1 时序钉正同款）；语句全参数绑定。

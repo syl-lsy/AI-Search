@@ -230,3 +230,52 @@ describe('无 previews 降级形态（批次 3 评审 M4：刷新恢复 approved
     w.unmount()
   })
 })
+
+describe('重选入口（v1.46 增，HITL 手动重选——frontend-api §1 AnswerView 行重选入口句）', () => {
+  const entry = () => cw!.find('[data-testid="approval-recall-reselect"]')
+
+  it('approved 轮渲染「重新选择」入口与说明文案（不挂 hasBody——入口在折叠条容器层，不在展开面内）', () => {
+    const w = mountRecall(makeTurn({ approval: { status: 'approved', choice: 'kb_only', decided_by: 'user' }, approvalPreviews: [...approvalPreviewFixtures] }))
+    expect(entry().exists()).toBe(true)
+    expect(entry().element.tagName.toLowerCase()).toBe('button')
+    expect(entry().text()).toContain('重新选择')
+    expect(w.find('[data-testid="approval-recall-reselect-hint"]').text()).toContain('将以此前问题')
+    expect(w.find('[data-testid="approval-recall-reselect-hint"]').text()).toContain('发起新一轮')
+    // 入口不进展开面（body 零按钮纪律不被破坏——回看展开面纯展示约束仍成立）
+    expect(w.find('[data-testid="approval-recall-body"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('非交互退化形态（刷新 previews 空且无 note/等待时长——strip 为 span）：重选入口仍渲染可用且可点击 emit reselect', async () => {
+    const w = mountRecall(makeTurn({ approval: { status: 'approved', choice: 'both', decided_by: 'timeout' } }))
+    expect(strip().element.tagName.toLowerCase()).not.toBe('button') // 退化非交互 strip
+    expect(entry().exists()).toBe(true) // 入口不随 hasBody 退化——重选必须仍可用
+    await entry().trigger('click')
+    await flushPromises()
+    expect(w.emitted('reselect')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('点击入口 emit reselect（AnswerView 承接复用弹窗重选模式——编排归视图层）', async () => {
+    const w = mountRecall(makeTurn({ approval: { status: 'approved', choice: 'web_only', decided_by: 'user' }, approvalPreviews: [...approvalPreviewFixtures] }))
+    await entry().trigger('click')
+    await flushPromises()
+    expect(w.emitted('reselect')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('非 approved 形态不渲染入口（pending/shadow/no_hit/canceled——沿折叠条 approved 唯一可见既有判定，入口不越界）', () => {
+    const w1 = mountRecall(makeTurn({ status: 'awaiting_approval', approval: { status: 'pending', verdict: 'has_hit', expires_at: '2026-11-01T08:14:06Z', previews: [...approvalPreviewFixtures] } }))
+    expect(w1.find('[data-testid="approval-recall-reselect"]').exists()).toBe(false)
+    w1.unmount()
+    const w2 = mountRecall(makeTurn({ approval: { status: 'shadow', verdict: 'has_hit' } }))
+    expect(w2.find('[data-testid="approval-recall-reselect"]').exists()).toBe(false)
+    w2.unmount()
+    const w3 = mountRecall(makeTurn({ approval: { status: 'no_hit', verdict: 'no_hit' } }))
+    expect(w3.find('[data-testid="approval-recall-reselect"]').exists()).toBe(false)
+    w3.unmount()
+    const w4 = mountRecall(makeTurn({ status: 'canceled', cancelReason: 'user', approval: { status: 'approved', choice: 'both', decided_by: 'user' } }))
+    expect(w4.find('[data-testid="approval-recall-reselect"]').exists()).toBe(false)
+    w4.unmount()
+  })
+})

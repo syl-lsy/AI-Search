@@ -322,3 +322,58 @@ def test_reuses_guards_primitives_single_source_of_truth() -> None:
     from app.agent import guards as guards_module
 
     assert deep_guards.ensure_not_canceled is guards_module.ensure_not_canceled
+
+
+# ---- M4 批次 1 段 2：route_guards 第三出口（code_exec）四象限变异锁 ----
+
+
+class TestRouteGuardsCodeExecQuadrants:
+    """api.md §7.4 v1.42 双开关门：SANDBOX_ENABLED ∧ deep.code_exec_enabled ∧
+    needs_code_exec 三者相与才路由 code_exec；degraded_reason 优先级最高（trip
+    恒让位降级报告）；任一缺省=writer（现状逐字节，G3 变异面）。"""
+
+    @staticmethod
+    def _route(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        enabled: bool,
+        spec_on: bool,
+        needed: bool,
+        degraded_reason: str | None = None,
+    ) -> str:
+        from app.core.config import sandbox_settings
+
+        monkeypatch.setattr(sandbox_settings, "enabled", enabled)
+        state: dict[str, Any] = {
+            "spec": {"deep": {"code_exec_enabled": spec_on}},
+            "needs_code_exec": needed,
+        }
+        if degraded_reason is not None:
+            state["degraded_reason"] = degraded_reason
+        return deep_guards.route_guards(state)
+
+    def test_trip_wins_over_code_exec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert (
+            self._route(monkeypatch, enabled=True, spec_on=True, needed=True, degraded_reason="timeout")
+            == "degraded_writer"
+        )
+
+    def test_all_on_routes_code_exec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self._route(monkeypatch, enabled=True, spec_on=True, needed=True) == "code_exec"
+
+    def test_enabled_but_planner_negative_routes_writer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self._route(monkeypatch, enabled=True, spec_on=True, needed=False) == "writer"
+
+    def test_disabled_but_needed_routes_writer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self._route(monkeypatch, enabled=False, spec_on=True, needed=True) == "writer"
+
+    def test_enabled_but_spec_off_routes_writer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self._route(monkeypatch, enabled=True, spec_on=False, needed=True) == "writer"
+
+    def test_missing_keys_routes_writer(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """state 缺 needs_code_exec/spec 缺键（旧路径存量轮形态）→ writer 逐字节。"""
+        from app.core.config import sandbox_settings
+
+        monkeypatch.setattr(sandbox_settings, "enabled", True)
+        assert deep_guards.route_guards({"spec": {}}) == "writer"
+        assert deep_guards.route_guards({}) == "writer"

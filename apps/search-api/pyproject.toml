@@ -75,6 +75,7 @@ dependencies = [
     #    传递依赖 elastic-transport + aiohttp（aiohttp 沿 uv.lock 既有 3.14.5 解析，
     #    lock 后核对未被抬版）。
     "elasticsearch[async]==8.4.1",
+    "opensandbox==1.1.1",
 ]
 
 [build-system]

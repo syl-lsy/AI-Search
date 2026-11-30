@@ -35,6 +35,7 @@ w_bm25/61+w_vec/61=1/61≈0.0164，0.05 不可达会致门控/纠错恒触发）
 from collections.abc import Mapping
 from typing import Any
 
+from app.agent.nodes.hitl_override import override_scope_of
 from app.rag.retrieval import kb_available
 
 __all__ = [
@@ -87,6 +88,11 @@ def resolve_kb_route(state: Mapping[str, Any], spec: Mapping[str, Any] | None) -
     """kb_route 解析（search_fanout 判定序 ③ 的路由谓词）。
 
     判定序（先到先断）：
+    ⓪ **override 轮（v1.46 HITL 手动重选）→ 一律 `hybrid`**（插在纠错轮帽判定
+       :99-100 同层——本函数单一抑制点双消费者继承：fuse_rerank 纠错回边经
+       kb_supply_verdict :159-160 route 检查恒 True 不触发；kb_only override 轮
+       不被 rewrite LLM 输出的 kb_first/kb_only 强制转双源。初始扇出不经本函数
+       ——search_fanout override 分支在 ③ 之前已分流）；
     ① 纠错第二趟（correction_round ≥ 1）→ 一律 `hybrid`（强制 web+kb 并行补查）；
     ② state `kb_route` 合法值 → 透传；缺省/非法 → `route.default`（修订注 3：
        与 nacos v1.46 措辞统一，default 初值 hybrid）；
@@ -94,8 +100,12 @@ def resolve_kb_route(state: Mapping[str, Any], spec: Mapping[str, Any] | None) -
        同开关）——retriever 不可用（修订注 1：kb_available=false=双通道全关，
        kb_only/kb_first 无 KB 可查时不允许零源轮）；`correction_enabled=false`
        （缺省灰度——灰度关=路由面也灰度，LLM 输出不得绕过路由面让 web 缺席）。
+
+    G3：override 缺席=⓪不可达，①②③现状逐字节。
     """
     route_cfg = kb_route_config(spec)
+    if override_scope_of(state) is not None:
+        return ROUTE_FALLBACK
     if correction_round_of(state) >= _CORRECTION_CAP:
         return ROUTE_FALLBACK
     raw = state.get("kb_route")

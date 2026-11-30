@@ -47,9 +47,9 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select
 
 from app.core.config import minio_settings, sandbox_settings
-from app.db.models import Artifact, Snapshot, Source, Turn
+from app.db.models import Artifact, Snapshot, Source, Thread, Turn
 from app.exception import ExportNotAvailableException, NotFoundException, SnapshotNotFoundException
-from app.schemas.artifact import SnapshotDetail, TurnExportResult
+from app.schemas.artifact import ArtifactListData, ArtifactListItem, SnapshotDetail, TurnExportResult
 from app.services.base import BaseService
 
 __all__ = ["ArtifactService"]
@@ -192,6 +192,55 @@ class ArtifactService(BaseService):
                 f"/api/v1/threads/{turn.thread_id}/artifacts/{artifact.id}/download"
             ),
         )
+
+    # ---- GET /threads/{thread_id}/artifacts（§5.2，REQ-024——M4 批次 1 段 3）----
+
+    async def list_thread_artifacts(self, thread_id: str, *, user_id: str) -> ArtifactListData:
+        """线程产物列表（api.md §5.2 冻结 schema）：thread 归属校验（404001——不存在
+        与越权同码不泄漏存在性，get_turn_detail 同口径）→ report+code_output 全量 →
+        created_at DESC（idx_artifacts_thread 读侧同构，新在前）→ 八键投影 +
+        download_path 按既有 download 路由形态拼装（§5.3 原样请求用法）。空 items
+        合法返回（前端不渲染区块——A11 第二 GWT）。只 flush 域（本方法纯读）。"""
+        try:
+            thread_uuid = uuid.UUID(thread_id)
+            user_uuid = uuid.UUID(user_id)
+        except ValueError as exc:
+            raise NotFoundException(
+                "线程不存在", detail=f"非法 thread/user id：{thread_id!r}"
+            ) from exc
+        thread = (
+            await self.db.scalars(
+                select(Thread).where(Thread.id == thread_uuid, Thread.user_id == user_uuid)
+            )
+        ).first()
+        if thread is None:
+            raise NotFoundException(
+                "线程不存在",
+                detail=f"thread_id={thread_id} 不存在或不属于当前用户",
+            )
+        rows = (
+            await self.db.scalars(
+                select(Artifact)
+                .where(Artifact.thread_id == thread_uuid)
+                .order_by(Artifact.created_at.desc())
+            )
+        ).all()
+        items = [
+            ArtifactListItem(
+                artifact_id=str(row.id),
+                artifact_type=row.artifact_type,
+                filename=row.filename,
+                size_bytes=int(row.size_bytes),
+                content_type=row.content_type,
+                turn_id=str(row.turn_id) if row.turn_id is not None else None,
+                created_at=row.created_at,
+                download_path=(
+                    f"/api/v1/threads/{thread_id}/artifacts/{row.id}/download"
+                ),
+            )
+            for row in rows
+        ]
+        return ArtifactListData(total=len(items), items=items)
 
     # ---- GET /threads/{thread_id}/artifacts/{artifact_id}/download（§5.3）----
 

@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+#
+# 用途：OpenSandbox code_exec（REQ-023，M4）图表执行面派生镜像——在基线镜像
+#   opensandbox-python-node:1.0（python3.13 + node + uv，工作目录 /root/workspace）
+#   之上叠装 matplotlib / numpy / pandas，供 deep 模式 code_exec 生成图表产物
+#   （沙箱内离线绘图，产物经 ./data/sandbox 收割后走 artifacts 列表端点）。
+# 基础镜像来源：本机既有基线镜像 opensandbox-python-node:1.0（S0 基建，
+#   scripts/infra_smoke/sandbox_smoke.py 实证在位）；上游发布新基线时在本文件
+#   换 FROM tag，不改动 1.0 镜像本身。
+# 升级纪律（ai-agent-infra-base 镜像规则）：新依赖需求走新 tag（1.1、1.2…）派生，
+#   不覆盖已发布 tag；运行侧经 .env SANDBOX_IMAGE 切换，回退=改回缺省
+#   opensandbox-python-node:1.0（apps/search-api/app/core/config.py SandboxSettings.image）。
+# 构建（仓库根）：
+#   docker build -f deploy/sandbox/Dockerfile.python-node \
+#     -t opensandbox-python-node:1.1 deploy/sandbox
+FROM opensandbox-python-node:1.0
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ matplotlib numpy pandas

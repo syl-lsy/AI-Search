@@ -35,6 +35,13 @@ import type { ApprovalChoice } from '@/types/api'
 
 const props = defineProps<{ turn: TurnState }>()
 
+/**
+ * 重选入口 emit（v1.46 增，HITL 手动重选——frontend-api.md §1 AnswerView 行重选入口句）：
+ * 编排归视图层（AnswerView 承接复用 ApprovalSheet 重弹重选模式 → store.reselectWithScope），
+ * 本组件只上报意图、不触任何请求。
+ */
+const emit = defineEmits<{ (e: 'reselect'): void }>()
+
 const { t } = useI18n()
 
 /**
@@ -120,6 +127,28 @@ const bodyId = computed(() => `approval-recall-body-${props.turn.turnId}`)
     <span v-else class="recall-strip recall-strip-static" data-testid="approval-recall-strip">
       {{ stripText }}
     </span>
+    <!--
+      重选入口（v1.46 增，HITL 手动重选——frontend-api.md §1 AnswerView 行重选入口句；ask 审计
+      定案约束①）：**不挂 hasBody**——刷新恢复的 approved 轮预览缓存为空时折叠条退化为非交互
+      span，重选入口必须仍可用（在折叠条容器层独立成行，不入展开面〔展开面零按钮纪律不变〕、
+      不嵌 strip〔button 嵌套非法〕）。点击 emit reselect → AnswerView 复用 ApprovalSheet
+      重弹重选模式（新轮 query 取源轮 question——store 种子化 + reconcile 恢复双源）。
+      ⚠️ 交互形态与契约 §5 v1.46「折叠条展开面 scope 三钮一击即发」存在实现级差异（复用弹窗
+      重选模式为 ask 审计定案约束②裁定面），差异随批上报不私改契约。
+    -->
+    <div class="recall-reselect">
+      <button
+        type="button"
+        class="recall-reselect-btn"
+        data-testid="approval-recall-reselect"
+        @click="emit('reselect')"
+      >
+        {{ $t('answer.approvalReselectEntry') }}
+      </button>
+      <span class="recall-reselect-hint" data-testid="approval-recall-reselect-hint">
+        {{ $t('answer.approvalReselectHint') }}
+      </span>
+    </div>
     <div
       v-if="expanded && hasBody"
       :id="bodyId"
@@ -183,6 +212,36 @@ button.recall-strip:hover {
 }
 .recall-strip .flip {
   transform: rotate(180deg);
+}
+/* 重选入口（v1.46 增）：次级弱按钮 + 说明文案——按钮视觉沿 recall-strip 同族（ghost 底描边
+   胶囊），说明文案 tertiary 弱化；tokens 变量为主，min-height 32px 与弹层操作钮既有基准一致
+   （裸值收编 tokens.css 归 ui-designer，同组件头注既有登记） */
+.recall-reselect {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.recall-reselect-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-full);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
+}
+.recall-reselect-btn:hover {
+  background: var(--color-accent-bg);
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+}
+.recall-reselect-hint {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
 }
 .recall-body {
   border: 1px dashed var(--color-border-strong);

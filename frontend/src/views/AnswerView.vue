@@ -23,6 +23,9 @@
  * SSE 连接态横幅：sseState 驱动（handoff §4.4 接线清单 ReconnectBanner）。
  * 批次 6：快照入口弹窗化（api.md §5.1——SourcePanel 快照胶囊 → SnapshotModal 摘录/元数据/
  * 打开原文外链；window.open 直开旧形态退役）。
+ * 产物面板接线（REQ-024/A11）：loadThread 经 artifactStore.syncThread 门控拉取 §5.2
+ * （has_artifacts=true 才请求）+ 轮「非终态→终态」跨越 refreshOnTurnSettled 刷新 +
+ * 切线程 reset 清态；模板挂 ArtifactPanel（非空壳门控在组件内）。
  * M2/M4 范围留位（本批不实现）：IncognitoTurnBanner、SupersededBanner、
  * 深度正文内目录（REQ-013）、分享后端链路。
  */
@@ -35,6 +38,7 @@ import { fetchDocument, fetchKbChunk } from '@/api/kb'
 import { fetchSnapshot } from '@/api/sources'
 import { fetchThread } from '@/api/threads'
 import ApprovalSheet from '@/components/answer/ApprovalSheet.vue'
+import ArtifactPanel from '@/components/answer/ArtifactPanel.vue'
 import KbChunkDrilldown from '@/components/answer/KbChunkDrilldown.vue'
 import OutlineAnchor from '@/components/answer/OutlineAnchor.vue'
 import type { OutlineItem } from '@/components/answer/OutlineAnchor.vue'
@@ -46,16 +50,18 @@ import TurnBlock from '@/components/answer/TurnBlock.vue'
 import SearchCard from '@/components/search/SearchCard.vue'
 import { AnswerScrollController } from '@/composables/answerScroll'
 import { toast } from '@/composables/toast'
+import { useArtifactStore } from '@/stores/artifact'
 import { useThreadListStore } from '@/stores/threadList'
-import { useTurnStore } from '@/stores/turn'
+import { isTerminalStatus, useTurnStore } from '@/stores/turn'
 import { isHttpUrl, isUuid } from '@/utils/guards'
 import { turnIdFromAnchor } from '@/utils/anchors'
-import type { AskMode, KbChunkDetail, KbDocument, SnapshotData } from '@/types/api'
+import type { AskMode, KbChunkDetail, KbDocument, SnapshotData, StartTurnData } from '@/types/api'
 
 const route = useRoute()
 const { t } = useI18n()
 const store = useTurnStore()
 const listStore = useThreadListStore()
+const artifactStore = useArtifactStore()
 
 const threadId = computed<string | null>(() =>
   isUuid(route.params.threadId) ? route.params.threadId : null,
@@ -167,6 +173,26 @@ watch(
     if (mode.value !== 'deep') return
     const deepDone = turns.some((t) => t.mode === 'deep' && (t.status === 'completed' || t.status === 'degraded'))
     if (deepDone) mode.value = 'fast'
+  },
+)
+
+/**
+ * 产物面板终态刷新（REQ-024：轮「非终态 → 终态」跨越 → artifactStore.refreshOnTurnSettled
+ * ——done 对账（生命周期 4）回写终态后拾取增量产物行；仍受 has_artifacts 门控，纯 fast 线程
+ * 全程零请求。挂载即终态的历史轮不触发（prevStatuses 缺位）——syncThread 首拉已覆盖；
+ * 终态判定复用 turnStore 导出的 isTerminalStatus（单一事实源）。
+ */
+watch(
+  () => renderableTurns.value.map((t) => t.status),
+  (statuses, prevStatuses) => {
+    for (let i = 0; i < statuses.length; i += 1) {
+      const prev = prevStatuses?.[i]
+      const cur = statuses[i]
+      if (prev !== undefined && cur !== undefined && !isTerminalStatus(prev) && isTerminalStatus(cur)) {
+        artifactStore.refreshOnTurnSettled()
+        return
+      }
+    }
   },
 )
 
@@ -412,6 +438,24 @@ async function onKbChunk(sourceId: string): Promise<void> {
   }
 }
 
+/* ---------- HITL 手动重选（v1.46 增；frontend-api.md §1 AnswerView 行重选入口句/§4
+ * reselectWithScope 行）：ApprovalRecall「重新选择」入口 emit → 本视图挂载复用 ApprovalSheet
+ * 重弹重选模式（mode=reselect——标题/文案区分首次审批，提交走 store.reselectWithScope 同
+ * query 追问端点携带 override）；成功（submitted）= 新轮按普通追问链路渲染（骨架追加/滚动
+ * 恢复途径③/锚点重建）；关闭（close）= 非破坏性 dismiss（源轮已裁决不受影响）。同线程单
+ * 重选弹层（ref 单值——重复点击入口以最后点击轮为准）。 ---------- */
+const reselectTurnId = ref<string | null>(null)
+function onReselect(turn: { turnId: string }): void {
+  reselectTurnId.value = turn.turnId
+}
+async function onReselectSubmitted(data: StartTurnData): Promise<void> {
+  reselectTurnId.value = null
+  turnIds.value.push(data.turn_id)
+  // REQ-043 恢复途径③：新轮开始 → 恢复自动跟随
+  controller?.notifyNewTurn()
+  await refreshOutlineMetrics()
+}
+
 /* ---------- 追问（2.4；§1 AnswerView 行） ---------- */
 const followingUp = ref(false)
 async function onFollowSubmit(): Promise<void> {
@@ -467,6 +511,9 @@ async function loadThread(tid: string): Promise<void> {
     // 线程装配快照（2.3 权威数据 → App 顶栏导出/分享消费；覆盖式随切线程重装更新）
     store.setThreadMeta(tid, { title: detail.title, turnIds: detail.turns.map((t) => t.turn_id) })
     store.calibrateThread(tid, detail.turns.map((t) => t.status))
+    // 产物面板门控同步（REQ-024/A11：2.3 has_artifacts 投影——true 才拉取 §5.2，纯 fast 线程
+    // 零请求零渲染；拉取失败静默不阻断答案渲染，语义内聚在 artifact store）
+    artifactStore.syncThread(tid, detail.has_artifacts)
     // P3：逐轮对账并行化（Promise.allSettled）——单轮对账失败不再串行阻断后续轮与订阅段；
     // 失败兜底语义统一走 store.safeReconcile（连接态复位 + toast + 非终态有限重试）
     await Promise.allSettled(detail.turns.map((turn) => store.safeReconcile(turn.turn_id)))
@@ -514,11 +561,15 @@ watch(threadId, async (tid, prev) => {
     outlineItems.value = []
     activeAnchorId.value = null
     loadError.value = false
+    // 产物面板切线程清态（REQ-024：旧线程产物行不带入新线程；新线程 2.3 就位后 syncThread 重装）
+    artifactStore.reset()
     // P2 清理段补全：① A 的追问草稿不带入 B；③ 控制器相位复位恢复跟随（notifyNewTurn
     //   与首次挂载路径同口径——B 新内容自动跟随）；② 视口复位顶部（显式置 0 须在
     //   notifyNewTurn 的 stickToBottom 之后执行——stick 于 DOM 尚未重挂帧读取旧
     //   scrollHeight 会落到 A 的底部，随后的 0 保证最终停在顶部）
     followQuery.value = ''
+    // 重选弹层随线程切换收口（A 轮的重选意图不带入 B 线程——v1.46 重选编排清理段）
+    reselectTurnId.value = null
     controller?.notifyNewTurn()
     if (scrollEl.value) scrollEl.value.scrollTop = 0
   }
@@ -570,11 +621,17 @@ onUnmounted(() => {
                 @sources="onLocateSources"
                 @follow="onFollowChip"
                 @regenerate="() => onRegenerate(turn)"
+                @reselect="() => onReselect(turn)"
               />
 
               <p v-if="renderableTurns.length === 0 && !loadError" class="answer-empty" role="status">
                 {{ $t('answer.emptyThread') }}
               </p>
+
+              <!-- 线程产物面板（REQ-024/A11：线程级只读列表——非空壳门控在组件内
+                 （has_artifacts=false 或 items 空整块不渲染，纯 fast 线程零产物痕迹）；
+                  数据编排 = loadThread syncThread 门控拉取 + 轮终态跨越 refreshOnTurnSettled） -->
+              <ArtifactPanel />
             </div>
 
             <!-- 来源面板门控（§5 v1.21 分组语义）：panelGroups 为空整块不渲染（direct 轮
@@ -651,6 +708,18 @@ onUnmounted(() => {
         :turn-id="awaitingTurn.turnId"
         :anchor-el="followBarEl"
         :rewritten-queries="awaitingTurn.rewrittenQueries ?? undefined"
+      />
+
+      <!-- HITL 手动重选复用弹层（v1.46 增：ApprovalRecall 重选入口 → mode=reselect 挂载即开；
+           提交走 store.reselectWithScope 同 query 追问端点携带 override，成功 submitted 收口 +
+           新轮骨架追加；close=非破坏性 dismiss——源轮已裁决不受影响） -->
+      <ApprovalSheet
+        v-if="reselectTurnId !== null"
+        mode="reselect"
+        :turn-id="reselectTurnId"
+        :anchor-el="followBarEl"
+        @submitted="onReselectSubmitted"
+        @close="reselectTurnId = null"
       />
     </template>
   </section>

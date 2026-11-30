@@ -5,7 +5,10 @@ Revises: 0014
 Create Date: 2026-11-29
 
 0015_b22_turn_query_type（data-model.md §1.3 query_type 行 + §4 迁移表 0015 行；
-B22 前置③向量腿落痕批 v1.24，纯落痕零行为变更 G3）：
+B22 前置③向量腿落痕批 v1.24，纯落痕零行为变更 G3；**重建注**：本文件源文件曾
+丢失（git 历史从未提交、仅 __pycache__ 残留），按 data-model v1.24 契约规格与
+残留字节码原文重建，2026-11-29；dev DB 已应用至 0015，文件归位即与库对齐，无需
+库侧动作）：
 
 - **编号映射注（沿 0012/0013/0014 先例）**：契约迁移表逻辑名
   0015_b22_turn_query_type（§4 v1.24 注：0015 预留给本行、实施前不锁号）；经
@@ -36,7 +39,10 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     """turns 增列 query_type varchar(16) nullable（不回填、无索引、无 CHECK）。"""
-    op.add_column('turns', sa.Column('query_type', sa.String(16), nullable=True))
+    op.add_column(
+        'turns',
+        sa.Column('query_type', sa.String(16), nullable=True),
+    )
 
 
 def downgrade() -> None:

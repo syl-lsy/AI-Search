@@ -3033,3 +3033,82 @@ async def test_supply_appends_kb_card_persists_kb_columns() -> None:
     assert str(rows[0].kb_doc_id) == _KB_DOC_ID_STR
     assert rows[0].kb_chunk_ids == [_KB_CHUNK_ID_STR]
     assert ctx.sources_count == 2
+
+
+# ---- §2.5 stages[].detail 投影（M4 批次 1 A11 活体验收缺陷 A）----
+
+
+class _ScalarResult:
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def first(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+    def all(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _DetailSession:
+    """get_turn_detail 只读查询假体：按调用序出列，耗尽后恒空。"""
+
+    def __init__(self, queued: list[list[Any]]) -> None:
+        self._queued = [list(q) for q in queued]
+
+    async def scalars(self, _stmt: Any) -> _ScalarResult:
+        return _ScalarResult(self._queued.pop(0) if self._queued else [])
+
+
+def _detail_turn_row(stages: list[dict[str, Any]]) -> "SimpleNamespace":
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=uuid.UUID("c31b9d74-abcd-0000-1111-222233334444"),
+        thread_id=uuid.UUID("7d2f0a1e-1111-2222-3333-444455556666"),
+        mode="deep",
+        status="completed",
+        query="q",
+        query_lang="zh",
+        rewritten_queries=None,
+        parent_turn_id=None,
+        answer_md="# 报告",
+        timing={"stages": stages},
+        usage={},
+        degraded_reason=None,
+        error=None,
+        duration_ms=1000,
+        cancel_reason=None,
+        followups=None,
+        created_at=datetime.now(UTC),
+        finished_at=datetime.now(UTC),
+    )
+
+
+async def test_get_turn_detail_projects_stage_detail_and_omits_when_absent() -> None:
+    """§2.5 stages[].detail：turns.timing.stages 条目带 detail → 投影；无 detail 条目
+    键省略（不置 null，沿 approval 键可省口径）。此前投影面只透传 extra，failed 帧
+    话术在 REST 回看面丢失（M4 A11 活体轮 code_exec failed detail 缺失）。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([
+        {
+            "stage_key": "plan", "status": "done", "label": "规划",
+            "started_at": None, "ended_at": None, "duration_ms": 10, "extra": {"subtopics": 2},
+        },
+        {
+            "stage_key": "code_exec", "status": "failed", "label": "代码执行失败",
+            "started_at": None, "ended_at": None, "duration_ms": 20,
+            "detail": "代码执行未完成（沙箱执行面失败，本轮报告继续）",
+        },
+    ])
+    session = _DetailSession([[turn]])
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    plan, code_exec = detail.stages
+    assert plan.detail is None and code_exec.detail == (
+        "代码执行未完成（沙箱执行面失败，本轮报告继续）"
+    )
+    payload = detail.model_dump(mode="json")
+    assert "detail" not in payload["stages"][0]
+    assert payload["stages"][1]["detail"].startswith("代码执行未完成")

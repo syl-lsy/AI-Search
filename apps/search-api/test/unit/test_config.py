@@ -512,17 +512,56 @@ def test_sandbox_reads_exact_env_names_and_defaults(monkeypatch):
     monkeypatch.setenv("SANDBOX_ENABLED", "true")
     monkeypatch.setenv("SANDBOX_API_BASE_URL", "http://sandbox.internal:8801")
     monkeypatch.setenv("SANDBOX_ARTIFACTS_DIR", "var/sandbox")
+    monkeypatch.setenv("OPEN_SANDBOX_API_KEY", "k-test")
     settings = SandboxSettings(_env_file=None)
     assert settings.enabled is True
     assert settings.api_base_url == "http://sandbox.internal:8801"
     assert settings.artifacts_dir == "var/sandbox"
+    # M4 批次 1：OPEN_SANDBOX_API_KEY 翻转为双端共用（compose 注入 server 容器
+    # + 应用经 X-API-Key 消费同一 .env 单一事实源）；无 SANDBOX_ 前缀可命中
+    assert settings.open_sandbox_api_key.get_secret_value() == "k-test"
 
-    for key in ("SANDBOX_ENABLED", "SANDBOX_API_BASE_URL", "SANDBOX_ARTIFACTS_DIR"):
+    for key in ("SANDBOX_ENABLED", "SANDBOX_API_BASE_URL", "SANDBOX_ARTIFACTS_DIR", "OPEN_SANDBOX_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     defaults = SandboxSettings(_env_file=None)
     assert defaults.enabled is False  # M4 前默认关闭（实验功能硬口径）
     assert defaults.api_base_url == "http://127.0.0.1:8801"
     assert defaults.artifacts_dir == "./data/sandbox"
+    assert defaults.open_sandbox_api_key.get_secret_value() == ""  # 缺省未配置态（SecretStr）
+
+
+def test_sandbox_image_default_matches_const_and_env_override(monkeypatch):
+    """SANDBOX_IMAGE 镜像 env 化（M4 批次 1 修复批，2026-11-30）。
+
+    缺省值必须与 code_exec 基线段常量 DEFAULT_SANDBOX_IMAGE 恒等（基线镜像
+    opensandbox-python-node:1.0——图表题派生镜像用 SANDBOX_IMAGE 覆盖为 1.1+）。
+    """
+    from app.agent.tools.code_exec import DEFAULT_SANDBOX_IMAGE
+
+    monkeypatch.delenv("SANDBOX_IMAGE", raising=False)
+    defaults = SandboxSettings(_env_file=None)
+    assert defaults.image == DEFAULT_SANDBOX_IMAGE == "opensandbox-python-node:1.0"
+
+    monkeypatch.setenv("SANDBOX_IMAGE", "opensandbox-python-node:1.1")
+    settings = SandboxSettings(_env_file=None)
+    assert settings.image == "opensandbox-python-node:1.1"
+
+
+def test_sandbox_api_key_alias_read(monkeypatch):
+    """OPEN_SANDBOX_API_KEY 无 SANDBOX_ 前缀可命中（validation_alias 显式指名——M4 批次 1）。
+
+    反向面：SANDBOX_API_KEY（前缀键）不得命中本字段——防「按前缀全量声明」回归
+    （test_compose_consumed_variables_not_declared 摘行后的正向承载）。
+    """
+    monkeypatch.setenv("OPEN_SANDBOX_API_KEY", "k-live")
+    monkeypatch.delenv("SANDBOX_API_KEY", raising=False)
+    settings = SandboxSettings(_env_file=None)
+    assert settings.open_sandbox_api_key.get_secret_value() == "k-live"
+
+    monkeypatch.setenv("SANDBOX_API_KEY", "k-by-prefix")
+    monkeypatch.delenv("OPEN_SANDBOX_API_KEY", raising=False)
+    prefixed = SandboxSettings(_env_file=None)
+    assert prefixed.open_sandbox_api_key.get_secret_value() == ""  # 前缀键不命中
 
 
 def test_sse_reads_exact_env_names_and_defaults(monkeypatch):
@@ -626,7 +665,11 @@ def test_kb_top_k_lower_bound(monkeypatch):
                 "ai_api_key",
             ),
         ),
-        (SandboxSettings, ("api_key",)),  # OPEN_SANDBOX_API_KEY：无 SANDBOX_ 前缀可命中
+        # M4 批次 1 段 1 摘行（原「(SandboxSettings, ("api_key",))」）：OPEN_SANDBOX_API_KEY
+        # 自 M4 沙箱执行面起为双端共用密钥（compose ${VAR:?} 注入 server 容器 + 应用
+        # SandboxSettings.open_sandbox_api_key 经 X-API-Key 消费——同一 .env 单一事实源），
+        # 「应用不读取」旧口径作废；正向断言见 test_sandbox_reads_exact_env_names_and_defaults
+        # 与 test_sandbox_api_key_alias_read（SANDBOX_API_KEY 前缀键不得命中本字段）。
         (McpCredentialSettings, ("searxng_secret",)),  # SEARXNG_SECRET：compose 消费型（注入 searxng 容器，应用不读取）
     ],
 )

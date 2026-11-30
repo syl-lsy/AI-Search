@@ -57,6 +57,12 @@ const props = withDefaults(
     busy?: boolean
     /** 弱取消钮文案（业务注入；null=不渲染该钮——× 仍承载关闭入口） */
     cancelLabel?: string | null
+    /**
+     * 关闭是否过确认区（缺省 true——既有破坏性关闭语义〔审批弹层「防误触丢轮」〕零改动）。
+     * false = 非破坏性关闭直达 emit close（v1.46 增：重选模式复用面——关闭仅放弃本次重选、
+     * 源轮已裁决不受影响，免确认；busy 冻结语义不变）。
+     */
+    confirmClose?: boolean
     /** 关闭确认四文案（业务注入） */
     closeConfirmTitle: string
     closeConfirmBody: string
@@ -71,6 +77,7 @@ const props = withDefaults(
     errorText: null,
     busy: false,
     cancelLabel: null,
+    confirmClose: true,
   },
 )
 
@@ -170,6 +177,11 @@ const confirmEl = ref<HTMLElement | null>(null)
 
 function requestClose(): void {
   if (props.busy) return // 提交中冻结关闭入口（防误触丢内容）
+  if (!props.confirmClose) {
+    // 非破坏性关闭直达（confirmClose=false——重选模式复用面）：零确认区零确认四文案义务
+    emit('close')
+    return
+  }
   confirming.value = true
 }
 

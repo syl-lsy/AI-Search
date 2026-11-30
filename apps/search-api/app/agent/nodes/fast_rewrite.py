@@ -80,6 +80,7 @@ from app.agent.decision_client import (
     run_decision,
 )
 from app.agent.graphs.signals import emit_stage
+from app.agent.nodes.hitl_override import emit_override_trace, override_fallback_errors
 from app.agent.nodes.kb_route import ROUTE_FALLBACK, correction_round_of
 from app.agent.guards import (
     ContentRejectedError,
@@ -609,6 +610,10 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
     decision_source: str | None = None
     extra_parts: dict[str, Any] = {}
     update: dict[str, Any] | None = None
+    # v1.46 HITL 手动重选：kb_only ∧ KB 不可用 → errors[] 诊断条（非降级）——
+    # router（search_fanout）已按回落 web 直跑，本节点只补诊断留痕（router 无 state
+    # 写面）；override 缺席恒空表（G3 零键零成本）。
+    override_errors = override_fallback_errors(state)
     #: Layer 2 判读对象（B13）——仅成功路径非 None；兜底路径置 None 即不判 safety
     accepted: Any | None = None
     outcome = None
@@ -631,12 +636,17 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
         elif outcome.search_strategy in ("direct", "recall"):
             # decision 判免检索轮 → 跳过 light 调用直达 synthesis（省 1.5~6s）；
             # safety 不判读（零 light 判读面——Layer 1 已前置覆盖，safety_shadow 仅观测）
+            # 注：override 轮本分支可达时（decision 启用）扇出仍按 override 直跑
+            # （search_fanout 在 recall 判定之前分流）——留痕帧照发不漏。
             update = _decision_update(outcome)
+            if override_errors:
+                update["errors"] = [*(update.get("errors") or []), *override_errors]
             emit_stage(
                 "rewrite",
                 "done",
                 extra={"strategy": outcome.search_strategy, "decision_source": "decision"},
             )
+            emit_override_trace(state, "rewrite")
             return update
         else:
             decision_source = "decision"  # verify/web 生效轮 → 瘦身调用
@@ -710,6 +720,13 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
     if decision_source is not None:
         extra["decision_source"] = decision_source
     emit_stage("rewrite", "done", extra=extra)
+    # v1.46 HITL 手动重选留痕（api.md §7.2 v1.46）：自 done 帧后追加第二帧
+    # extra.hitl={gate:'override',scope,origin:'manual_reselect',reselect_of?}——
+    # 同 key 多次出现合法；不带 verdict/subqueries/gate_ms 不伪造门数据；
+    # kb_gate_verdict 不置值。override 缺席零发射（G3 现状逐字节）。
+    if override_errors:
+        update["errors"] = [*(update.get("errors") or []), *override_errors]
+    emit_override_trace(state, "rewrite")
     return update
 
 

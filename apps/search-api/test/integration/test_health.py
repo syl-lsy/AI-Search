@@ -12,6 +12,7 @@
 import pytest
 
 from app.api.v1 import health
+from app.core.config import sandbox_settings
 
 
 async def _ok() -> str:
@@ -22,7 +23,13 @@ async def _ok() -> str:
 async def test_health_ready_real_db_returns_200(
     async_client, monkeypatch, test_db
 ):
-    """真库 + 非库探针假体 → 200，响应体逐字段对照契约 §1.2（db 组件为真探活结果）。"""
+    """真库 + 非库探针假体 → 200，响应体逐字段对照契约 §1.2（db 组件为真探活结果）。
+
+    sandbox 静态位显式钉 disabled（环境无关化——2026-11-30 门禁第 1 轮实锤）：
+    单例 import 期读 `.env`，用户翻键 SANDBOX_ENABLED=true 后契约示例形态断言
+    （sandbox: "disabled"）即红；health_ready 惰性局部 import 读本单例属性，
+    monkeypatch 即生效，与 `.env` 现值解耦。"""
+    monkeypatch.setattr(sandbox_settings, "enabled", False)
     for name in ("_probe_nacos", "_probe_minio", "_probe_litellm"):
         monkeypatch.setattr(health, name, _ok)
     resp = await async_client.get("/health/ready")

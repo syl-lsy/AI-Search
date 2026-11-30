@@ -86,6 +86,10 @@ class MainState(TypedDict, total=False):
     kb_gate_payload: dict[str, Any] | None  # 阶段 2 恢复载荷（schema_version+kb_candidates，no_hit 轮 None）
     kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（shadow/no_hit 行 gate_payload 持久化源——为 extra.hitl 判定帧的超集〔+schema_version/form/mode/noise_floor〕）
     kb_gate_ms: int  # 门段耗时（timing 观测面——extra.hitl.gate_ms 同源）
+    # HITL 手动重选（v1.46——请求显式携带，TurnRunner 进程内捕获注入；与 B22 审批面
+    # 互斥并存：override 轮门判定被跳过、approval_choice 恒缺席零两阶段通道）：
+    hitl_scope_override: str  # kb_only|web_only|both（api.md §2.1 v1.46——门跳过+范围直跑）
+    hitl_reselect_of: str  # 审计回带传输键（仅输入投影零逻辑消费——extra.hitl.reselect_of 源）
     time_range: TimeRange
     rewritten_queries: list[str]
     candidates: list[Candidate]
@@ -95,6 +99,11 @@ class MainState(TypedDict, total=False):
     # reflect/writer 产出，B4 起逐节点消费；deep 扇出 reducer 留批次 2 research 接入时再定）
     subtopics: list[str]
     outline: list[dict[str, Any]]  # [{section, intent}] 报告章节骨架
+    # M4 批次 1 段 2（REQ-023 code_exec——planner 信号与执行产出，R14① 投影同步：
+    # 类型逐键对齐 DeepState 同名键）：
+    needs_code_exec: bool
+    code_exec_summary: str
+    code_exec_artifacts: list[dict[str, Any]]
     subagent_reports: list[dict[str, Any]]
     visited_urls: list[str]
     searched_queries: list[str]
@@ -162,6 +171,10 @@ class FastState(TypedDict, total=False):
     kb_gate_payload: dict[str, Any] | None
     kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（TurnRunner 审计行 gate_payload 源）
     kb_gate_ms: int
+    # HITL 手动重选（v1.46——与 MainState/FastState 同名投影 R14①；请求显式携带，
+    # TurnRunner 进程内捕获注入，缺键零改动 G3）：
+    hitl_scope_override: str  # kb_only|web_only|both（search_fanout 在 recall/armed 之前分流）
+    hitl_reselect_of: str  # 审计回带传输键（rewrite 留痕帧 extra.hitl.reselect_of 源）
     time_range: TimeRange
     rewritten_queries: list[str]
     # 检索产出（Send 扇出并行写入 → merge_dedupe 消费）
@@ -203,6 +216,10 @@ class DeepState(TypedDict, total=False):
     time_range: TimeRange
     subtopics: list[str]
     outline: list[dict[str, Any]]  # [{section, intent}] 报告章节骨架
+    # M4 批次 1 段 2（REQ-023 code_exec——planner 信号与执行产出，R14① 投影同步）：
+    needs_code_exec: bool  # planner 第七字段信号（双开关门条件边消费——api.md §7.4 v1.42）
+    code_exec_summary: str  # 执行结果摘要块（writer {{code_exec_block}} 注入位；失败/未执行恒空串）
+    code_exec_artifacts: list[dict[str, Any]]  # 产物登记清单 [{artifact_id, filename, rel_path, ...}]
     # B22 批次 4（deep 门独立灰度——与 MainState/FastState 同名投影，R14①）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）
@@ -213,6 +230,10 @@ class DeepState(TypedDict, total=False):
     kb_gate_payload: dict[str, Any] | None  # 阶段 2 恢复载荷（含 planner 键——R30 兼容扩展）
     kb_gate_audit: dict[str, Any] | None  # v1.24 审计形态（mode="deep"；shadow/no_hit 行 gate_payload 源）
     kb_gate_ms: int  # 门段耗时（timing 观测面——extra.hitl.gate_ms 同源）
+    # HITL 手动重选（v1.46——与 MainState/FastState 同名投影 R14①；deep_route_after_
+    # planner 在 armed 判定之前分流 + resolve_tool_scope 桩化 + planner 留痕帧源）：
+    hitl_scope_override: str  # kb_only|web_only|both（门跳过=armed 之前直达 research）
+    hitl_reselect_of: str  # 审计回带传输键（planner 留痕帧 extra.hitl.reselect_of 源）
     # research/reflect 累积（deepagents 子代理，B4）
     subagent_reports: Annotated[list[dict[str, Any]], add]  # M2 批次 2 reducer 改造：
     #   扇出合流（research 门控/后续 supplement 轮各自增量追加，superstep 末拼接）；

@@ -94,7 +94,8 @@ def _assert_uuid_pk(col, *, client_default_uuid4: bool) -> None:
 def test_metadata_contains_exactly_core_tables():
     """M1 五表 + M2 增量表（§1.16 turn_feedback，0010 / §1.6 snapshots、§1.9
     artifacts，0012 / §1.7 kb_documents、§1.8 kb_chunks、§1.17 kb_import_jobs，
-    0013 / §1.20 turn_approvals，0014）——不得有多余/漏登表。"""
+    0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016)
+    ——不得有多余/漏登表。"""
     assert set(Base.metadata.tables) == {
         "users",
         "threads",
@@ -108,6 +109,7 @@ def test_metadata_contains_exactly_core_tables():
         "kb_chunks",
         "kb_import_jobs",
         "turn_approvals",
+        "decision_divergence_samples",
     }
 
 
@@ -212,6 +214,7 @@ def test_turns_columns():
         "status",
         "query",
         "query_lang",
+        # M4/B22 落痕（0015/§1.3 v1.24）：query_type 列——模型与迁移两侧同型
         "query_type",
         "rewritten_queries",
         "answer_md",

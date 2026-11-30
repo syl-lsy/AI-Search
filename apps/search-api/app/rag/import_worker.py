@@ -5,6 +5,27 @@ worker（自用单人——data-model §1.17 索引注），按文档单元逐�
 （cursor 断点游标）。重启经启动钩子重入队 `status IN (pending,running)` 未完成
 任务行（§1.17 :534 / §4 :608——消费端见 FeishuImportWorker.start，G5）。
 
+**同步覆盖面（多空间，2026-11-30 用户裁决）**：单任务多空间（D1——一次触发=
+一行 kb_import_jobs，REST §4.7/§4.9/409007 per-user/前端聚合面零变化）——
+`resolve_spaces` 全量返回全部可读空间（FEISHU_SPACE_ID **停止消费**，D4——
+settings 字段保留+弃用注）；manual 触发=全部可读空间；scheduled 触发=可读空间
+∩ 用户本地飞书行 distinct space_ids（新空间首导走手动，判定/执行两侧显式设门，
+D3）。执行为**两阶段**（D2）：先全量 walk 作用域内全部空间 + 出各空间 plan
+（total_docs 触发时快照一次写定，不随执行跳增——api.md §4.9「按触发时快照
+计数」），再逐空间执行。
+
+**cursor 形态（D5，零 DDL）**：`{"spaces":{space_id:processed_index},
+"done_spaces":[space_id...], "walk_errors_registered":[space_id...]}`——
+per-space 断点游标；legacy 平铺形状 `{space_id, processed_index}` 读取时显式映射
+迁移（`_migrate_cursor`，不抛、保进度）；空间删除段完成后置 done_spaces（续跑
+跳过 walk/判定/删除，防整文件重拉）；「walk errors 仅首趟登记」用显式标记
+（不能以游标 0 推断——零单元空间每次续跑会重复登记）。
+
+**stats.spaces（D10）**：`stats.spaces=[{space_id,name,total,imported,failed,
+skipped,deleted,local_rows?}...]` JSONB 附加键（REST §4.9 不投影 stats——零
+REST 面）；per-space 计数分解 + 每空间结束 transition 落列（防续跑丢计数）；
+终态 transition 补写 failures（最后空间的条目不静默丢失）。
+
 **同步 diff 判定序**（api.md §4.7，2026-11-25 C4=(a)——对远端树上每个文档单元依次
 判定，命中即止）：
 ① 本地无该 node_token → 新增，重导；
@@ -32,8 +53,9 @@ failures 数组按 category 派生（首见序）、不落存储列（G4）；�
 清单 category=attachment_unsupported；imported_docs 计数时点=文档行建成进流水线
 即计（G10，其后归一化/索引失败算文档 failed 不回写任务）。
 
-V10 三动作矩阵留档未找到——obj_edit_time 行为按判定序③④实现并在 judge_unit_action
-注明「待真库实测复核」（M4 前补验）。
+obj_edit_time 行为已实证（2026-11-29 M4 批次 0 三臂摘牌）：移动/改名不 bump
+obj_edit_time → 判定序②兜住；内容变更 bump → ③防线成立；无漏检窗口（ARCHITECTURE
+R26）。
 
 事务纪律：worker 为短事务例外口径（同 KbDocumentRepository）——每步独立 session
 一次 commit；REST 建行侧（import_service）只 flush 不 commit（事务边界在 get_db）。
@@ -51,7 +73,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, select, update
 
-from app.core.config import feishu_settings, kb_settings
+from app.core.config import kb_settings
 from app.core.logger import BusinessLog
 from app.db.models import KbDocument, KbImportJob, Source
 from app.db.session import get_session_factory
@@ -91,6 +113,9 @@ CATEGORY_ATTACHMENT_UNSUPPORTED = "attachment_unsupported"
 CATEGORY_NORMALIZE_FAILED = "normalize_failed"
 CATEGORY_INDEX_FAILED = "index_failed"
 CATEGORY_PERMISSION_DENIED = "permission_denied"
+#: 空间级失败（多空间 D7——新 category，非封闭枚举；不用 permission_denied 误导：
+#: 零节点+errors 与子树失败同形，root_error 显式化后整空间失败单独留痕）
+CATEGORY_SPACE_WALK_FAILED = "space_walk_failed"
 
 #: 瞬态失败分类（worker 内有界重试；其余分类确定性失败不重试——重试只救抖动不救裁决）
 TRANSIENT_CATEGORIES: frozenset[str] = frozenset(
@@ -118,6 +143,10 @@ FIVE_ZERO_PROGRESS: dict[str, int] = {
     "skipped_docs": 0,
 }
 
+#: dict 缺席哨兵（scheduled per-space walk 缓存——None 已被用作「门挡」语义，
+#: 须与「未 walk」区分）
+_UNSET = object()
+
 
 # ---------------------------------------------------------------------------
 # 判定序数据形态（纯函数面——test_kb_import_worker 直接消费）
@@ -142,8 +171,10 @@ class RemoteUnit:
 class LocalDoc:
     """本地比对基准（kb_documents 行投影——判定序②③④的比对原料）。
 
-    `space_id`：parse_meta.feishu.space_id（比对/差集的空间过滤键——P1：空间绑定
-    错配不触发跨空间全删）；`title`：审计留痕面（级联删除逐文档日志）。"""
+    `space_id`：parse_meta.feishu.space_id（**per-space 比对/差集的作用域键**——
+    本地行按目标空间过滤后进判定序，他空间行不进比对也不进差集；多空间下每空间
+    只对自己的本地行负责，跨空间永不误删）；`title`：审计留痕面（级联删除逐文档
+    日志）。"""
 
     document_id: str
     node_token: str
@@ -175,9 +206,88 @@ class SyncPlan:
         return any(u.action == "import" for u in self.units) or bool(self.deletions)
 
 
+@dataclass(slots=True)
+class _SpacePlan:
+    """单空间计划（两阶段 phase-1 产物——D2/D9）：plan/units/local_by_token/
+    tokens/obj_map 全部 per-space 局部状态（结构隔离——跨空间零共享，deferred
+    精判同源比对前提）；`failed`=空间级失败（D7 root_error/连接层——零导入零
+    删除）；`walk_incomplete`=per-space 删除门原料（D6）。"""
+
+    space_id: str
+    name: str
+    plan: SyncPlan
+    units: list[RemoteUnit]
+    local_by_token: dict[str, LocalDoc]
+    tokens: frozenset[str]
+    obj_map: dict[str, str]
+    walk_incomplete: bool
+    failed: bool = False
+
+
 def catalog_path_string(path: list[str]) -> str:
     """目录链标题串（data-model §1.7 catalog_path 列：「/」连接）。"""
     return "/".join(path)
+
+
+# ---------------------------------------------------------------------------
+# 多空间 cursor（D5 零 DDL——形态演进 + legacy 平铺形状读取时映射迁移）
+# ---------------------------------------------------------------------------
+
+#: cursor 附加键：walk errors 已登记空间（「仅首趟登记」显式标记——D5；不能以
+#: 游标 0 推断，零单元空间每次续跑会重复登记）
+_CURSOR_REGISTERED_KEY = "walk_errors_registered"
+#: 判定序④收集哨兵（计划期零拉取——④ 命中单元先入计划、精判后裁决）
+_DEFERRED_STEP4_SENTINEL = "<deferred-step4>"
+
+
+def _new_cursor() -> dict[str, Any]:
+    """新形态 cursor（多空间 D5）：per-space 游标 map + done 空间表 + 登记标记表。"""
+    return {"spaces": {}, "done_spaces": [], _CURSOR_REGISTERED_KEY: []}
+
+
+def _migrate_cursor(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """cursor 演进迁移（D5，零 DDL）：legacy 平铺形状 `{space_id, processed_index}`
+    读取时显式映射为新形状 `{spaces:{space_id:processed_index}, done_spaces:[...]}`——
+    不抛、保住该空间进度；新形状原样归一（键缺失补空表）。"""
+    cursor = _new_cursor()
+    if not raw:
+        return cursor
+    if isinstance(raw.get("spaces"), dict):
+        cursor["spaces"] = {str(k): int(v) for k, v in raw["spaces"].items()}
+    else:
+        legacy_space = str(raw.get("space_id") or "")
+        if legacy_space:
+            cursor["spaces"][legacy_space] = int(raw.get("processed_index") or 0)
+    cursor["done_spaces"] = [str(s) for s in (raw.get("done_spaces") or [])]
+    cursor[_CURSOR_REGISTERED_KEY] = [str(s) for s in (raw.get(_CURSOR_REGISTERED_KEY) or [])]
+    return cursor
+
+
+def _merge_space_stats(existing: Any, entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """stats.spaces 条目合并（D10）：按 space_id 以新覆旧，既有条目保序在前、
+    新条目追加在后（续跑只更新当次空间条目，其余空间条目原样保留）。"""
+    merged: list[dict[str, Any]] = []
+    replaced = False
+    for item in existing or []:
+        if isinstance(item, dict) and str(item.get("space_id") or "") == entry["space_id"]:
+            merged.append(dict(entry))
+            replaced = True
+        elif isinstance(item, dict):
+            merged.append(dict(item))
+    if not replaced:
+        merged.append(dict(entry))
+    return merged
+
+
+def _space_walk_failed_entry(space_name: str, code: str) -> dict[str, Any]:
+    """空间级失败条目（D7——四键形状零变化；空间上下文在 title 与日志，
+    space_id 属内部标识不进条目）。"""
+    return {
+        "title": f"知识空间 {space_name or '未知'}",
+        "category": CATEGORY_SPACE_WALK_FAILED,
+        "message": f"空间遍历失败，已跳过（{code or 'code 未知'}）",
+        "document_id": None,
+    }
 
 
 def judge_unit_action(
@@ -189,18 +299,21 @@ def judge_unit_action(
     """同步 diff 判定序（api.md §4.7 五步命中即止）——返回 "import" | "unchanged"。
 
     ①本地无 node_token → import；②catalog_path 全串不同 → import（移动/改名）；
-    ③远端 obj_edit_time > 本地记录 → import（V10 三动作矩阵留档未找到——本行为按
-    判定序实现，待真库实测复核，M4 前补验）；④远端 obj_edit_time 缺失/0 →
+    ③远端 obj_edit_time > 本地记录 → import；④远端 obj_edit_time 缺失/0 →
     content_hash 兜底（不同才 import）；⑤其余 → unchanged。④ 仅在 ③ 不可判
     （缺失/0）时可达；②③ 命中即止不触达重拉（B5 反例锚点）。
+
+    ③④ 行为已实证（2026-11-29 M4 批次 0 三臂摘牌，V10 三动作矩阵「待真库实测
+    复核」摘牌）：移动/改名不 bump obj_edit_time → ② 兜住；内容变更 bump → ③
+    防线成立；无漏检窗口（ARCHITECTURE R26）。
     """
     if local is None:  # ① 新增
         return "import"
     if (local.catalog_path or "") != catalog_path_string(remote.catalog_path):  # ② 移动/改名
         return "import"
     remote_edit = remote.obj_edit_time
-    if remote_edit:  # ③ 正反例各一（V10 三动作矩阵留档未找到——行为按判定序实现，
-        # 待真库实测复核，M4 前补验）；B5 反例锚点：edit_time 正常零重拉
+    if remote_edit:  # ③ 正反例各一（行为已实证 2026-11-29 M4 批次 0 三臂摘牌——
+        # ARCHITECTURE R26）；B5 反例锚点：edit_time 正常零重拉
         return "import" if remote_edit > (local.obj_edit_time or 0) else "unchanged"
     pulled = pull_content_hash(remote)  # ④ content_hash 兜底
     return "import" if pulled != (local.content_hash or "") else "unchanged"
@@ -390,24 +503,18 @@ class TokenBucket:
         self._last_ts = now
 
 
-async def resolve_space_id(client: Any, *, preferred_space_id: str = "") -> str:
-    """目标知识空间裁决：settings 绑定值优先（自用部署绑定，FEISHU_SPACE_ID）。
+async def resolve_spaces(client: Any) -> list[Any]:
+    """目标知识空间裁决（多空间遍历——2026-11-30 用户裁决，D4）：
+    `list_spaces()` 全量返回（全部可读空间都进同步作用域，多空间不再显式拒绝）；
+    空列表仍拒 FeishuClientError「无可用知识空间」。
 
-    评审 P2 收紧：未绑定时仅**单空间**直取；多空间显式拒绝（fail 任务要求绑定）——
-    静默取首个会把全量 diff 对着错误空间跑（他空间内容导入 + 本地全量差集删除的
-    诱导面）；零空间仍拒（无可用知识空间）。
-    """
-    if preferred_space_id:
-        return preferred_space_id
+    FEISHU_SPACE_ID **停止消费**（settings 字段保留+弃用注——.env 用户侧零破坏）：
+    绑定已设仍全空间遍历（RT-4 弃用回归锁）。整任务 failed 仅限本函数/底层
+    list_spaces 整体失败（D7 终态语义——现状同款）。"""
     spaces = await client.list_spaces()
     if not spaces:
         raise FeishuClientError("无可用知识空间（应用未加为知识库成员或未开通只读权限）")
-    if len(spaces) > 1:
-        raise FeishuClientError(
-            f"检测到 {len(spaces)} 个可用知识空间且 FEISHU_SPACE_ID 未绑定——"
-            "须在 .env 显式绑定目标空间后触发导入"
-        )
-    return spaces[0].space_id
+    return spaces
 
 
 def _walk_nodes_to_units(walk_result: Any) -> list[RemoteUnit]:
@@ -646,6 +753,25 @@ class FeishuImportDocRepository:
             )
             return [str(value) for value in result.all()]
 
+    async def list_local_space_ids(self, user_id: str) -> list[str]:
+        """用户飞书来源本地行的 distinct space_id（多空间 D3/D8 原料）——
+        scheduled 作用域=可读空间 ∩ 本集（首导门判定基准）；不在可读集内的成员
+        即「远端消失空间」。参数绑定走 SQLAlchemy 表达式（零拼接）。"""
+        uid = _as_uuid(user_id)
+        feishu_col = KbDocument.parse_meta["feishu"]
+        space_col = feishu_col["space_id"].astext
+        async with get_session_factory()() as session:
+            result = await session.scalars(
+                select(space_col)
+                .where(
+                    KbDocument.user_id == uid,
+                    feishu_col.is_not(None),
+                    space_col.is_not(None),
+                )
+                .distinct()
+            )
+            return [str(value) for value in result.all() if value]
+
     async def create(self, fields: dict[str, Any]) -> str:
         """建行（worker 短事务——commit 后行对流水线/启动钩子可见）。"""
         row = KbDocument(**fields)
@@ -723,7 +849,8 @@ class FeishuImportWorker:
         self._purger = purger if purger is not None else MinioPrefixPurger()
         self._es_indexer = es_indexer
         self._bucket = bucket or TokenBucket()
-        self._deferred_step4: list[RemoteUnit] = []  # 判定序④收集器（计划期零拉取）
+        # 判定序④收集器不落实例字段（D9 结构消除）：per-space 局部列表——实例
+        # 字段会在连续空间间串状态（跨空间 mention 同源比对前提被破坏）。
         self._task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[str] | None = None
 
@@ -781,8 +908,13 @@ class FeishuImportWorker:
     async def process_job(self, job_id: str) -> str:
         """推进单任务至终态；返回终态语义：completed|failed|gone|aborted。
 
-        断点游标（cursor.processed_index）续跑：units 段按游标跳过已推进段；
-        deletions 段幂等（行已删时级联为 no-op）。进度五数自游标续算。
+        多空间两阶段（D1/D2）：一次触发=一行任务，作用域内全部空间先全量 walk
+        出各空间 plan（total_docs 触发时快照一次写定），再逐空间执行。断点游标
+        （cursor.spaces[space_id]）续跑：per-space units 段按游标跳过已推进段；
+        done_spaces 内空间续跑整体跳过（walk/判定/删除——防整文件重拉，D5）；
+        deletions 段幂等（行已删时级联为 no-op）。进度五数跨空间聚合、自游标
+        续算。空间级失败（root_error/连接层）进 failures 不置 failed——整任务
+        failed 仅限 resolve_spaces/list_spaces 整体失败（D7 终态语义）。
         """
         row = await self._jobs.load(job_id)
         if row is None:
@@ -812,143 +944,384 @@ class FeishuImportWorker:
             return "failed"
 
         try:
-            space_id = await resolve_space_id(
-                client, preferred_space_id=feishu_settings.space_id
-            )
+            spaces = await resolve_spaces(client)
         except FeishuClientError:
             await self._fail_job(job_id)
             raise
 
-        cursor: dict[str, Any] = dict(row.get("cursor") or {})
-        start_index = int(cursor.get("processed_index", 0))
+        cursor = _migrate_cursor(row.get("cursor"))
         progress: dict[str, int] = {**FIVE_ZERO_PROGRESS, **(row.get("progress") or {})}
         failures: list[dict[str, Any]] = list(row.get("failures") or [])
         stats: dict[str, Any] = dict(row.get("stats") or {})
         user_id = str(row["user_id"])
+        trigger = str(row.get("trigger") or "manual")
 
-        walk = await client.walk_space_tree(space_id)
-        # 评审 P1 完成性门原料：walk.errors（子树失败即停）/截断（深度 6/节点 2000
-        # 上限）→ units 缺席 ≠ 远端已删除——删除段见下方门
-        walk_incomplete = bool(walk.errors) or walk.truncated_nodes > 0 or walk.truncated_depth > 0
-        if start_index == 0:
-            for err in walk.errors:
-                # 子树遍历失败留痕（不中断整树——client 同语义）；非文档单元、不进
-                # 五数；仅首趟登记（断点续跑不重复追加）。评审 P3：failures 只存
-                # 归一短语+错误码——原始异常文本（含 parent token 等内部标识）仅落
-                # 服务端日志，不经 §4.9 端点外泄
+        # 作用域（D3）：manual=全部可读空间；scheduled=可读空间 ∩ 用户本地飞书行
+        # distinct space_ids（零本地行空间显式设门跳过+info 日志——新空间首导走
+        # 手动，绝不因 scheduled 顺带首导）。
+        local_space_ids = await self._docs.list_local_space_ids(user_id)
+        local_space_set = set(local_space_ids)
+        if trigger == "scheduled":
+            scope = []
+            for space in spaces:
+                if space.space_id in local_space_set:
+                    scope.append(space)
+                else:
+                    BusinessLog(
+                        message=(
+                            f"kb 同步作用域跳过（scheduled 零本地行空间——首导走手动）："
+                            f"space_id={space.space_id} name={space.name}"
+                        ),
+                        action="kb_import_scope_gate",
+                        entity="kb_import_job",
+                        entity_id=job_id,
+                    ).info()
+        else:
+            scope = list(spaces)
+
+        # 远端消失空间（D8：本地有行、list_spaces 无）——保守静默+warning 日志
+        # （space_id 属内部标识不进 failures/响应）；stats.spaces 记 local_rows
+        # 可观测；回收=手动 §4.5 删除（现状语义）。
+        readable_ids = {s.space_id for s in spaces}
+        disappeared: dict[str, int] = {}
+        for sid in local_space_ids:
+            if sid in readable_ids:
+                continue
+            rows = await self._docs.list_local_rows(user_id, space_id=sid)
+            disappeared[sid] = len(rows)
+            BusinessLog(
+                message=(
+                    f"kb 远端消失空间静默跳过（本地 {len(rows)} 行保留——回收走手动"
+                    f" §4.5 删除）：space_id={sid}"
+                ),
+                action="kb_import_scope_gate",
+                entity="kb_import_job",
+                entity_id=job_id,
+            ).warning()
+        for sid, count in disappeared.items():
+            stats["spaces"] = _merge_space_stats(stats.get("spaces"), {
+                "space_id": sid,
+                "name": "",
+                "total": 0,
+                "imported": 0,
+                "failed": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "local_rows": count,
+            })
+
+        # ---- 阶段一（D2）：全量 walk 作用域内未完成空间 + 各空间 plan ----
+        # 评审 P3（断点续跑窗内空间级失败条目防重复/陈旧）：对本轮将重 walk（非
+        # done）的空间，先剔除其既有 space_walk_failed 条目再重试登记——重试成功
+        # → 陈旧条目不残留；仍失败 → 本轮重新登记恰一条（failure_summary 计数不
+        # 虚高）；done 空间条目不受影响。条目无 space_id 键（内部标识不进条目），
+        # 按 title+category 匹配；同名空间且同轮重试时相互剔除后各自重新登记，
+        # 终态仍正确。
+        retry_titles = {
+            f"知识空间 {s.name or '未知'}"
+            for s in scope
+            if s.space_id not in cursor["done_spaces"]
+        }
+        if retry_titles:
+            failures[:] = [
+                e
+                for e in failures
+                if not (
+                    isinstance(e, dict)
+                    and e.get("category") == CATEGORY_SPACE_WALK_FAILED
+                    and e.get("title") in retry_titles
+                )
+            ]
+        plans: dict[str, _SpacePlan] = {}
+        for space in scope:
+            if space.space_id in cursor["done_spaces"]:
+                continue  # D5：done 空间续跑跳过 walk/判定/删除（防整文件重拉）
+            space_id = space.space_id
+            try:
+                walk = await client.walk_space_tree(space_id)
+            except FeishuClientError as exc:
+                # D7：walk 整体抛异常（连接层）同走空间级失败分支——该空间零导入
+                # 零删除、不落 done（下次同步重试），其余空间继续。
                 BusinessLog(
-                    message=f"kb walk 子树遍历失败留痕：{str(err)[:500]}",
+                    message=(
+                        f"kb 空间遍历失败（连接层）：space_id={space_id}"
+                        f" name={space.name} {_error_code_of(exc)}"
+                    ),
+                    action="kb_import_walk_error",
+                    entity="kb_import_job",
+                    entity_id=job_id,
+                ).warning(exc)
+                failures.append(_space_walk_failed_entry(space.name, _error_code_of(exc)))
+                plans[space_id] = _SpacePlan(
+                    space_id=space_id, name=space.name, plan=SyncPlan(), units=[],
+                    local_by_token={}, tokens=frozenset(), obj_map={},
+                    walk_incomplete=True, failed=True,
+                )
+                stats["spaces"] = _merge_space_stats(stats.get("spaces"), {
+                    "space_id": space_id, "name": space.name, "total": 0,
+                    "imported": 0, "failed": 0, "skipped": 0, "deleted": 0,
+                })
+                continue
+            if walk.root_error:
+                # D7：根层子树失败（整空间不可达）→ 空间级失败条目（仅此一条——
+                # 根层失败不重复走子树 errors 登记，避免同源双计）；零导入零删除、
+                # 处理完显式 continue 不落删除段；其余空间继续；不置 failed。
+                BusinessLog(
+                    message=(
+                        f"kb 空间级失败（根层遍历失败）：space_id={space_id}"
+                        f" name={space.name}"
+                        f" {_error_code_of(walk.errors[0] if walk.errors else '')}"
+                    ),
                     action="kb_import_walk_error",
                     entity="kb_import_job",
                     entity_id=job_id,
                 ).warning()
                 failures.append(
-                    {
-                        "title": "知识空间子树",
-                        "category": CATEGORY_PERMISSION_DENIED,
-                        "message": f"子树遍历失败，已跳过（{_error_code_of(err)}）",
-                        "document_id": None,
-                    }
+                    _space_walk_failed_entry(
+                        space.name, _error_code_of(walk.errors[0] if walk.errors else "")
+                    )
                 )
-
-        units = _walk_nodes_to_units(walk)
-        local_rows = await self._docs.list_local_rows(user_id, space_id=space_id)
-        local_by_token = {doc.node_token: doc for doc in local_rows}
-        # tokens/obj_map 前移（评审 P1）：判定序④重拉侧 map_blocks 须与 ingest 同参
-        # （known_node_tokens/obj_map 全量供给——mention_doc 解析同源），只依赖 units
-        tokens = frozenset(u.node_token for u in units)
-        obj_map = {u.node_token: u.obj_token for u in units}
-        plan = compute_sync_plan(
-            units, local_by_token, content_hash_fn=self._defer_step4_pull
-        )
-        plan = await self._resolve_deferred_step4(
-            plan, local_by_token, tokens=tokens, obj_map=obj_map, space_id=space_id
-        )
-        progress["total_docs"] = len(plan.units)
-
-        for index, unit in enumerate(plan.units):
-            if index < start_index:
-                continue  # 断点续跑：已推进段零重复拉取
-            if unit.action == "skip_trace":
-                progress["skipped_docs"] += 1
-                failures.append(_skip_trace_entry(unit.remote))
-            else:
-                existing = local_by_token.get(unit.remote.node_token)
-                if existing is not None:
-                    # 重导=整文档单元替换（api.md §4.7）：§4.5 同款三存储级联先删后建
-                    # ——替换删除不计入 stats.deleted_docs（净效果是替换非删除）
-                    await self._cascade_delete(existing, user_id=user_id)
-                imported, entry = await self._import_unit(
-                    unit.remote,
-                    space_id=space_id,
-                    client=client,
-                    user_id=user_id,
-                    tokens=tokens,
-                    obj_map=obj_map,
+                plans[space_id] = _SpacePlan(
+                    space_id=space_id, name=space.name, plan=SyncPlan(), units=[],
+                    local_by_token={}, tokens=frozenset(), obj_map={},
+                    walk_incomplete=True, failed=True,
                 )
-                if imported:
-                    progress["imported_docs"] += 1
+                stats["spaces"] = _merge_space_stats(stats.get("spaces"), {
+                    "space_id": space_id, "name": space.name, "total": 0,
+                    "imported": 0, "failed": 0, "skipped": 0, "deleted": 0,
+                })
+                continue
+            if space_id not in cursor[_CURSOR_REGISTERED_KEY]:
+                # walk errors 仅首趟登记（D5 显式标记——不能用游标 0 推断，零单元
+                # 空间每次续跑会重复登记）。评审 P3：failures 只存归一短语+错误码
+                # ——原始异常文本（含 parent token 等内部标识）仅落服务端日志，
+                # 不经 §4.9 端点外泄。
+                for err in walk.errors:
+                    BusinessLog(
+                        message=(
+                            f"kb walk 子树遍历失败留痕：space_id={space_id}"
+                            f" {str(err)[:500]}"
+                        ),
+                        action="kb_import_walk_error",
+                        entity="kb_import_job",
+                        entity_id=job_id,
+                    ).warning()
+                    failures.append(
+                        {
+                            # title 兜底用「未知」（评审 P3）：内部标识 space_id 不进
+                            # failures[]——§4.9 REST 外泄面纪律，与
+                            # _space_walk_failed_entry 兜底形态一致
+                            "title": f"知识空间 {space.name or '未知'} 子树",
+                            "category": CATEGORY_PERMISSION_DENIED,
+                            "message": f"子树遍历失败，已跳过（{_error_code_of(err)}）",
+                            "document_id": None,
+                        }
+                    )
+                cursor[_CURSOR_REGISTERED_KEY].append(space_id)
+            units = _walk_nodes_to_units(walk)
+            local_rows = await self._docs.list_local_rows(user_id, space_id=space_id)
+            local_by_token = {doc.node_token: doc for doc in local_rows}
+            # tokens/obj_map 前移（评审 P1）：判定序④重拉侧 map_blocks 须与 ingest
+            # 同参（known_node_tokens/obj_map 全量供给——mention_doc 解析同源），
+            # 只依赖本空间 units（D9 per-space 隔离）。
+            tokens = frozenset(u.node_token for u in units)
+            obj_map = {u.node_token: u.obj_token for u in units}
+            deferred: list[RemoteUnit] = []  # per-space 局部收集器（D9 结构消除）
+
+            def _defer_step4_pull(unit: RemoteUnit) -> str:
+                deferred.append(unit)
+                return _DEFERRED_STEP4_SENTINEL
+
+            plan = compute_sync_plan(units, local_by_token, content_hash_fn=_defer_step4_pull)
+            plan = await self._resolve_deferred_step4(
+                plan, local_by_token, deferred=deferred,
+                tokens=tokens, obj_map=obj_map, space_id=space_id,
+            )
+            # P1 完成性门原料（per-space）：walk.errors（子树失败即停）/截断（深度
+            # 6/节点 2000 上限）→ units 缺席 ≠ 远端已删除——删除段见下方门
+            walk_incomplete = (
+                bool(walk.errors) or walk.truncated_nodes > 0 or walk.truncated_depth > 0
+            )
+            plans[space_id] = _SpacePlan(
+                space_id=space_id, name=space.name, plan=plan, units=units,
+                local_by_token=local_by_token, tokens=tokens, obj_map=obj_map,
+                walk_incomplete=walk_incomplete,
+            )
+
+        # D2：total_docs 触发时快照——阶段一一次写定不随执行跳增（api.md §4.9
+        # 「按触发时快照计数」）；续跑保留既有快照（done 空间未重 walk，重 derive
+        # 会缩水）。
+        planned_total = sum(len(p.plan.units) for p in plans.values() if not p.failed)
+        if not progress["total_docs"]:
+            progress["total_docs"] = planned_total
+        # 阶段一落列：cursor（迁移形态+首趟登记标记）/五数/失败清单/stats 一次写定
+        await self._jobs.transition(
+            job_id,
+            expect={"running"},
+            to="running",
+            fields={
+                "cursor": cursor,
+                "progress": progress,
+                "failures": failures,
+                "stats": stats,
+            },
+        )
+
+        # ---- 阶段二（D2）：逐空间执行 ----
+        for space in scope:
+            sp = plans.get(space.space_id)
+            if sp is None:
+                continue  # done 空间（续跑）——walk/判定/删除已在上次会话完成
+            space_id = sp.space_id
+            if sp.failed:
+                continue  # D7：空间级失败显式 continue——零导入零删除不落删除段
+            # per-space 计数（续跑自 stats.spaces 既有条目累加；聚合五数为权威，
+            # 本分解为可观测面——崩溃窗内允许粗粒度）
+            prev_entry = next(
+                (
+                    e
+                    for e in (stats.get("spaces") or [])
+                    if isinstance(e, dict) and str(e.get("space_id") or "") == space_id
+                ),
+                None,
+            )
+            space_imported = int((prev_entry or {}).get("imported") or 0)
+            space_failed = int((prev_entry or {}).get("failed") or 0)
+            space_skipped = int((prev_entry or {}).get("skipped") or 0)
+            space_deleted = int((prev_entry or {}).get("deleted") or 0)
+            start_index = int(cursor["spaces"].get(space_id, 0))
+            for index, unit in enumerate(sp.plan.units):
+                if index < start_index:
+                    continue  # 断点续跑：已推进段零重复拉取
+                if unit.action == "skip_trace":
+                    progress["skipped_docs"] += 1
+                    space_skipped += 1
+                    failures.append(_skip_trace_entry(unit.remote))
                 else:
-                    progress["failed_docs"] += 1
-                    if entry is not None:
-                        failures.append(entry)
-            progress["processed_docs"] += 1
-            # 逐单元推进落列（断点游标 + 五数 + 失败清单；乐观卫 expect=running）
+                    existing = sp.local_by_token.get(unit.remote.node_token)
+                    if existing is not None:
+                        # 重导=整文档单元替换（api.md §4.7）：§4.5 同款三存储级联
+                        # 先删后建——替换删除不计入 stats.deleted_docs（净效果是
+                        # 替换非删除）
+                        await self._cascade_delete(
+                            existing, user_id=user_id, job_id=job_id, space_id=space_id
+                        )
+                    imported, entry = await self._import_unit(
+                        unit.remote,
+                        space_id=space_id,
+                        client=client,
+                        user_id=user_id,
+                        tokens=sp.tokens,
+                        obj_map=sp.obj_map,
+                    )
+                    if imported:
+                        progress["imported_docs"] += 1
+                        space_imported += 1
+                    else:
+                        progress["failed_docs"] += 1
+                        space_failed += 1
+                        if entry is not None:
+                            failures.append(entry)
+                progress["processed_docs"] += 1
+                cursor["spaces"][space_id] = index + 1
+                # 逐单元推进落列（per-space 断点游标 + 五数 + 失败清单；乐观卫
+                # expect=running）
+                await self._jobs.transition(
+                    job_id,
+                    expect={"running"},
+                    to="running",
+                    fields={
+                        "cursor": cursor,
+                        "progress": progress,
+                        "failures": failures,
+                    },
+                )
+
+            # 删除段（C5=(a)，per-space 删除门 D6）：差集 → §4.5 同款三存储级联；
+            # 幂等（行已删 no-op）。删除只对「本空间完整 walk 证明远端已不存在」的
+            # 差集执行——
+            # ① walk 不完整（子树失败/截断）：units 缺席 ≠ 已删除，本空间跳过删除
+            #    留待下次完整 walk（导入段不受影响，照常推进）；
+            # ② 远端零文档单元而本地非空：「空响应」不判「已清空」（API 静默空集
+            #    防御）——真清空的空间走手动 §4.5 删除，diff 永不承担全删动作。
+            deletions = sp.plan.deletions
+            if sp.walk_incomplete:
+                deletions = []
+                BusinessLog(
+                    message=(
+                        f"kb 差集删除跳过：space_id={space_id} walk 不完整（子树失败/"
+                        "截断）——远端状态未知，留待下次完整遍历（P1 完成性门）"
+                    ),
+                    action="kb_import_deletion_gate",
+                    entity="kb_import_job",
+                    entity_id=job_id,
+                ).warning()
+            elif not sp.units and sp.local_by_token:
+                deletions = []
+                BusinessLog(
+                    message=(
+                        f"kb 差集删除跳过：space_id={space_id} 远端零文档单元而本地"
+                        f" {len(sp.local_by_token)} 行——空响应不判已清空（P1 完成性"
+                        "门，真清空走手动删除）"
+                    ),
+                    action="kb_import_deletion_gate",
+                    entity="kb_import_job",
+                    entity_id=job_id,
+                ).warning()
+            deleted = 0
+            for doc in deletions:
+                if await self._cascade_delete(
+                    doc, user_id=user_id, job_id=job_id, space_id=space_id
+                ):
+                    deleted += 1
+            if deleted:
+                # 计数入 stats 不进五数（api.md §4.7 钉注）；跨断点续跑累加（重删幂等）
+                stats["deleted_docs"] = int(stats.get("deleted_docs") or 0) + deleted
+                space_deleted += deleted
+            # D10：stats.spaces per-space 条目 + 每空间结束 transition 一次落列
+            # （cursor/progress/failures/stats 同点持久——stats.deleted_docs/
+            # stats.spaces 随点落列防续跑丢计数）
+            stats["spaces"] = _merge_space_stats(stats.get("spaces"), {
+                "space_id": space_id,
+                "name": sp.name,
+                "total": len(sp.plan.units),
+                "imported": space_imported,
+                "failed": space_failed,
+                "skipped": space_skipped,
+                "deleted": space_deleted,
+            })
+            cursor["done_spaces"].append(space_id)
             await self._jobs.transition(
                 job_id,
                 expect={"running"},
                 to="running",
                 fields={
-                    "cursor": {"space_id": space_id, "processed_index": index + 1},
+                    "cursor": cursor,
                     "progress": progress,
                     "failures": failures,
+                    "stats": stats,
                 },
             )
 
-        # 删除段（C5=(a)）：差集 → §4.5 同款三存储级联；幂等（行已删 no-op）。
-        # 评审 P1 完成性门：删除只对「完整 walk 证明远端已不存在」的差集执行——
-        # ① walk 不完整（子树失败/截断）：units 缺席 ≠ 已删除，本轮跳过删除留待
-        #   下次完整 walk（导入段不受影响，照常推进）；
-        # ② 远端零文档单元而本地非空：「空响应」不判「已清空」（API 静默空集防御）
-        #   ——真清空的空间走手动 §4.5 删除，diff 永不承担全删动作。
-        deletions = plan.deletions
-        if walk_incomplete:
-            deletions = []
-            BusinessLog(
-                message="kb 差集删除跳过：walk 不完整（子树失败/截断）——远端状态未知，"
-                "留待下次完整遍历（P1 完成性门）",
-                action="kb_import_deletion_gate",
-                entity="kb_import_job",
-                entity_id=job_id,
-            ).warning()
-        elif not units and local_by_token:
-            deletions = []
-            BusinessLog(
-                message=f"kb 差集删除跳过：远端零文档单元而本地 {len(local_by_token)} 行"
-                "——空响应不判已清空（P1 完成性门，真清空走手动删除）",
-                action="kb_import_deletion_gate",
-                entity="kb_import_job",
-                entity_id=job_id,
-            ).warning()
-        deleted = 0
-        for doc in deletions:
-            if await self._cascade_delete(doc, user_id=user_id, job_id=job_id):
-                deleted += 1
-        if deleted:
-            # 计数入 stats 不进五数（api.md §4.7 钉注）；跨断点续跑累加（重删幂等）
-            stats["deleted_docs"] = int(stats.get("deleted_docs") or 0) + deleted
-
+        # 终态（D10 补写 failures——既有缺陷：终态只写 finished_at/progress/stats，
+        # 最后空间的条目会静默丢失）
         await self._jobs.transition(
             job_id,
             expect={"running"},
             to="completed",
-            fields={"finished_at": datetime.now(UTC), "progress": progress, "stats": stats},
+            fields={
+                "finished_at": datetime.now(UTC),
+                "progress": progress,
+                "stats": stats,
+                "failures": failures,
+            },
         )
         BusinessLog(
             message=(
-                f"kb 导入任务完成：total={progress['total_docs']}"
+                f"kb 导入任务完成：spaces={len(scope)} total={progress['total_docs']}"
                 f" imported={progress['imported_docs']} failed={progress['failed_docs']}"
-                f" skipped={progress['skipped_docs']} deleted={deleted}"
+                f" skipped={progress['skipped_docs']}"
+                f" deleted={int(stats.get('deleted_docs') or 0)}"
             ),
             action="kb_import_job",
             entity="kb_import_job",
@@ -964,28 +1337,23 @@ class FeishuImportWorker:
             fields={"finished_at": datetime.now(UTC)},
         )
 
-    def _defer_step4_pull(self, unit: RemoteUnit) -> str:
-        """判定序④收集器（计划期零内容拉取）：④ 命中的单元登记待精判并返回哨兵
-        （哨兵≠本地哈希 → 先按候选入计划）；随后 _resolve_deferred_step4 逐一
-        重拉 content_hash 精确裁决（不同才重导）。"""
-        self._deferred_step4.append(unit)
-        return "<deferred-step4>"
-
     async def _resolve_deferred_step4(
         self,
         plan: SyncPlan,
         local_by_token: dict[str, LocalDoc],
         *,
+        deferred: list[RemoteUnit],
         tokens: frozenset[str],
         obj_map: dict[str, str],
         space_id: str,
     ) -> SyncPlan:
         """④ 候选精判：重拉内容 → content_hash 同源比对——相同则移出计划（⑤ 出口）。
 
-        tokens/obj_map/space_id 全量透传重拉侧（评审 P1）：与 ingest 同参是「同源
-        比对」的结构前提——mention_doc 解析与 sheet 回填两侧不一致时 hash 恒异 →
-        obj_edit_time 缺失文档每轮恒判「变更」级联重导死循环。"""
-        deferred, self._deferred_step4 = self._deferred_step4, []
+        `deferred` 由调用方按空间传入（D9 结构消除——收集器为每空间局部列表，
+        实例字段会在连续空间间串状态）；tokens/obj_map/space_id 全量透传重拉侧
+        （评审 P1）：与 ingest 同参是「同源比对」的结构前提——mention_doc 解析与
+        sheet 回填两侧不一致时 hash 恒异 → obj_edit_time 缺失文档每轮恒判「变更」
+        级联重导死循环。"""
         if not deferred:
             return plan
         deferred_tokens = {u.node_token for u in deferred}
@@ -1389,14 +1757,15 @@ class FeishuImportWorker:
             return "<pull-failed>"
 
     async def _cascade_delete(
-        self, doc: LocalDoc, *, user_id: str, job_id: str = ""
+        self, doc: LocalDoc, *, user_id: str, job_id: str = "", space_id: str = ""
     ) -> bool:
         """§4.5 同款三存储级联：pg 行删（chunks FK CASCADE + sources 反向清理）→
         ES 删除腿（B18 seam，None=零操作）→ MinIO 前缀清理 best-effort。
 
         评审 P2 审计留痕：删除前逐文档 BusinessLog（document_id/node_token/title/
-        job_id，action=kb_import_cascade_delete）——后台销毁性动作可回查（§4.5
-        手动删除尚有 kb_purge 日志，此处对齐审计粒度）。
+        job_id/space_id，action=kb_import_cascade_delete——多空间 D10：级联删除
+        日志加 space_id=）——后台销毁性动作可回查（§4.5 手动删除尚有 kb_purge
+        日志，此处对齐审计粒度）。
         返回删除是否发生（行不存在=并发已删 → False，幂等）。
         """
         if not await self._docs.exists(doc.document_id):
@@ -1405,7 +1774,7 @@ class FeishuImportWorker:
             message=(
                 f"kb 差集级联删除：document_id={doc.document_id}"
                 f" node_token={doc.node_token} title={doc.title or ''}"
-                f" job_id={job_id}"
+                f" job_id={job_id} space_id={space_id}"
             ),
             action="kb_import_cascade_delete",
             entity="kb_document",
@@ -1450,16 +1819,26 @@ async def scheduled_sync_once(
     docs: FeishuImportDocRepository,
     client_provider: Callable[[], FeishuClient],
     enqueue: Callable[[str], None],
-    preferred_space_id: str | None = None,
 ) -> int:
     """定时全量 diff 单轮（crons/feishu_sync.py 周期体）——返回建行数。
 
+    多空间化（D11，2026-11-30 用户裁决全空间遍历）：
     - 撞进行中任务（任意 pending/running）→ 本轮跳过不建行（G7）；
-    - 服务对象=已有飞书来源文档的用户（定时 diff 只服务存量导入用户——首导走手动）；
+    - 逐空间 walk+判定：每空间 walk 一次供所有 user 共享（惰性缓存——大空间不重
+      walk）；完整性门/空响应门/首导门都 per-space（该空间零贡献其余照常——不再
+      整轮放弃）；
+    - per user×per space diff（循环顺序=外层 users 内层 spaces）；任一 (user,space)
+      meaningful → 为该 user 建 1 行（D1 单任务多空间——零变化 REST 面）；
+    - 首导门（D3 判定侧锁）：用户零本地行空间跳过+info 日志——新空间首导走手动；
+      执行侧同款锁在 worker.process_job（trigger 作用域）；
+    - 建行前复查 has_active（G7：多空间 walk 窗口内手动建行防绕过）；
+    - 建行日志跨空间聚合（spaces/imports/deletions 汇总）；
     - 判定侧不重拉内容（content_hash_fn=None——④ 单元保守视为候选，建行交 worker
       执行期精确判定）；
     - diff 零变更且无删除 → 不建行（仅日志）；仅删除也建行（轻审 P2 钉明——
-      trigger=scheduled、建行五数为 0，删除计数由执行期入 stats.deleted_docs）。
+      trigger=scheduled、建行五数为 0，删除计数由执行期入 stats.deleted_docs）；
+    - 服务对象=已有飞书来源文档的用户（定时 diff 只服务存量导入用户——首导走
+      手动）。
     """
     try:
         client = client_provider()
@@ -1478,44 +1857,98 @@ async def scheduled_sync_once(
     users = await docs.list_feishu_user_ids()
     if not users:
         return 0
-    space_id = await resolve_space_id(
-        client,
-        preferred_space_id=(
-            feishu_settings.space_id if preferred_space_id is None else preferred_space_id
-        ),
-    )
-    walk = await client.walk_space_tree(space_id)
-    # 评审 P1 完成性门（定时判定侧同口径）：walk 不完整（子树失败/截断）或远端零
-    # 文档单元而本地非空 → 远端状态未知 → 本轮零建行（plan.meaningful 因差集为真
-    # 也不建——「未知即删」不被授权，api.md §4.7 C5=(a) 只授权删「远端已不存在」）
-    if (
-        walk.errors
-        or walk.truncated_nodes > 0
-        or walk.truncated_depth > 0
-    ):
-        BusinessLog(
-            message="kb 定时同步跳过：walk 不完整（子树失败/截断）——远端状态未知，"
-            "本轮零建行（P1 完成性门）",
-            action="kb_import_sync",
-        ).warning()
-        return 0
-    units = _walk_nodes_to_units(walk)
-    if not units:
-        BusinessLog(
-            message="kb 定时同步跳过：远端零文档单元——空响应不判已清空"
-            "（P1 完成性门；真清空走手动删除）",
-            action="kb_import_sync",
-        ).warning()
-        return 0
+    spaces = await resolve_spaces(client)
+    units_by_space: dict[str, list[RemoteUnit] | None] = {}
+
+    async def _space_units(space: Any) -> list[RemoteUnit] | None:
+        """per-space walk 惰性缓存（每空间一次共享）；完整性门/空响应门/连接失败
+        → None（该空间零贡献其余照常——P1 完成性门 per-space，不再整轮放弃）。"""
+        cached = units_by_space.get(space.space_id, _UNSET)
+        if cached is not _UNSET:
+            return cached  # type: ignore[return-value]
+        try:
+            walk = await client.walk_space_tree(space.space_id)
+        except FeishuClientError as exc:
+            BusinessLog(
+                message=(
+                    "kb 定时同步空间遍历失败（连接层）——该空间零贡献："
+                    f"space_id={space.space_id}"
+                ),
+                action="kb_import_sync",
+            ).warning(exc)
+            units_by_space[space.space_id] = None
+            return None
+        # P1 完成性门（判定侧 per-space）：walk 不完整（root_error/子树失败/截断）
+        # → 远端状态未知 → 该空间零建行原料（「未知即删」不被授权，api.md §4.7
+        # C5=(a) 只授权删「远端已不存在」）
+        if (
+            walk.root_error
+            or walk.errors
+            or walk.truncated_nodes > 0
+            or walk.truncated_depth > 0
+        ):
+            BusinessLog(
+                message=(
+                    "kb 定时同步空间门（walk 不完整/root_error）——该空间零贡献："
+                    f"space_id={space.space_id}"
+                ),
+                action="kb_import_sync",
+            ).warning()
+            units_by_space[space.space_id] = None
+            return None
+        units = _walk_nodes_to_units(walk)
+        if not units:
+            BusinessLog(
+                message=(
+                    "kb 定时同步空间门（远端零文档单元）——该空间零贡献"
+                    "（空响应不判已清空，真清空走手动删除）："
+                    f"space_id={space.space_id}"
+                ),
+                action="kb_import_sync",
+            ).warning()
+            units_by_space[space.space_id] = None
+            return None
+        units_by_space[space.space_id] = units
+        return units
+
     created = 0
-    for user_id in users:
-        local_rows = await docs.list_local_rows(user_id, space_id=space_id)
-        plan = compute_sync_plan(
-            units, {d.node_token: d for d in local_rows}, content_hash_fn=None
-        )
-        if not plan.meaningful:
+    for user_id in users:  # 循环顺序=外层 users 内层 spaces（D11）
+        local_space_ids = set(await docs.list_local_space_ids(user_id))
+        meaningful: list[tuple[Any, SyncPlan]] = []
+        for space in spaces:
+            if space.space_id not in local_space_ids:
+                # 首导门（D3 判定侧锁）：零本地行空间跳过+info 日志——新空间首导
+                # 走手动（MS-3；执行侧同款锁在 worker.process_job trigger 作用域）
+                BusinessLog(
+                    message=(
+                        "kb 定时同步首导门跳过（零本地行空间）："
+                        f"space_id={space.space_id} name={space.name}"
+                    ),
+                    action="kb_import_sync",
+                ).info()
+                continue
+            units = await _space_units(space)
+            if units is None:
+                continue  # 门挡——该空间零贡献其余照常（MS-2）
+            local_rows = await docs.list_local_rows(user_id, space_id=space.space_id)
+            plan = compute_sync_plan(
+                units, {d.node_token: d for d in local_rows}, content_hash_fn=None
+            )
+            if plan.meaningful:
+                meaningful.append((space, plan))
+        if not meaningful:
             BusinessLog(
                 message=f"kb 定时同步零变更（user={user_id[:8]}…）——不建行",
+                action="kb_import_sync",
+            ).info()
+            continue
+        # G7 建行前复查（多空间 walk 窗口内手动建行防绕过——MS-5）
+        if await jobs.has_active():
+            BusinessLog(
+                message=(
+                    "kb 定时同步跳过：walk 窗口内出现进行中任务"
+                    f"（user={user_id[:8]}… 本轮不建行）"
+                ),
                 action="kb_import_sync",
             ).info()
             continue
@@ -1527,8 +1960,9 @@ async def scheduled_sync_once(
         BusinessLog(
             message=(
                 f"kb 定时同步建行：user={user_id[:8]}… job={job_id[:8]}…"
-                f" imports={sum(1 for u in plan.units if u.action == 'import')}"
-                f" deletions={len(plan.deletions)}"
+                f" spaces={len(meaningful)}"
+                f" imports={sum(1 for _s, p in meaningful for u in p.units if u.action == 'import')}"
+                f" deletions={sum(len(p.deletions) for _s, p in meaningful)}"
             ),
             action="kb_import_sync",
         ).info()

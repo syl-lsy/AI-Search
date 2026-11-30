@@ -305,4 +305,6 @@ async def test_deep_planner_node_no_longer_emits_running(
 
     assert ("plan", "running") not in emitted  # running 归 TurnRunner 图前发布
     assert ("plan", "done") in emitted
-    assert set(update) <= {"subtopics", "outline", "query_type", "time_range"}  # 真节点四键产出
+    # 真节点五键产出（M4 批次 1 段 2 +needs_code_exec 信号键——nacos §1 v1.51）
+    assert set(update) <= {"subtopics", "outline", "query_type", "time_range", "needs_code_exec"}
+    assert update.get("needs_code_exec") is False  # 旧模板六字段 fixture → 缺省 False

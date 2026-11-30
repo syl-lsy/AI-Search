@@ -426,8 +426,10 @@ _DEEP_OUTPUT_KEYS = {
     "degraded",
     "degraded_reason",
     "errors",
-    # v1.24 落痕批：deep 门同构产出键（审计行 gate_payload 源，mode="deep"）
-    "kb_gate_audit",
+    # M4 批次 1 段 2（REQ-023 code_exec 链路三键——planner 信号/writer 注入块/产物清单）
+    "needs_code_exec",
+    "code_exec_summary",
+    "code_exec_artifacts",
 }
 #: 本批新增的 deep 投影键（普通类型逐键对齐 DeepState）；degraded/subagent_reports
 #: 不在内——degraded 维持普通布尔（两侧同型但批次 3 guards 再定）；subagent_reports
@@ -471,6 +473,18 @@ def test_main_state_backfills_all_deep_outputs() -> None:
     updates 回填不丢失（report_md/usage_total/degraded_reason 等 TurnRunner 终态消费面）。"""
     assert _DEEP_OUTPUT_KEYS <= set(MainState.__annotations__)
     assert _DEEP_OUTPUT_KEYS <= set(DeepState.__annotations__)
+
+
+def test_fast_graph_never_mounts_code_exec() -> None:
+    """REQ-023 共识约束「快速模式永不挂载」结构哨兵：fast 编译图节点集物理不含
+    code_exec（deep 图正向挂载对照）；B15 AST 哨兵先例同源——结构级保证非约定级。"""
+    from app.agent.graphs.deep import graph as deep_graph
+    from app.agent.graphs.fast import graph as fast_graph
+
+    fast_nodes = set(fast_graph.get_graph().nodes)
+    deep_nodes = set(deep_graph.get_graph().nodes)
+    assert "code_exec" not in fast_nodes
+    assert "code_exec" in deep_nodes
 
 
 def test_main_state_deep_output_types_align_with_deep_state() -> None:

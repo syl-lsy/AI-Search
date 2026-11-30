@@ -447,7 +447,9 @@ services:
       start_period: 30s          # jieba adapter 多 search 线程初始化 + JVM 冷启动慢（探针 §4）
 
   # ═══════════════════ 执行面 · OpenSandbox（本批用户裁决提前部署，不挂 profile）═══════════════════
-  # 应用侧仍 SANDBOX_ENABLED=false（不启用），仅验基建面（M4 深验顺延）
+  # 【M4 批次 1 段 2 注释修正（OQ-38 mandate）】应用侧 SANDBOX_ENABLED 为连接总闸
+  # （缺省 false；行为开关=Agent Spec deep.code_exec_enabled 热更，双开关门相与——
+  # api.md §7.4 v1.42 code_exec 形态段），消费面已随 M4 批次 1 接线
   opensandbox:
     image: docker.io/opensandbox/server:release-1.1.0
     restart: unless-stopped
@@ -464,7 +466,8 @@ services:
       - ./deploy/sandbox/opensandbox_config.toml:/etc/opensandbox/config.toml:ro
       - opensandbox_server_data:/root/.opensandbox         # server 元数据（SQLite 等）
       - ./data/sandbox:/root/.opensandbox/artifacts        # 产物卷：宿主 ./data/sandbox ↔ 容器产物根
-                                                           # （.env SANDBOX_ARTIFACTS_DIR 同路径；M4 直传 MinIO 为主通道，本卷兜底留存）
+                                                           # （.env SANDBOX_ARTIFACTS_DIR 同路径；【OQ-38 拍板】本机映射目录为事实源，
+                                                           #  零 MinIO 入产物主链——原「M4 直传 MinIO 为主通道」注释表述作废）
     # 无 healthcheck：opensandbox server 镜像为 Go 静态二进制、无 curl/wget 可保证——探测留宿主侧
     # （scripts/infra_smoke/sandbox_smoke.py 直探 127.0.0.1:8801）
 

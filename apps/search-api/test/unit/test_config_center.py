@@ -374,6 +374,52 @@ class TestNacosInitScriptParity:
         script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
         assert script_spec["hitl"] == BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]
 
+    def test_spec_deep_code_exec_keys_parity(self):
+        """§3 v1.51（M4 批次 1 段 2）：code_exec 四键双投影显式一致 + validator
+        消费面（defaults.py:199-202 / validator.py:725-728 / scripts/nacos_init.py
+        :226-229 三源——缺省 false 灰度安全 OQ-13）。"""
+        module = self._load_script_module()
+        script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
+        for side in (script_spec["deep"], BUILTIN_DEFAULTS[SPEC_DATA_ID]["deep"]):
+            assert side["code_exec_enabled"] is False
+            assert side["code_exec_timeout_s"] == 120
+            assert side["code_exec_cpu_limit"] == 1.0
+            assert side["code_exec_mem_limit_mb"] == 1024
+
+
+class TestCodeExecPromptSeedParity:
+    """§1 v1.51（M4 批次 1 段 2）：deep.planner 输出 schema 串含 needs_code_exec
+    第七字段 + deep.report_writer 模板含 code_exec_block 注入位——prompts dataId
+    双投影（defaults/nacos_init 整份 equality 由 TestNacosInitScriptParity 全量兜，
+    本组按片段断言给可读失败定位；渲染器缺变量 fail-fast——发布次序=先码后 prompts）。"""
+
+    _SCHEMA_FRAGMENT = '"needs_code_exec":false'
+
+    @staticmethod
+    def _prompts_of(side_source: str) -> dict:
+        """prompts 载荷键面（defaults/nacos_init 同构：{"prompts": {key: text}}）。"""
+        prompts_data_id = "ai_search.agent.prompts.json"
+        if side_source == "defaults":
+            return BUILTIN_DEFAULTS[prompts_data_id]["prompts"]
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[4] / "scripts" / "nacos_init.py"
+        spec = importlib.util.spec_from_file_location("nacos_init_prompt_parity", script_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return dict(module.DATA_IDS)[prompts_data_id]["prompts"]
+
+    def test_deep_planner_schema_has_needs_code_exec_both_sides(self):
+        for source in ("defaults", "nacos_init"):
+            prompt = self._prompts_of(source)["deep.planner"]
+            assert self._SCHEMA_FRAGMENT in prompt, source
+            assert "needs_code_exec" in prompt, source
+
+    def test_deep_report_writer_has_code_exec_block_placeholder_both_sides(self):
+        for source in ("defaults", "nacos_init"):
+            prompt = self._prompts_of(source)["deep.report_writer"]
+            assert "{{code_exec_block}}" in prompt, source
+
 
 class TestHitlSeedDefaults:
     """§3 hitl 节 v1.50 B22 HITL 审批门种子（11 键，nacos-config.md §3 v1.50）。

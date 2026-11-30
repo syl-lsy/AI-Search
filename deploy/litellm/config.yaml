@@ -86,6 +86,17 @@ model_list:
       mode: chat
       input_cost_per_token: 5.634e-08       # ¥0.4/M 输入·¥1.4/M 输出 @7.1（2026-11-06 智谱定价页）
       output_cost_per_token: 1.972e-07
+  - model_name: chat-multimodal-glm
+    litellm_params:
+      model: openai/GLM-5.3-flash                   # OQ-37 裁决：上游=GLM-5.3-flash（槽位名沿 nacos model.mapping.vision 现值，零契约漂移）
+      api_base: os.environ/ZHIPU_CODING_PLAN_BASE_URL
+      api_key: os.environ/ZHIPU_CODING_PLAN_API_KEY
+      allowed_fails: 3
+      cooldown_time: 60
+    model_info:
+      mode: chat
+      input_cost_per_token: 5.634e-08       # 同 chat-speed-glm（同上游定价）
+      output_cost_per_token: 1.972e-07
   - model_name: chat-speed-deepseek
     litellm_params:
       model: openai/deepseek-flash                  # TODO(S0-B组-逐字核对)：flash 档位名以控制台逐字核对为准

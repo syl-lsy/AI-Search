@@ -4,7 +4,7 @@
  * 适用边界：localStorage 读值、JSON.parse、拦截器返回等 unknown 形态——
  * 一律先经本模块守卫收窄再使用；API 数据的具体形态收窄依赖 src/types/api.d.ts 镜像（§8.5）。
  */
-import type { ChatModelKey, OnConflictStrategy } from '@/types/api'
+import type { ArtifactListItem, ChatModelKey, OnConflictStrategy } from '@/types/api'
 import type { AppLocale } from '@/i18n'
 
 /** §8.9③ 基础守卫：对象形态 */
@@ -66,4 +66,38 @@ export function isUuid(value: unknown): value is string {
 /** 图片/链接协议白名单（frontend-api.md §2：渲染前校验 ^https?://） */
 export function isHttpUrl(value: unknown): value is string {
   return typeof value === 'string' && /^https?:\/\//i.test(value)
+}
+
+/* ---------- REQ-024 产物面板（api.md §5.2 v1.36 冻结八键——消费面运行时防线） ---------- */
+
+const ARTIFACT_TYPES: readonly ArtifactListItem['artifact_type'][] = ['report', 'code_output']
+
+/**
+ * §5.2 产物列表条目守卫（artifactStore 消费面，沿 followups「非法静默丢弃」先例——§8.9⑥
+ * 盲区口径的运行时防线）：八键逐字 + artifact_type 封闭枚举 + 两 id 过 isUuid（UUID v4，
+ * api.md §0）；size_bytes 须有限数值。
+ */
+export function isArtifactListItem(value: unknown): value is ArtifactListItem {
+  if (!isRecord(value)) return false
+  return (
+    isUuid(value.artifact_id) &&
+    ARTIFACT_TYPES.some((t) => t === value.artifact_type) &&
+    typeof value.filename === 'string' &&
+    typeof value.size_bytes === 'number' &&
+    Number.isFinite(value.size_bytes) &&
+    typeof value.content_type === 'string' &&
+    isUuid(value.turn_id) &&
+    typeof value.created_at === 'string' &&
+    typeof value.download_path === 'string'
+  )
+}
+
+/** §5.2 响应 data 守卫（{total:number, items:array}——items 条目级校验由 isArtifactListItem 承担） */
+export function isArtifactListData(value: unknown): value is { total: number; items: unknown[] } {
+  return (
+    isRecord(value) &&
+    typeof value.total === 'number' &&
+    Number.isFinite(value.total) &&
+    Array.isArray(value.items)
+  )
 }

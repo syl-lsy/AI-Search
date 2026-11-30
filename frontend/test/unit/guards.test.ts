@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import {
   isAppLocale,
+  isArtifactListItem,
+  isArtifactListData,
   isChatModelKey,
   isOnConflictStrategy,
   isRecord,
@@ -54,5 +56,47 @@ describe('guards（§8.9③ 无类型边界守卫）', () => {
     expect(isUuid('7d2f0a1e-1c3b-9e5a-9d8f-0a1b2c3d4e5f')).toBe(false) // 非 v4 版本位
     expect(isUuid('not-a-uuid')).toBe(false)
     expect(isUuid(123)).toBe(false)
+  })
+
+  /* ---------- REQ-024 产物面板（api.md §5.2 v1.36 冻结八键——消费面运行时防线） ---------- */
+
+  /** §5.2 冻结八键合法条目（artifact_id/turn_id 为 v4 版本位合法值） */
+  const validArtifactItem = {
+    artifact_id: 'b0af0001-0000-4000-8000-000000000001',
+    artifact_type: 'report',
+    filename: 'report_20261101_1614.md',
+    size_bytes: 18342,
+    content_type: 'text/markdown',
+    turn_id: 'c31b9d74-2a41-4f6e-b3c2-5d6e7f809a1b',
+    created_at: '2026-11-01T08:14:40Z',
+    download_path: '/api/v1/threads/7d2f0a1e-1c3b-4e5a-9d8f-0a1b2c3d4e5f/artifacts/b0af0001-0000-4000-8000-000000000001/download',
+  }
+
+  it('isArtifactListItem：§5.2 八键齐备合法条目通过（report / code_output 两枚举）', () => {
+    expect(isArtifactListItem(validArtifactItem)).toBe(true)
+    expect(isArtifactListItem({ ...validArtifactItem, artifact_type: 'code_output' })).toBe(true)
+  })
+
+  it('isArtifactListItem：八键任一缺失/类型漂移拒绝（artifact_type 非法枚举 / size 非数值 / id 非 UUID）', () => {
+    for (const key of ['artifact_id', 'filename', 'size_bytes', 'content_type', 'turn_id', 'created_at', 'download_path'] as const) {
+      const broken: Record<string, unknown> = { ...validArtifactItem }
+      delete broken[key]
+      expect(isArtifactListItem(broken), `缺键 ${key} 应拒绝`).toBe(false)
+    }
+    expect(isArtifactListItem({ ...validArtifactItem, artifact_type: 'image' })).toBe(false)
+    expect(isArtifactListItem({ ...validArtifactItem, size_bytes: '18342' })).toBe(false)
+    expect(isArtifactListItem({ ...validArtifactItem, artifact_id: 'not-a-uuid' })).toBe(false)
+    expect(isArtifactListItem(null)).toBe(false)
+    expect(isArtifactListItem('item')).toBe(false)
+    expect(isArtifactListItem([validArtifactItem])).toBe(false)
+  })
+
+  it('isArtifactListData：§5.2 信封 data 形态 {total:number, items:array}', () => {
+    expect(isArtifactListData({ total: 2, items: [validArtifactItem] })).toBe(true)
+    expect(isArtifactListData({ total: 0, items: [] })).toBe(true)
+    expect(isArtifactListData({ total: 1 })).toBe(false)
+    expect(isArtifactListData({ items: [] })).toBe(false)
+    expect(isArtifactListData({ total: '2', items: [] })).toBe(false)
+    expect(isArtifactListData(null)).toBe(false)
   })
 })

@@ -40,11 +40,14 @@ from app.dependencies import get_asset_center
 _PROBE_TIMEOUT_S: float = 2.0
 
 # 组件状态值（api.md §1.2 示例字段值）：ok 可用 / degraded 降级可用（仅 nacos）/
-# unavailable 不可用（触发整体 503）/ sandbox 恒 disabled（M4 预留，禁探活）。
+# unavailable 不可用（触发整体 503）/ sandbox=连接总闸真实态标注（M4 批次 1 段 2
+# 修正：原硬编码 disabled——现读 SANDBOX_ENABLED；**不参与 503 判定**（不在 probes
+# 表内），保持「非探活项」既有语义——沙箱挂了只降级 code_exec 轮不摘服务流量）。
 _STATUS_OK = "ok"
 _STATUS_DEGRADED = "degraded"
 _STATUS_UNAVAILABLE = "unavailable"
-_SANDBOX_STATUS = "disabled"
+_SANDBOX_STATUS_DISABLED = "disabled"
+_SANDBOX_STATUS_ENABLED = "enabled"
 
 
 def _validate_outbound_url(url: str) -> str:
@@ -157,7 +160,12 @@ async def health_ready() -> JSONResponse:
     }
     statuses = await asyncio.gather(*(_run_probe(probe) for probe in probes.values()))
     components: dict[str, str] = dict(zip(probes.keys(), statuses, strict=True))
-    components["sandbox"] = _SANDBOX_STATUS  # M4 预留：未启用即 disabled，非探活项
+    # M4 批次 1 段 2：连接总闸真实态标注（非探活项不进 503 判定集——上方 gather 仅四探针）
+    from app.core.config import sandbox_settings  # noqa: PLC0415 —— 局部（惰性，与探针面解耦）
+
+    components["sandbox"] = (
+        _SANDBOX_STATUS_ENABLED if sandbox_settings.enabled else _SANDBOX_STATUS_DISABLED
+    )
 
     if _STATUS_UNAVAILABLE in components.values():
         return JSONResponse(

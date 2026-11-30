@@ -31,16 +31,23 @@ from app.db.session import (
 
 @pytest.fixture(autouse=True)
 def _restore_db_singletons():
-    """用后把 _engine / _session_factory 模块级单例归位为未创建态。
+    """用前+用后把 _engine / _session_factory 模块级单例归位为未创建态。
 
     本模块会向全局单例塞假值：test_get_engine_returns_singleton 先 monkeypatch
     db_settings 五个连接字段再调 get_engine()——monkeypatch 只撤销 db_settings 上的
     补丁，get_engine() 写进模块全局的 _engine 不会被恢复，假参数引擎（localhost:
     5432/test_db）会漏进后续测试。2026-11-07 全量门禁实锤：integration 层真库探针
-    拿到这枚毒化单例 → db 组件 unavailable → /health/ready 503。这里在每个用例后
-    强制置 None（unit 阶段无真实连接，无资源泄漏），单例由下一次 get_engine() 按
-    当时真实配置重建。
+    拿到这枚毒化单例 → db 组件 unavailable → /health/ready 503。
+
+    **用前归位（2026-11-30 门禁第 1 轮实锤新增）**：全量 3400+ 用例的模块排列空间
+    里，任一先跑模块偶发置位 _engine（如经 TestClient lifespan / 服务层路径触达
+    get_engine）→ 本模块首测拿到**旧配置单例**（engine.url.database=='ai_search'
+    ≠ monkeypatch 后期望 'test_db'）——用后归位防不住「别人先毒化」。用前+用后
+    双归位使本模块对全量顺序免疫：首测单例按当时 monkeypatch 配置现建，尾态归零
+    保护下游（unit 阶段无真实连接，置 None 零资源泄漏）。
     """
+    db_session._engine = None
+    db_session._session_factory = None
     yield
     db_session._engine = None
     db_session._session_factory = None

@@ -241,6 +241,9 @@ class TreeWalkResult:
 
     shortcut 本体保留（node_type=shortcut）、子树不展开（tree_assembler 防御④同口径
     消费）；子树失败即停该子树、errors 留痕不中断整树（notebook 同语义）。
+    `root_error`：根层（parent 为根）列举失败显式置位——errors 与子树失败同形，
+    「整空间不可达」须显式化（多空间同步工单 D7：worker 据此走空间级失败分支
+    零导入零删除，与「子树部分失败」（导入照常、删除门）区分）。
     """
 
     space_id: str
@@ -249,6 +252,7 @@ class TreeWalkResult:
     shortcut_count: int = 0
     truncated_nodes: int = 0
     truncated_depth: int = 0
+    root_error: bool = False
 
 
 @dataclass(slots=True)
@@ -451,7 +455,9 @@ class FeishuClient:
           tree_assembler 防御④同口径）；
         - 深度上限：超限节点的子层不再拉取（truncated_depth 留痕）；
         - 节点上限：超限不再收录（truncated_nodes 留痕）；
-        - 子树失败：errors 留痕、其余分支继续（不中断整树）。
+        - 子树失败：errors 留痕、其余分支继续（不中断整树）；
+        - 根层失败（parent 为根的列举失败）：root_error 显式置位（errors 同形留痕）
+          ——「整空间不可达」对调用方显式化（多空间同步 D7 空间级失败判据）。
         """
         result = TreeWalkResult(space_id=space_id)
         seen: set[str] = set()
@@ -460,6 +466,8 @@ class FeishuClient:
             parent_token, depth = queue.popleft()
             children, err = await self.list_space_nodes(space_id, parent_token)
             if err:
+                if not parent_token:
+                    result.root_error = True  # 根层失败 → 整空间不可达（D7）
                 result.errors.append(f"depth{depth} parent={parent_token or '<root>'} → {err}")
                 continue
             for child in children:

@@ -60,6 +60,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.graphs.signals import emit_stage
+from app.agent.nodes.hitl_override import emit_override_trace, override_fallback_errors
 from app.agent.guards import (
     ContentRejectedError,
     TurnDeadline,
@@ -130,6 +131,11 @@ class PlannerOutput(BaseModel):
     safety: SafetyFlag = "none"
     time_range: Literal["day", "week", "month", "year"] | None = None
     memory_directive: str | None = None
+    # M4 批次 1 段 2（REQ-023，nacos-config §1 v1.51 第七字段）：代码执行信号——
+    # 布尔缺省 False（旧模板无本字段→模型不产出→pydantic 兜底，G3 零行为）；仅信号
+    # 非决策，消费=guards 出口条件边（deep.code_exec_enabled ∧ 本字段，api.md §7.4
+    # v1.42 code_exec 形态段）；拿不准一律 False（direct 从严同款纪律）。
+    needs_code_exec: bool = False
 
 
 def _format_history(history: Any) -> str:
@@ -217,12 +223,13 @@ async def _invoke(chain: Any, prompt: str, *, timeout_s: float, config: Any = No
 
 
 def _success_update(parsed: PlannerOutput, max_subagents: int) -> dict[str, Any]:
-    """合法输出 → state 增量（四键；outline 落普通字典结构供 writer/research 消费）。"""
+    """合法输出 → state 增量（五键；outline 落普通字典结构供 writer/research 消费）。"""
     return {
         "subtopics": _clamp_subtopics(parsed.subtopics, max_subagents),
         "outline": [section.model_dump() for section in parsed.outline],
         "query_type": parsed.query_type,
         "time_range": parsed.time_range,
+        "needs_code_exec": bool(parsed.needs_code_exec),
     }
 
 
@@ -240,6 +247,7 @@ def _fallback_update(query: str, *, reason: str) -> dict[str, Any]:
         "outline": outline,
         "query_type": FALLBACK_QUERY_TYPE,
         "time_range": None,
+        "needs_code_exec": False,
         "errors": [{"stage": "plan", "reason": reason}],
     }
 
@@ -390,4 +398,12 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
     # state.errors[]；契约增量钉文字归收官环节）
     extra = {"subtopics": len(update.get("subtopics") or [])}
     emit_stage("plan", "done", extra=extra)
+    # v1.46 HITL 手动重选留痕（api.md §7.2 v1.46 载体 plan 帧）：自 done 帧后追加
+    # 第二帧 extra.hitl={gate:'override',scope,origin:'manual_reselect',reselect_of?}
+    # ——同 key 多次出现合法；不带 verdict/subqueries/gate_ms 不伪造门数据；
+    # kb_gate_verdict 不置值。override 缺席零发射（G3 现状逐字节）。
+    override_errors = override_fallback_errors(state)
+    if override_errors:
+        update["errors"] = [*(update.get("errors") or []), *override_errors]
+    emit_override_trace(state, "plan")
     return update

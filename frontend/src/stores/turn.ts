@@ -51,6 +51,7 @@ import type {
   CancelTurnData,
   CreateThreadRequest,
   DegradedReason,
+  HitlScopeOverride,
   MemoryHits,
   SseStageEvent,
   SseWireEvent,
@@ -77,7 +78,8 @@ const RECONCILE_RETRY_DELAY_MS = 1000
 
 const TERMINAL_STATUSES: readonly TurnStatus[] = ['completed', 'degraded', 'failed', 'canceled']
 
-function isTerminalStatus(status: TurnStatus): boolean {
+/** 终态判定（§3 生命周期；store 内派发/对账多消费点 + AnswerView 产物面板终态刷新 watch 复用） */
+export function isTerminalStatus(status: TurnStatus): boolean {
   return TERMINAL_STATUSES.includes(status)
 }
 
@@ -107,6 +109,17 @@ export interface TimelineStage {
 export interface ApprovalDecisionResult {
   ok: boolean
   message: string | null
+}
+
+/**
+ * HITL 手动重选 override 组装参（v1.46 增，api.md §2.1/§2.4 两可选键；ask 审计定案约束④
+ * buildAskBody/followUp 扩可选参——override 仅显式重选携带，缺省两键绝不出现〔G3〕）。
+ * scope 经 ApprovalSheet reselect 模式落位（四选项前三直取、custom 取 customRange 三值之一
+ * ——custom 不是 override 合法值，api.md §2.1 v1.46）；reselectOf=源轮 id（审计串联回带）。
+ */
+export interface ReselectOverride {
+  scope: HitlScopeOverride
+  reselectOf: string
 }
 
 /** 每轮状态投影（§4 turnStore 行字段 + 派生展示字段） */
@@ -590,14 +603,23 @@ export const useTurnStore = defineStore('turn', () => {
 
   /* ---------- 两段式：POST 建轮（第一段）→ subscribe（第二段） ---------- */
 
-  function buildAskBody(query: string, mode: AskMode): CreateThreadRequest {
-    // §2 注入约定：incognito/on_conflict 从 prefsStore 统一注入（禁止组件散拼）；
-    // null/false 不携带字段走服务端缺省；model 无用户选择不携带（服务端缺省 chat.default）
+  /**
+   * 组装 §2.1/§2.4 提问体（§2 注入约定：incognito/on_conflict 从 prefsStore 统一注入——禁止
+   * 组件散拼；null/false 不携带字段走服务端缺省；model 无用户选择不携带）。
+   * v1.46 增可选 override 参（HITL 手动重选）：显式传入才携带 hitl_scope_override/hitl_reselect_of
+   * 两键——**缺省零注入（G3：不带 override 的提问/追问请求体逐字节现状）**；两键必须同携带
+   * （api.md §2.4 v1.46——单独携带合法面仅 override+reselect_of 同体，服务端 400001 兜底）。
+   */
+  function buildAskBody(query: string, mode: AskMode, override?: ReselectOverride): CreateThreadRequest {
     const prefs = usePrefsStore()
     const body: CreateThreadRequest = { query, mode }
     if (prefs.model !== null) body.model = prefs.model
     if (prefs.incognito) body.incognito = true
     if (prefs.onConflict !== null) body.on_conflict = prefs.onConflict
+    if (override !== undefined) {
+      body.hitl_scope_override = override.scope
+      body.hitl_reselect_of = override.reselectOf
+    }
     return body
   }
 
@@ -617,9 +639,9 @@ export const useTurnStore = defineStore('turn', () => {
     return data
   }
 
-  async function followUp(threadId: string, query: string, mode: AskMode): Promise<StartTurnData> {
+  async function followUp(threadId: string, query: string, mode: AskMode, override?: ReselectOverride): Promise<StartTurnData> {
     const prefs = usePrefsStore()
-    const data = await apiPost<StartTurnData>(`/api/v1/threads/${threadId}/turns`, buildAskBody(query, mode))
+    const data = await apiPost<StartTurnData>(`/api/v1/threads/${threadId}/turns`, buildAskBody(query, mode, override))
     turns.value[data.turn_id] = seedTurnState({
       turnId: data.turn_id,
       threadId,
@@ -969,6 +991,25 @@ export const useTurnStore = defineStore('turn', () => {
     generatingThreadIds.value.delete(turn.threadId)
   }
 
+  /**
+   * HITL 手动重选（v1.46 增，frontend-api.md §4 turnStore 行 reselectWithScope(turnId, scope)；
+   * api.md §2.4 v1.46——同线程追问端点即唯一发起通道，**非既有 approval 端点〔那是同轮决定
+   * 语义〕**；ask 审计定案约束④）：以源轮上下文（threadId/question/mode——原始 query 从轮
+   * 上下文取）组装 `hitl_scope_override=scope` + `hitl_reselect_of=turnId` 的追问请求走既有
+   * followUp 同线程通道 POST §2.4。
+   *   - 成功 → 按普通新轮渲染（种子化/SSE 订阅/生成中集合/骨架追加全沿既有链路——override 轮
+   *     无审批行无弹窗，extra.hitl gate=override 仅 §2.5 stages[].extra 审计面）；
+   *   - 失败（400001 非法枚举/409001 并发策略/网络错）→ 异常上抛由调用面（ApprovalSheet 重选
+   *     提交）toast 服务端 message + 弹层内错误条，弹层保留可重试——本层零 toast（与 followUp
+   *     既有编排分工一致：followUp 系列错误编排归调用面）。
+   *   - 源轮缺位：防御性拒绝（入口只挂已渲染轮，正常流不可达——unit 锁死零 POST）。
+   */
+  async function reselectWithScope(turnId: string, scope: HitlScopeOverride): Promise<StartTurnData> {
+    const turn = turns.value[turnId]
+    if (!turn) throw new Error(`reselectWithScope: turn ${turnId} not found`)
+    return followUp(turn.threadId, turn.question, turn.mode, { scope, reselectOf: turnId })
+  }
+
   return {
     turns,
     liveTurnId,
@@ -983,6 +1024,7 @@ export const useTurnStore = defineStore('turn', () => {
     regenerate,
     decideApproval,
     cancelApproval,
+    reselectWithScope,
     subscribe,
     applyEvent,
     reconcile,

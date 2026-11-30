@@ -79,14 +79,27 @@ async def _resolve_and_schedule(
     background_tasks: BackgroundTasks,
     result: ThreadCreateResult,
     on_conflict: str | None,
+    hitl_scope_override: str | None = None,
+    hitl_reselect_of: str | None = None,
 ) -> ThreadCreateResult:
     """建轮后的公共收尾：并发策略裁决（409001 由此出）+ BackgroundTask 排程。
 
     响应 status 由裁决映射（_DECISION_STATUS）——thread_service 落库的瞬时 pending
-    不外露（api.md §2.1 响应只有 running/queued 两态）。
+    不外露（api.md §2.1 响应只有 running/queued 两态）。v1.46：HITL 手动重选
+    hitl_scope_override/hitl_reselect_of 同路透传（进程内捕获，api.md §2.1 v1.46）。
     """
     decision = await scheduler.resolve_conflict_on_submit(
-        db, thread_id=result.thread_id, turn_id=result.turn_id, on_conflict=on_conflict
+        db,
+        thread_id=result.thread_id,
+        turn_id=result.turn_id,
+        on_conflict=on_conflict,
+        # v1.46：override 显式携带才传参（调用边界 G3——缺省请求零新 kwargs，既有
+        # 假体/测试零改动兼容；resolve 签名新参均有缺省值）
+        **(
+            {"hitl_scope_override": hitl_scope_override, "hitl_reselect_of": hitl_reselect_of}
+            if hitl_scope_override is not None
+            else {}
+        ),
     )
     background_tasks.add_task(scheduler.schedule_turn, result.turn_id)
     return ThreadCreateResult(
@@ -122,6 +135,8 @@ async def create_thread(
         background_tasks=background_tasks,
         result=result,
         on_conflict=payload.on_conflict,
+        hitl_scope_override=payload.hitl_scope_override,
+        hitl_reselect_of=str(payload.hitl_reselect_of) if payload.hitl_reselect_of else None,
     )
 
 
@@ -212,4 +227,6 @@ async def create_turn(
         background_tasks=background_tasks,
         result=result,
         on_conflict=payload.on_conflict,
+        hitl_scope_override=payload.hitl_scope_override,
+        hitl_reselect_of=str(payload.hitl_reselect_of) if payload.hitl_reselect_of else None,
     )

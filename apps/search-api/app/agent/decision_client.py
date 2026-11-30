@@ -65,6 +65,7 @@ __all__ = [
     "load_questions",
     "parse_answers",
     "resolve_decision_params",
+    "resolve_shadow_collect",
     "run_decision",
     "observe_decision",
 ]
@@ -77,11 +78,14 @@ QUESTIONS_KEY = "fast.decision.questions_json"
 CONFIDENCE_FLOOR_KEY = "fast.decision.confidence_floor"
 TIMEOUT_MS_KEY = "fast.decision.timeout_ms"
 SHADOW_KEY = "fast.decision.shadow"
+#: v1.53 分歧样本采集开关（与 shadow 解耦——shadow=只观测、shadow_collect=留存）
+SHADOW_COLLECT_KEY = "fast.decision.shadow_collect"
 
 #: 代码内置默认（= 契约建议初值；键缺失/非法回落——「回落代码内置默认=旧行为」）
 DEFAULT_CONFIDENCE_FLOOR = 0.5
 DEFAULT_TIMEOUT_MS = 1000
 DEFAULT_SHADOW = False
+DEFAULT_SHADOW_COLLECT = False
 
 #: 标量键边界（与 validator 侧同口径的第二道防线；guard 不抛、越界回落默认）
 _CONFIDENCE_FLOOR_MIN, _CONFIDENCE_FLOOR_MAX = 0.0, 1.0
@@ -282,7 +286,29 @@ def _resolve_shadow() -> bool:
     return value
 
 
-# ---- 输入装配（变量集单测锁死，ARCH §6.5 v1.62 决策步骤输入构成注）----
+def resolve_shadow_collect() -> bool:
+    """`fast.decision.shadow_collect`：严格布尔（字符串/数字形态回落 False 并告警
+    ——采集面独立 kill switch，与 `shadow` 解耦；nacos-config §1 v1.53）。
+
+    终态读取 prompts 快照（`_snapshot_prompts`——非轮次发起快照，旁路面轮中热更
+    偏差无行为面，R-D5）：资产中心未启动/键缺失/非法 → False（零采集=旧行为 G3）。
+    """
+    value, warn = _resolve_scalar(
+        SHADOW_COLLECT_KEY,
+        DEFAULT_SHADOW_COLLECT,
+        lambda raw: isinstance(raw, bool),
+        bool,
+    )
+    if warn:
+        AgentLog(
+            message=(
+                "decision shadow_collect 采集键缺失或非法，回落内置默认："
+                f"{SHADOW_COLLECT_KEY}"
+            ),
+            graph="fast",
+            node="rewrite",
+        ).warning()
+    return value
 
 
 def build_state_text(query: str, history: Any) -> str:
