@@ -31,34 +31,75 @@
  * 全部自动开/关，组件零生命周期事件依赖。
  */
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 
+import { normalizeError } from '@/api/client'
 import HitlSheet from '@/components/common/HitlSheet.vue'
+import { toast } from '@/composables/toast'
 import { useTurnStore } from '@/stores/turn'
-import type { ApprovalChoice } from '@/types/api'
+import type { ApprovalChoice, StartTurnData } from '@/types/api'
 
 /** api.md §2.13 冻结面：note ≤500 字（服务端 400001 兜底；前端先校验硬截断） */
 const NOTE_MAX_CHARS = 500
 
-const props = defineProps<{
-  turnId: string
-  /** fixed 定位参照（AnswerView .follow-bar 宿主元素；null 退化 = 贴视口底） */
-  anchorEl: HTMLElement | null
-  /** query_index 对位显示命中的子问题（§5 ApprovalSheet 行「命中的子问题」；缺省不渲染该行） */
-  rewrittenQueries?: string[]
+const props = withDefaults(
+  defineProps<{
+    turnId: string
+    /** fixed 定位参照（AnswerView .follow-bar 宿主元素；null 退化 = 贴视口底） */
+    anchorEl: HTMLElement | null
+    /**
+     * 弹层模式（v1.46 增，HITL 手动重选——ask 审计定案约束②：props 驱动模式区分，首次审批
+     * 路径零改动〔缺省 'first'，approval-sheet.test.ts G3 锁〕）：
+     *   - 'first'（缺省）：首次审批——可见性状态派生（awaiting ∧ pending），提交走 decideApproval；
+     *   - 'reselect'：回看重选——AnswerView 点入口后挂载即开（open 恒 true），提交走
+     *     store.reselectWithScope（同 query 追问端点携带 override，零 /approval 调用）；
+     *     note 输入框隐藏（新轮无 note 承载）、custom 落位取 customRange 三值之一（custom 不是
+     *     override 值）、弱取消钮/倒计时面关停、× 关闭=非破坏性 dismiss（confirmClose=false）。
+     */
+    mode?: 'first' | 'reselect'
+    /** query_index 对位显示命中的子问题（§5 ApprovalSheet 行「命中的子问题」；缺省不渲染该行） */
+    rewrittenQueries?: string[]
+  }>(),
+  { mode: 'first' },
+)
+
+const emit = defineEmits<{
+  (e: 'submitted', data: StartTurnData): void
+  /** 重选模式关闭上报（v1.46——非破坏性 dismiss，视图层收口卸载；first 模式不 emit） */
+  (e: 'close'): void
 }>()
 
 const store = useTurnStore()
+const { t } = useI18n()
 
 const turn = computed(() => store.turns[props.turnId])
 const approval = computed(() => turn.value?.approval ?? null)
 
-/** 状态派生可见性：awaiting ∧ pending 才渲染（四路径收敛自动开/关） */
-const open = computed(
-  () => turn.value?.status === 'awaiting_approval' && approval.value?.status === 'pending',
-)
+/** 重选模式（v1.46）：标题/提交/关闭/预览数据源多面分支的单一判定源 */
+const isReselect = computed(() => props.mode === 'reselect')
 
-/** pending 形态 previews（模板类型收窄面；open 派生已保证 pending，此处防御缺省空） */
-const pendingPreviews = computed(() => (approval.value?.status === 'pending' ? approval.value.previews : []))
+/**
+ * 状态派生可见性：first 模式 = awaiting ∧ pending 才渲染（四路径收敛自动开/关，既有形态
+ * 零改动）；reselect 模式 = 挂载即开（AnswerView 入口点击后 v-if 挂载，提交成功经 emit
+ * submitted 由视图收口卸载）。
+ */
+const open = computed(() => {
+  if (isReselect.value) return true
+  return turn.value?.status === 'awaiting_approval' && approval.value?.status === 'pending'
+})
+
+/**
+ * 预览数据源：first 模式 = pending 形态 previews（既有形态零改动）；reselect 模式 = 源轮
+ * approvalPreviews 流式域缓存——刷新场景 approved 不投影 previews（缓存 null）→ 空数组
+ * 走降级文案（ask 审计定案约束③）。
+ */
+const sheetPreviews = computed(() => {
+  if (isReselect.value) return turn.value?.approvalPreviews ?? []
+  return approval.value?.status === 'pending' ? approval.value.previews : []
+})
+
+/** 标题（reselect=重新选择检索范围——ask 约束②标题/文案区分首次审批；aria-label 同源） */
+const sheetTitle = computed(() => t(isReselect.value ? 'answer.approvalReselectTitle' : 'answer.approvalTitle'))
 
 /* ---------- 交互（四选项/自定义展开/提交/取消——壳确认后取消；提交与取消共用 submitting 门） ---------- */
 
@@ -93,6 +134,10 @@ function subQuery(queryIndex: number): string | null {
 
 async function submit(choice: ApprovalChoice): Promise<void> {
   if (submitting.value) return
+  if (isReselect.value) {
+    await submitReselect(choice)
+    return
+  }
   submitting.value = true
   try {
     // note 空串不携带键（§2.13 note 可选）；maxlength 属性为浏览器硬截断，slice 为兜底
@@ -108,6 +153,31 @@ async function submit(choice: ApprovalChoice): Promise<void> {
     sheetError.value = result.ok ? null : result.message
   } finally {
     submitting.value = false // 失败路径（409008/网络错）复位可重试——提示与 reconcile 在 store 内
+  }
+}
+
+/**
+ * 重选提交（v1.46，ask 审计定案约束④）：同 query 走追问端点携带 hitl_scope_override/
+ * hitl_reselect_of（store.reselectWithScope——**零 /approval 调用**，那是同轮决定语义）。
+ * scope 落位：四选项前三（kb_only/web_only/both）直取一击；custom 走展开面板 customRange
+ * 三值之一（selectCustomRange 落位后经 submit 重入——'custom' 本身不是 override 合法值，
+ * api.md §2.1 v1.46，防御分支不可达）。成功 → emit submitted（视图收口弹层 + 新轮骨架
+ * 追加）；失败 → toast 服务端 message（frontend-api §4 reselectWithScope 行 400001 面）+
+ * 弹层内错误条（与首审评审 L7 同构），弹层保留可重试。
+ */
+async function submitReselect(choice: ApprovalChoice): Promise<void> {
+  if (choice === 'custom') return // 不可达防御：custom 走 toggle 展开面板，提交面只有三值范围
+  submitting.value = true
+  try {
+    const data = await store.reselectWithScope(props.turnId, choice)
+    sheetError.value = null
+    emit('submitted', data)
+  } catch (error) {
+    const message = normalizeError(error).message
+    toast(message)
+    sheetError.value = message
+  } finally {
+    submitting.value = false
   }
 }
 
@@ -132,6 +202,19 @@ async function cancelTurn(): Promise<void> {
   }
 }
 
+/**
+ * 壳关闭分派（v1.46）：first 模式 = 既有 canceled(user) 取消链路零改动；reselect 模式 =
+ * 非破坏性 dismiss——源轮已裁决（running/终态），「取消本轮」语义不适用（cancelApproval 会
+ * POST /cancel 把源轮打成 canceled），仅 emit close 由视图层收口卸载。
+ */
+function onClose(): void {
+  if (isReselect.value) {
+    emit('close')
+    return
+  }
+  void cancelTurn()
+}
+
 const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: string }> = [
   { choice: 'kb_only', label: 'answer.approvalKbOnly', testid: 'approval-choice-kb_only' },
   { choice: 'web_only', label: 'answer.approvalWebOnly', testid: 'approval-choice-web_only' },
@@ -143,24 +226,34 @@ const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: st
   <HitlSheet
     :open="open"
     :anchor-el="anchorEl"
-    :title="$t('answer.approvalTitle')"
+    :title="sheetTitle"
     icon="i-db"
-    :expires-at="approval?.status === 'pending' ? approval.expires_at : null"
-    :timeout-hint-text="$t('answer.approvalTimeoutHint')"
+    :expires-at="!isReselect && approval?.status === 'pending' ? approval.expires_at : null"
+    :timeout-hint-text="isReselect ? null : $t('answer.approvalTimeoutHint')"
     :busy="submitting"
     :error-text="sheetError"
-    :cancel-label="$t('answer.approvalCancelTurn')"
+    :cancel-label="isReselect ? null : $t('answer.approvalCancelTurn')"
+    :confirm-close="!isReselect"
     :close-confirm-title="$t('answer.approvalCloseConfirmTitle')"
     :close-confirm-body="$t('answer.approvalCloseConfirmBody')"
     :close-confirm-ok-label="$t('answer.approvalCloseConfirmOk')"
     :close-confirm-stay-label="$t('answer.approvalCloseConfirmStay')"
-    @close="cancelTurn"
+    @close="onClose"
   >
-    <!-- 预览区：文本插值直渲（禁 v-html/禁 markdown）；纯展示不可点（role=list 语义，零链接零按钮） -->
+    <!-- 预览区：文本插值直渲（禁 v-html/禁 markdown）；纯展示不可点（role=list 语义，零链接零按钮）。
+         重选模式（v1.46）：源轮预览缓存为空（刷新场景 approved 不投影 previews）→ 降级文案
+         （ask 审计定案约束③）；first 模式 DOM 形态零改动 -->
     <template #preview>
-      <div class="as-previews" data-testid="approval-previews" role="list">
+      <div
+        v-if="isReselect && sheetPreviews.length === 0"
+        class="as-reselect-empty"
+        data-testid="approval-reselect-preview-empty"
+      >
+        {{ $t('answer.approvalReselectPreviewEmpty') }}
+      </div>
+      <div v-else class="as-previews" data-testid="approval-previews" role="list">
         <div
-          v-for="(p, i) in pendingPreviews"
+          v-for="(p, i) in sheetPreviews"
           :key="p.chunk_id"
           class="as-preview"
           role="listitem"
@@ -183,9 +276,10 @@ const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: st
       </div>
     </template>
 
-    <!-- 四选项（kb_only/web_only/both 点击即提交；custom 切换展开）——busy 经壳 slot 作用域禁用 -->
+    <!-- 四选项（kb_only/web_only/both 点击即提交；custom 切换展开）——busy 经壳 slot 作用域禁用；
+         重选模式同四选项交互形态复用（提交分流 reselectWithScope——v1.46） -->
     <template #choices="{ busy }">
-      <div class="as-choices" role="group" :aria-label="$t('answer.approvalTitle')">
+      <div class="as-choices" role="group" :aria-label="sheetTitle">
         <button
           v-for="c in CHOICES"
           :key="c.choice"
@@ -210,10 +304,12 @@ const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: st
       </div>
     </template>
 
-    <!-- 自定义展开：note 文本框（≤500 计数与截断提示）+ 范围三钮（缺省两者预选，点即提交携带 note） -->
+    <!-- 自定义展开：note 文本框（≤500 计数与截断提示）+ 范围三钮（缺省两者预选，点即提交携带 note）。
+         重选模式 note 输入框隐藏（新轮无 note 承载——ask 审计定案约束②），仅范围三钮落位 override -->
     <template #note="{ busy }">
       <div v-if="customOpen" class="as-custom" data-testid="approval-custom">
         <textarea
+          v-if="!isReselect"
           v-model="note"
           class="as-note"
           data-testid="approval-note"
@@ -222,7 +318,7 @@ const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: st
           :disabled="busy"
           rows="3"
         ></textarea>
-        <div class="as-note-meta">
+        <div v-if="!isReselect" class="as-note-meta">
           <span class="as-note-count" data-testid="approval-note-count">{{ noteCount }}</span>
           <span v-if="noteAtLimit" class="as-note-limit" data-testid="approval-note-limit">
             {{ $t('answer.approvalNoteLimit') }}
@@ -259,6 +355,14 @@ const CHOICES: ReadonlyArray<{ choice: ApprovalChoice; label: string; testid: st
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+}
+/* 重选模式预览降级文案（v1.46：刷新场景 approved 不投影 previews——ask 约束③） */
+.as-reselect-empty {
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
 }
 .as-preview {
   border: 1px solid var(--color-border);

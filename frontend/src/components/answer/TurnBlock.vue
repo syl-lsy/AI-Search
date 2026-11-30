@@ -37,6 +37,8 @@ const emit = defineEmits<{
   follow: [question: string]
   /** 重新生成（v1.26 REQ-063/A47：AnswerActions 第 8 钮——AnswerView 承接 store.regenerate） */
   regenerate: []
+  /** HITL 手动重选（v1.46 增：ApprovalRecall 重选入口——AnswerView 承接复用弹窗重选模式编排） */
+  reselect: []
 }>()
 
 const isLive = computed(() => props.turn.status === 'running' || props.turn.status === 'queued')
@@ -115,8 +117,8 @@ const qActionsVisible = ref(false)
 
     <!-- 审批回看折叠条（B22 v1.40 批次 3 第三段，OQ-04：默认收起、不进导出；web 直达/shadow/
          canceled 轮组件内部整块不渲染——零审批痕迹；数据源 turn.approval approved 形态 +
-         approvalPreviews 流式缓存 + awaiting_ms） -->
-    <ApprovalRecall :turn="turn" />
+         approvalPreviews 流式缓存 + awaiting_ms）；reselect emit 透传 AnswerView（v1.46 重选入口） -->
+    <ApprovalRecall :turn="turn" @reselect="emit('reselect')" />
 
     <div class="status-row" data-testid="turn-status">
       <span

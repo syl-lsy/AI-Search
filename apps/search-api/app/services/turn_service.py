@@ -49,6 +49,7 @@ from enum import Enum
 from typing import Any, cast
 
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.graphs.deep_regenerate import (
@@ -62,15 +63,25 @@ from app.agent.graphs.main import graph as main_graph
 from app.agent.graphs.regenerate import graph as regenerate_graph
 from app.agent.guards import ContentRejectedError, TurnCanceledSignal, TurnDeadline
 from app.agent.nodes.synthesis import SynthesisError, SynthesisFallback
+from app.agent.decision_client import resolve_shadow_collect
 from app.agent.safety import SafetyConfig, detect_pii, load_safety_config, sanitize
 from app.agent.tools.registry import SearchChainUnavailable, ToolRegistry, get_tools_registry
 from app.agent.tools.url_reader import _neutralize_content
 from app.config_center import AssetSnapshot, get_asset_center
 from app.core.logger import AgentLog
 from app.core.observability import UsageCollector, build_turn_callbacks
-from app.db.models import Source, Thread, Turn, TurnApproval, TurnEvent, TurnFeedback
+from app.db.models import (
+    DecisionDivergenceSample,
+    Source,
+    Thread,
+    Turn,
+    TurnApproval,
+    TurnEvent,
+    TurnFeedback,
+)
 from app.db.models.approval import APPROVAL_CHOICES, GATE_PAYLOAD_SCHEMA_VERSION
 from app.db.session import get_session_factory
+from app.services.decision_divergence import build_sample, enum_violations
 from app.exception import (
     ApprovalConflictException,
     BadRequestException,
@@ -235,6 +246,51 @@ def _merge_gate_hitl_extra(
         "subqueries": final_state.get("kb_gate_subqueries") or [],
         "gate_ms": final_state.get("kb_gate_ms"),
     }
+    stage_key = "rewrite" if str(getattr(ctx, "mode", "") or "") != "deep" else "plan"
+    for entry in ctx.stages:
+        if (
+            isinstance(entry, dict)
+            and entry.get("stage_key") == stage_key
+            and entry.get("status") == "done"
+        ):
+            extra = entry.setdefault("extra", {})
+            extra["hitl"] = hitl_extra
+            return
+    ctx.stages.append(
+        {"stage_key": stage_key, "status": "done", "extra": {"hitl": hitl_extra}}
+    )
+
+
+def _merge_override_hitl_extra(ctx: "_RunContext") -> None:
+    """override 轮 stage 条目 extra.hitl 补写（v1.46 HITL 手动重选——机制同
+    _merge_gate_hitl_extra R2 先例）。
+
+    背景：rewrite/planner 节点先发自己的 stage(x, done)（被 _absorb_stage 合档），
+    留痕第二帧（extra.hitl）无 running 开档被 _absorb_stage 丢弃（`started is None
+    → return`）——SSE/turn_events 权威面不受影响（帧照发落库），但 timing.stages
+    的条目缺 extra.hitl、§2.5 stages[].extra 重建面缺失。本函数在 TurnRunner 侧
+    把留痕补写进 ctx.stages 已合档条目（就地合并保留 strategy/subtopics 等键）。
+
+    - 非 override 轮（ctx.hitl_override None）no-op（G3 零键零成本）；
+    - 载体条目 mode 感知：fast=rewrite 条目、deep=plan 条目（与发射载体一致）；
+    - 无对应 done 条目（防御形态——节点发射缺失）则 append 单条；
+    - 载荷与节点留痕帧逐字同形（emit_override_trace 同源判定）：{gate:'override',
+      scope, origin:'manual_reselect'[, reselect_of]}——不带 verdict/subqueries/
+      gate_ms 不伪造门数据。"""
+    override = ctx.hitl_override
+    if not override:
+        return
+    scope = str(override.get("scope") or "")
+    if scope not in ("kb_only", "web_only", "both"):
+        return
+    hitl_extra: dict[str, Any] = {
+        "gate": "override",
+        "scope": scope,
+        "origin": "manual_reselect",
+    }
+    reselect_of = override.get("reselect_of")
+    if reselect_of:
+        hitl_extra["reselect_of"] = str(reselect_of)
     stage_key = "rewrite" if str(getattr(ctx, "mode", "") or "") != "deep" else "plan"
     for entry in ctx.stages:
         if (
@@ -793,6 +849,8 @@ async def get_turn_detail(
                 ended_at=entry.get("ended_at"),
                 duration_ms=entry.get("duration_ms"),
                 extra=entry.get("extra"),  # §7.2 extra 透传（§2.5 stages[].extra）
+                # §7.2 stage 帧 detail 经 timing.stages 落库重建（§2.5 stages[].detail）
+                detail=entry.get("detail") if isinstance(entry.get("detail"), str) else None,
             )
             for entry in stages_raw
             if isinstance(entry, dict)
@@ -920,6 +978,10 @@ class _RunContext:
     # stages 追加/duration_ms 不覆写/成功后清 error+degraded_reason（决策 14）；
     # fused/search_strategy 为重建输入（不重检索；synthesis 变体选择与 followups 来源面）
     regenerate: bool = False
+    # HITL 手动重选（api.md §2.1 v1.46）：本轮 override 捕获值（_execute_turn 从
+    # scheduler._hitl_overrides pop 后暂存——initial_state 注入源 + 2.5 留痕补写
+    # _merge_override_hitl_extra 消费源；None=非 override 轮 G3）
+    hitl_override: dict[str, str | None] | None = None
     fused: list[dict[str, Any]] = field(default_factory=list)
     # deep regenerate 输入（api.md §2.12 v1.28）：collected_sources=ref_no 账本重建
     # （writer 来源块 [n]=ref_no、finalize 引用核对账本）；fast 分支零消费恒空
@@ -938,6 +1000,16 @@ class _RunContext:
     # 通用；随 RunnableConfig 继承传播，deepagents 子代理调用同面覆盖），
     # _finish_completed 消费 total() 填 done.usage 与 turns.usage。
     usage_collector: Any = None
+    # decision 分歧样本采集（data-model §1.21 v1.26 / 方案 §3.1）：`rewrite_shadow_extra`
+    # 暂存所选 rewrite done 帧的 **extra 整体**（含 `decision_shadow` 观测子字典 +
+    # 可能的 `fallback` 键——light 兜底排除的判据面）；`rewrite_shadow_done_count`
+    # 记本轮 shadow done 帧数（1=常规、2=B19 纠错第二趟，取末帧与 final_state 配对；
+    # 纯内存零 IO，仅 fast 轮非空）。`history` 暂存轮发起时装配的 `[{q, a_head}]`
+    # 形态（= decision `build_state_text` 输入源；final_state 不含 history，故在
+    # _execute_turn 装配处快照，供采集器原样入库——回放同形）。
+    rewrite_shadow_extra: dict[str, Any] | None = None
+    rewrite_shadow_done_count: int = 0
+    history: list[dict[str, str]] = field(default_factory=list)
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -1042,6 +1114,14 @@ class ThreadScheduler:
         # （「先落库后发布」不变式），故入队挂起、schedule_turn 入口（BackgroundTask
         # =POST 响应后=事务已提交）flush；条目 {turn_id, thread_id, reason, duration_ms}
         self._deferred_awaiting_sse: list[dict[str, Any]] = []
+        # HITL 手动重选进程内捕获（api.md §2.1 v1.46——on_conflict 同款零 DDL）：
+        # turn_id → {"scope": kb_only|web_only|both, "reselect_of": 源轮 id|None}。
+        # 登记在 resolve_conflict_on_submit（请求事务内，POST /threads 与追问端点
+        # 透传），消费在 _execute_turn initial_state 构建（pop 一次性）；执行面不落
+        # 库——服务重启丢排队轮的 override，该轮回落现状 hybrid（api.md §2.1 v1.46
+        # 字段行如实钉注）。override 轮门判定被跳过、无 turn_approvals 行，
+        # 与 B22 审批面结构性互斥。
+        self._hitl_overrides: dict[str, dict[str, str | None]] = {}
 
     # ---- 抢占标记维护（裁决 A：清除点见 _preempt_turns 注释）----
 
@@ -1216,6 +1296,8 @@ class ThreadScheduler:
         thread_id: str,
         turn_id: str,
         on_conflict: str | None,
+        hitl_scope_override: str | None = None,
+        hitl_reselect_of: str | None = None,
     ) -> SubmitDecision:
         """并发策略裁决 + 状态推进 + 打断登记（请求级 session，事务边界归 get_db）。
 
@@ -1229,7 +1311,12 @@ class ThreadScheduler:
           抢占轮（裁决 A：被打断轮终态后插队启动，既有 queued 顺延）。
           抢占登记在本请求事务内（进程内存，先于 commit）——若事务其后回滚
           （新轮行消失），标记由消费侧自愈清除（_can_start 校验失配 /
-          schedule_turn 读不到行），不会永久阻塞该线程既有 queued 轮（评审 P2）。
+          schedule_turn 读不到行），不会永久阻塞该线程既有 queued 轮（评审 P2）；
+        - **HITL 手动重选捕获（api.md §2.1 v1.46）**：`hitl_scope_override` 显式
+          携带时登记进程内捕获（`_hitl_overrides`，on_conflict 同款零 DDL 不落库
+          ——消费面 _execute_turn initial_state 注入）；`hitl_reselect_of` 仅与
+          scope 同发合法（DTO validator 已拦，此处防御性透传）。缺省缺键零登记
+          （G3——存量轮零行为变化）。
         """
         # OQ-11：请求周期一次性捕获 spec 快照为执行依据（缺省策略读快照，不实时反复读；
         # 热更仅对新提交生效——api.md §0 / nacos-config.md §3 turn 节生效边界）
@@ -1265,6 +1352,13 @@ class ThreadScheduler:
             )
         me = await session.get(Turn, uuid.UUID(turn_id))
         if me is not None:
+            if hitl_scope_override is not None:
+                # v1.46 override 捕获（与状态推进同事务窗口——随 BackgroundTask/
+                # 排队晋升被 _execute_turn 一次性 pop 消费；进程重启即丢，回落现状）
+                self._hitl_overrides[turn_id] = {
+                    "scope": str(hitl_scope_override),
+                    "reselect_of": str(hitl_reselect_of) if hitl_reselect_of else None,
+                }
             if decision is SubmitDecision.PROCEED:
                 me.status = "running"
                 # started_at=图运行开始（data-model.md §1.3）：PROCEED 不经
@@ -2909,6 +3003,97 @@ class ThreadScheduler:
 
     # ---- 终态收尾（不变式：先落 turns 再 publish done）----
 
+    async def _persist_query_type(self, turn_id: str, query_type: str) -> None:
+        """轮次题型单列落库（0015/§1.3 v1.24 B22 落痕写侧——审计行 query_type
+        标定分组面）。短事务（TurnRunner 例外先例）：终态行仅补可空列，行缺失
+        （并发删除）静默跳过——零事件面零回滚语义。"""
+        async with self._session_factory() as session:
+            row = await session.get(Turn, uuid.UUID(turn_id))
+            if row is None:
+                return
+            row.query_type = query_type
+            await session.commit()
+
+    async def _collect_decision_divergence(
+        self,
+        ctx: _RunContext,
+        final_state: dict[str, Any],
+        *,
+        turn_status: str,
+    ) -> None:
+        """decision 分歧样本旁路落库（data-model §1.21 v1.26 / 方案 §3.2）。
+
+        门（顺序即语义，短路即零成本）：
+        1. `ctx.mode == "fast"`（deep 轮无 rewrite/decision）；
+        2. `ctx.rewrite_shadow_extra` 非空（轮内确有 shadow 双跑 done 帧）；
+        3. `fast.decision.shadow_collect == true`（终态读 prompts 快照——采集面独立
+           kill switch，缺省 false G3；与 shadow 解耦）；
+        4. **枚举列非法**（已给字符串但越出 QueryType/SearchStrategy 枚举——非法 LLM
+           输出导致该轮样本跳过，带 turn_id 告警留痕，不落脏行）；
+        5. `build_sample` 内部其余跳过规则（light 兜底帧 / mask=0 / light 字段缺失）。
+
+        `INSERT ... ON CONFLICT DO NOTHING`（UNIQUE(turn_id) / UNIQUE(query_hash) 任一
+        冲突静默跳过——同 hash 二次落行=零）。**任何写入异常只告警吞掉**（旁路面，
+        不影响轮终态与事件面）；告警只记 mask / 计数 / 列名，**零 query 内容**（§5 纪律）。
+        落库前 `session.get(Turn)` 判行在（防并发删除时 FK warning——行缺失静默跳过先例）。
+        """
+        if ctx.mode != "fast" or not ctx.rewrite_shadow_extra:
+            return
+        collect = resolve_shadow_collect()
+        if not collect:
+            return
+        # 枚举列非法（已给但越界）→ 跳过 + turn_id 告警留痕（Fix 4）
+        observation = ctx.rewrite_shadow_extra.get("decision_shadow")
+        if isinstance(observation, Mapping):
+            violations = enum_violations(
+                observation.get("query_type"),
+                observation.get("search_strategy"),
+                final_state.get("query_type"),
+                final_state.get("search_strategy"),
+            )
+            if violations:
+                AgentLog(
+                    message=(
+                        "decision 分歧样本跳过：枚举列非法 "
+                        f"{violations}（turn_id={ctx.turn_id}）"
+                    ),
+                    graph="turn_runner",
+                ).warning()
+                return
+        sample = build_sample(
+            mode=ctx.mode,
+            turn_status=turn_status,
+            query=ctx.query,
+            query_lang=ctx.query_lang,
+            history=ctx.history,
+            final_state=final_state,
+            shadow_extra=ctx.rewrite_shadow_extra,
+            shadow_collect=collect,
+            rewrite_pass_count=ctx.rewrite_shadow_done_count or 1,
+        )
+        if sample is None:
+            return
+        try:
+            async with self._session_factory() as session:
+                # 行缺失静默跳过（并发删除先例——_persist_query_type 同款；防 FK warning，Fix 9）
+                if await session.get(Turn, uuid.UUID(ctx.turn_id)) is None:
+                    return
+                statement = (
+                    pg_insert(DecisionDivergenceSample)
+                    .values(id=uuid.uuid4(), turn_id=uuid.UUID(ctx.turn_id), **sample)
+                    .on_conflict_do_nothing()
+                )
+                await session.execute(statement)
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001 —— 旁路采集失败不拖垮主流程（只告警）
+            AgentLog(
+                message=(
+                    "decision 分歧样本落库失败（旁路，不影响轮终态）："
+                    f"{type(exc).__name__}（mask={sample.get('divergence_mask')}）"
+                ),
+                graph="turn_runner",
+            ).warning()
+
     async def _finish_completed(self, ctx: _RunContext, final_state: dict[str, Any]) -> None:
         answer_md = final_state.get("answer_md")
         # deep 熔断降级分流（M2 批次 1，api.md §7.2 degraded_reason 枚举）：deep 成功
@@ -2990,6 +3175,19 @@ class ThreadScheduler:
             duration_offset_ms=ctx.awaiting_ms,
             usage=usage,
         )
+        if outcome is not None:
+            # B22 落痕写侧（0015/§1.3 v1.24，评审修复轮 F1）：轮次题型终态落库——
+            # final_state.query_type（fast=rewrite / deep=planner 结构化产出经 state
+            # 回填）；值缺省/非法不写保持 null（列 nullable——M2 桩期存量轮形态）；
+            # 短事务单列写（backfill_source_snapshot_ids 同款 TurnRunner 例外先例，
+            # 终态行仅补可空列、零事件面）
+            _query_type = final_state.get("query_type")
+            if isinstance(_query_type, str) and _query_type.strip():
+                await self._persist_query_type(ctx.turn_id, _query_type.strip()[:16])
+            # decision 分歧样本采集（§1.21 v1.26 / 方案 §3.2）：与 _persist_query_type
+            # 同位置的独立短事务旁路（门判读在采集器内；任何异常只告警吞掉，不影响
+            # 轮终态与事件面）。final_state 持有 light 三字段、ctx 暂存 decision 载荷。
+            await self._collect_decision_divergence(ctx, final_state, turn_status=finish)
         if outcome is None:
             # 终态竞态落败（并发取消已收口）：跳过 done 发布，防双终态；竞态 winner
             # （canceled）不会产生 followups——已登记的保活窗口必须撤销，否则 SSE
@@ -3644,6 +3842,10 @@ class ThreadScheduler:
                 query_lang = detect_query_lang(str(turn.query))
                 ctx.query_lang = query_lang  # 图外钩子提示词的语言跟随源（与图内注入同值）
                 await self._persist_query_lang(turn_id, query_lang)
+                # HITL 手动重选捕获消费（api.md §2.1 v1.46）：一次性 pop（仅非 resume
+                # ——override 轮无审批行无阶段 2，resume 路径结构性无捕获可消费）；
+                # 暂存 ctx 供 initial_state 注入与 _merge_override_hitl_extra 补写。
+                ctx.hitl_override = self._hitl_overrides.pop(turn_id, None)
             # 搜索链轮启动冻结（nacos-config §2：装载决策读熔断实时态一次，轮内中途熔断不切换）
             tools_registry = (
                 self._tools_registry
@@ -3702,6 +3904,10 @@ class ThreadScheduler:
                 "spec": dict(ctx.spec_payload),  # MappingProxyType → 可序列化 dict 随 state 进图
                 "images": [],  # M4 视觉轮预留（REQ 视觉面），本批恒空
             }
+            # decision 分歧采集的 history 快照（§1.21 / 方案 §3.1）：final_state 不含
+            # history，故在装配处快照——与图内 decision `build_state_text` 输入同源
+            # （{q, a_head} 形态），供采集器原样入库（回放同形；空历史 []）。
+            ctx.history = list(initial_state["history"])
             if is_fast_mode:
                 # 通道二骨架配方只吃窗口行——父轮块**原样**追加末行（不二次骨架化：
                 # 块自带摘要形态+URL 表，二次骨架化会截断 URL 表）。
@@ -3722,6 +3928,15 @@ class ThreadScheduler:
                     initial_state["parent_turn_id"] = str(turn.parent_turn_id)
                     if parent_ctx["sources"]:
                         initial_state["parent_sources"] = parent_ctx["sources"]
+            # HITL 手动重选注入（api.md §2.1 v1.46）：捕获在场才落键（**为空时键
+            # 不存在**——G3 逐字节：initial_state 形状与现状完全一致）；scope 进图
+            # 驱动门跳过与范围直跑，reselect_of 仅作留痕帧回带源（审计传输键）。
+            # resume 轮结构性无捕获（override 轮无阶段 2），不注入。
+            if resume is None and ctx.hitl_override:
+                initial_state["hitl_scope_override"] = str(ctx.hitl_override.get("scope") or "")
+                reselect_of = ctx.hitl_override.get("reselect_of")
+                if reselect_of:
+                    initial_state["hitl_reselect_of"] = str(reselect_of)
             if resume is not None:
                 # 阶段 2 叠加（plan §3.4——持久化载荷重建，不重改写）。mode 分叉
                 # （B22 批次 4）：fast=rewritten_queries 自载荷 + kb_only 门内 TopK
@@ -3747,6 +3962,10 @@ class ThreadScheduler:
                     planner_payload = planner_payload if isinstance(planner_payload, Mapping) else {}
                     initial_state["subtopics"] = list(planner_payload.get("subtopics") or [])
                     initial_state["outline"] = list(planner_payload.get("outline") or [])
+                    # M4 批次 1 段 2：needs_code_exec 恢复面（gate_payload.planner
+                    # 持久化随批——HITL 门轮阶段 2 恢复不丢计算信号；缺键=旧载荷形态
+                    # 回落 False=双开关门关，现状逐字节）
+                    initial_state["needs_code_exec"] = bool(planner_payload.get("needs_code_exec"))
                     initial_state["query_type"] = str(gate_payload.get("query_type") or "other")
                     initial_state["time_range"] = gate_payload.get("time_range")
                     initial_state["approval_choice"] = str(resume.get("approval_choice") or "both")
@@ -4001,6 +4220,9 @@ class ThreadScheduler:
         # B22 门轮 rewrite 条目 extra.hitl 补写（timing 面 gate_ms 观测，评审 R2）——
         # 非门轮 no-op；awaiting 挂起快照/终态落库两路共用
         _merge_gate_hitl_extra(ctx, final_state)
+        # v1.46 override 轮留痕补写（机制同上——SSE/turn_events 帧照发，
+        # timing.stages 条目 extra.hitl 由本函数承载 §2.5 重建面；非 override 轮 no-op）
+        _merge_override_hitl_extra(ctx)
         if final_state.get("kb_gate_action") == "await":
             # B22 阶段 1 门判定有命中（enforce）：审批行落库→turn 置 awaiting→
             # 协程释放（零 done 零 close——SSE 连接保持仅心跳，api.md §2.5 awaiting
@@ -4103,12 +4325,24 @@ class ThreadScheduler:
 
         §7.2 可选业务字段 progress/detail/extra 随合档写入条目（评审 P2——
         此前被丢弃，B3 图一发即静默丢失）：extra 经 get_turn_detail 透传给
-        §2.5 stages[].extra；progress/detail 留档 timing 供 B3 消费/审计
-        （§2.5 面未冻结其字段，扩面时再映射）。
+        §2.5 stages[].extra；detail 同样经 get_turn_detail 透传 §2.5
+        stages[].detail（M4 批次 1 A11：failed 帧话术回看面）；progress 留档
+        timing 供审计（§2.5 面未冻结其字段）。
         """
         key = str(business.get("stage_key", ""))
         status = str(business.get("status", ""))
         now = datetime.now(UTC)
+        # decision 分歧采集暂存（§1.21 / 方案 §3.1，旁路纯内存零 IO）：shadow 双跑轮的
+        # rewrite done 帧暂存 extra 整体（含 decision_shadow 观测子字典 + 可能的
+        # fallback 键——light 兜底排除在采集端判读）。**取最后一帧**（B19 纠错趟 rewrite
+        # 再跑一次 decision，末帧与 final_state 同趟配对）。与下方 running/done 开合档
+        # 解耦（不依赖 running 开档——纠错趟无重复 running）。
+        if key == "rewrite" and status == "done":
+            extra = business.get("extra")
+            if isinstance(extra, Mapping) and extra.get("decision_source") == "shadow":
+                if isinstance(extra.get("decision_shadow"), Mapping):
+                    ctx.rewrite_shadow_extra = dict(extra)
+                    ctx.rewrite_shadow_done_count += 1
         if status == "running":
             ctx.stage_started[key] = now
             if business.get("label"):

@@ -292,6 +292,12 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
                 "sources_block": _sources_block(
                     state.get("collected_sources") if isinstance(state, dict) else None, top_n
                 ),
+                # M4 批次 1 段 2（REQ-023）：code_exec 结果摘要注入位——沿 approval
+                # note 消息层消费点先例（同链用户消息）；旧模板（运行态未发布新种子）
+                # 无 {{code_exec_block}} 占位符时本变量被渲染器忽略（键可多余）=G3
+                # 零行为；新种子占位符空串渲染=无代码执行轮零噪音。缺键会 fail-fast
+                # （render_prompt 缺变量即抛）——恒传键。
+                "code_exec_block": str(state.get("code_exec_summary") or "") if isinstance(state, dict) else "",
             },
         ),
         state.get("approval_note") if isinstance(state, dict) else None,

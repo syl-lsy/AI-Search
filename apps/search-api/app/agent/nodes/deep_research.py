@@ -110,7 +110,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.external_content import external_content
 from app.agent.nodes.kb_search import _candidate_from_row
-from app.rag.retrieval import kb_channels_enabled
+from app.rag.retrieval import kb_available, kb_channels_enabled
 from app.agent.graphs.signals import emit_sources, emit_stage
 from app.agent.guards import TurnCanceledSignal, ensure_not_canceled
 from app.agent.llm import build_chat_model, resolve_chat_alias
@@ -267,13 +267,32 @@ _TOOL_SCOPE_NO_HIT = "no_hit"
 def resolve_tool_scope(state: Mapping[str, Any]) -> str | None:
     """裁决/门作用域解析（R36——research 节点 _Deps 装载消费；纯函数零 IO）。
 
+    - **override 轮首位（v1.46 HITL 手动重选）**：`hitl_scope_override=kb_only` →
+      "kb_only"（web_search 桩化）；`=web_only` → "web_only"（kb_search 桩化）——
+      override 轮门判定被跳过、approval_choice 恒缺席，本键是桩化唯一来源；
+      supplement 网络补搜短路经同函数自动覆盖（deep_supplement 同消费点）；
+      **kb_only ∧ KB 不可用回落（api.md §2.1 v1.46 两模式同构——评审修复轮
+      finding 2）**：kb_available=false（双通道全关）→ None（web 工具不桩化——
+      research/supplement 真实 web 供给，与 fast 回落 web 扇出对称；kb_search
+      真实通道自然空供给，planner 侧 errors[] 诊断条照落）；
     - `approval_choice=kb_only` → "kb_only"（web_search 桩化——本轮仅限知识库）；
     - `approval_choice=web_only` → "web_only"（kb_search 桩化——用户裁决仅网络）；
     - 无 choice 且 `kb_gate_action=web_only` → "no_hit"（门判零命中：图不终结、
       research 同一执行继续——kb_search 桩表达「仅 web」，plan §3.3）；
     - both/custom/全缺席/非法值 → None（现状零桩化——G3：deep_enabled=false 时
-      两键恒缺席；custom 缺省范围=两者，plan §3.2 映射表）。
+      两键恒缺席；custom 缺省范围=两者，plan §3.2 映射表；override both 同义）。
     """
+    override = str(state.get("hitl_scope_override") or "")
+    if override == _TOOL_SCOPE_KB_ONLY:
+        spec = state.get("spec")
+        if kb_available(spec if isinstance(spec, Mapping) else None):
+            return _TOOL_SCOPE_KB_ONLY
+        # kb_only ∧ KB 不可用 → None（不桩化）：deep 与 fast 回落对称
+        # （api.md §2.1 v1.46「回落 web 扇出」两模式同构）——web 工具真实面供给，
+        # kb_search 真实通道自然空供给（零桩注），planner errors[] 诊断条照落
+        return None
+    if override == _TOOL_SCOPE_WEB_ONLY:
+        return _TOOL_SCOPE_WEB_ONLY
     choice = str(state.get("approval_choice") or "")
     if choice == _TOOL_SCOPE_KB_ONLY:
         return _TOOL_SCOPE_KB_ONLY

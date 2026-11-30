@@ -25,6 +25,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTAINER_NAME = "ai-search-opensandbox-1"   # compose project name=ai-search（deploy/docker-compose.yml name:）
 HEALTH_URL = "http://127.0.0.1:8801/health"
+SANDBOXES_URL = "http://127.0.0.1:8801/sandboxes"  # 沙箱创建操作端点（POST；鉴权强制面）
 
 
 # ── 通用（各 smoke 同款） ────────────────────────────────────────────────────
@@ -140,6 +141,31 @@ def _ps_opensandbox() -> tuple[bool, str]:
     return False, "compose ps 无该服务条目（未启动）"
 
 
+def _check_port_binding_127() -> tuple[bool, str]:
+    """docker inspect 端口映射 HostIp 断言：8801/tcp 必须绑 127.0.0.1（M4 批次 1
+    段 2 DoD 安全项——S0 安全审计中危「沙箱端口发布验证」核销面）。"""
+    try:
+        r = subprocess.run(
+            ["docker", "inspect", CONTAINER_NAME],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"docker inspect 不可用：{type(e).__name__}"
+    if r.returncode != 0:
+        return False, "容器不存在（未启动）"
+    try:
+        arr = json.loads((r.stdout or "[]"))
+        ports = arr[0].get("NetworkSettings", {}).get("Ports", {}) if arr else {}
+        bindings = ports.get("8801/tcp") or []
+    except (ValueError, IndexError, KeyError, TypeError):
+        return False, "docker inspect 输出解析失败"
+    if not bindings:
+        return False, "8801/tcp 无端口映射条目"
+    host_ips = [str(b.get("HostIp") or "") for b in bindings]
+    ok = bool(host_ips) and all(ip == "127.0.0.1" for ip in host_ips)
+    return ok, f"8801/tcp HostIp={host_ips}（期望全 127.0.0.1）"
+
+
 def _inspect_mounts() -> tuple[list[str], str]:
     """宿主侧 docker inspect 静态容器名（参数表全字面量）。返回 (source->dest 描述列表, err)。"""
     try:
@@ -168,8 +194,7 @@ def main() -> int:
     env = _load_env()
     checks: list[dict] = []
     pending: list[str] = [
-        "沙箱实例创建/执行/销毁实测（阶段 5 当批增补验收 2 条，起栈后主会话带 X-API-Key 实测）",
-        "M4 执行面深验（SANDBOX_ENABLED=false 保持不启用）",
+        "M4 执行面深验（SANDBOX_ENABLED 缺省 false——行为开关 deep.code_exec_enabled 归用户翻键）",
     ]
 
     running, detail = _ps_opensandbox()
@@ -185,6 +210,24 @@ def main() -> int:
 
     # 挂载核对（宿主侧，不依赖容器内 shell）
     if running:
+        # M4 批次 1 段 2（DoD 沙箱端口面 mandate）：端口绑定 HostIp=127.0.0.1 断言
+        # （能创建容器=半个 root 入口——发布面仅允许环回绑定）
+        bind_ok, bind_detail = _check_port_binding_127()
+        checks.append({"name": "port_binding_127_only", "pass": bind_ok, "detail": bind_detail})
+        # 无凭据操作面请求期望 401/403 拒绝（鉴权强制实证——M4 批次 1 段 2 DoD
+        # 沙箱端口面 mandate）。**探针对象=POST /sandboxes（沙箱创建操作端点）**：
+        # GET /health 为 server 有意公开面（无凭据 200 实证——healthcheck 消费形态，
+        # 不承载操作能力）；鉴权强制面=操作端点（活体实证 401 MISSING_API_KEY，
+        # header 名 OPEN-SANDBOX-API-KEY）。
+        nok_status, _, _ = _http(SANDBOXES_URL, method="POST",
+                                 data=b"{}", headers={"Content-Type": "application/json"})
+        checks.append({
+            "name": "ops_endpoint_without_api_key_rejected",
+            "pass": nok_status in (401, 403),
+            "detail": f"POST /sandboxes（无凭据）→ HTTP {nok_status}（期望 401/403 拒绝）"
+                      if nok_status else "8801 无 HTTP 响应",
+        })
+
         descs, err = _inspect_mounts()
         if err:
             pending.append(f"挂载核对跳过：{err}")

@@ -239,7 +239,13 @@ async def test_deep_gate_has_hit_awaits_with_planner_payload(
     assert payload["rewritten_queries"] == ["子课题一", "子课题二"]
     assert payload["query_type"] == "factoid"
     assert payload["query_lang"] == "zh"
-    assert payload["planner"] == {"subtopics": ["子课题一", "子课题二"], "outline": outline}
+    assert payload["planner"] == {
+        "subtopics": ["子课题一", "子课题二"],
+        "outline": outline,
+        # M4 批次 1 段 2：needs_code_exec 随载荷持久化（阶段 2 恢复不丢计算信号——
+        # 缺省 False 恒在键，schema_version=1 不变）
+        "needs_code_exec": False,
+    }
     chunk_ids = [c["chunk_id"] for c in payload["kb_candidates"]]
     assert sorted(chunk_ids) == ["x", "y"]
     # 判定面留痕：stage(plan,done).extra.hitl（gate=triggered）——deep 侧 plan 帧归属

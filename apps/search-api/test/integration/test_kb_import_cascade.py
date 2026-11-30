@@ -12,19 +12,16 @@ MinIO 缺凭据/不可达 → pytest.skip（沿 test_kb_ir_storage 先例）；p
 requires_db skip。
 """
 
-import asyncio
 import uuid
 from typing import Any
 
 import pytest
 
-from app.core.config import feishu_settings
 from app.rag.feishu_client import NodeInfo
 from app.rag.import_worker import (
     FeishuImportDocRepository,
     FeishuImportWorker,
     KbImportJobRepository,
-    LocalDoc,
     TokenBucket,
 )
 
@@ -83,17 +80,28 @@ class _FakePipeline:
 
 
 class _FakeClient:
-    """飞书面假体：远端节点集可参数化（重导替换 / 差集删除两场景）。"""
+    """飞书面假体：远端节点集可参数化（重导替换 / 差集删除两场景）。
 
-    def __init__(self, *, empty: bool = False, keep_node: bool = False) -> None:
+    多空间加性扩展（多空间工单 MI-1）：`spaces` 多空间可配（缺省单空间 sp-test
+    保既有用例零改）+ `nodes_by_space` 按空间定制节点集 + `walk_calls` 调用记录。
+    """
+
+    def __init__(
+        self,
+        *,
+        empty: bool = False,
+        keep_node: bool = False,
+        spaces: list[tuple[str, str]] | None = None,
+        nodes_by_space: dict[str, list[NodeInfo]] | None = None,
+    ) -> None:
         self.calls = 0
         self._empty = empty
         self._keep_node = keep_node  # P1 门正臂：远端含 keep（与本地一致不变更）
+        self.spaces = spaces or [("sp-test", "测试空间")]
+        self.nodes_by_space = nodes_by_space or {}
+        self.walk_calls: list[str] = []
 
-    async def list_spaces(self) -> list[Any]:
-        return [type("S", (), {"space_id": "sp-test", "name": "测试空间"})()]
-
-    async def walk_space_tree(self, space_id: str, **kw: Any) -> Any:
+    def _default_nodes(self) -> list[NodeInfo]:
         nodes: list[NodeInfo] = []
         if not self._empty:
             nodes.append(
@@ -121,6 +129,14 @@ class _FakeClient:
                     obj_edit_time=100,
                 )
             )
+        return nodes
+
+    async def list_spaces(self) -> list[Any]:
+        return [type("S", (), {"space_id": s, "name": n})() for s, n in self.spaces]
+
+    async def walk_space_tree(self, space_id: str, **kw: Any) -> Any:
+        self.walk_calls.append(space_id)
+        nodes = self.nodes_by_space.get(space_id, self._default_nodes())
         return type(
             "W",
             (),
@@ -131,6 +147,7 @@ class _FakeClient:
                 "shortcut_count": 0,
                 "truncated_nodes": 0,
                 "truncated_depth": 0,
+                "root_error": False,
             },
         )()
 
@@ -184,9 +201,10 @@ async def _seed_local_doc(
     chunks: int = 1,
     title: str = "旧文档",
     catalog_path: str = "旧文档",
+    space_id: str = "sp-test",
 ) -> str:
-    """种入本地飞书来源文档行（parse_meta.feishu.space_id=sp-test——P1 空间过滤对齐）
-    + chunks + MinIO 原件/ir 两对象（级联三面的原料）。"""
+    """种入本地飞书来源文档行（parse_meta.feishu.space_id 可配——P1 空间过滤对齐；
+    缺省 sp-test 保既有用例零改）+ chunks + MinIO 原件/ir 两对象（级联三面的原料）。"""
     from app.db.models import KbChunk, KbDocument
     from app.db.session import get_session_factory
     from app.rag.pipeline import embedding_placeholder
@@ -207,7 +225,7 @@ async def _seed_local_doc(
                 fail_reason=None,
                 chunk_count=chunks,
                 parse_meta={"feishu": {
-                    "space_id": "sp-test",
+                    "space_id": space_id,
                     "node_token": node_token,
                     "obj_type": "docx",
                     "obj_edit_time": edit,
@@ -286,8 +304,8 @@ async def test_remote_deletion_cascades_three_storages(
     """差集删除级联（C5=(a) + P1 完成性门正臂）：远端 walk 完整且非空（keep 与本地
     一致不变更、gone 缺席=已删除）→ gone 三存储级联删除 + stats.deleted_docs 计数入
     stats 不进五数（pg 行删/chunks FK CASCADE/MinIO 前缀清理 + ES seam 记录 +
-    kb_import_cascade_delete 逐文档留痕）。"""
-    monkeypatch.setattr(feishu_settings, "space_id", "sp-test", raising=False)
+    kb_import_cascade_delete 逐文档留痕）。FEISHU_SPACE_ID 已停止消费（多空间工单
+    D4）——绑定值 monkeypatch 弃用删除，空间裁决走假体 list_spaces。"""
     keep_id = await _seed_local_doc(
         node_token="tok-keep", edit=100, chunks=1,
         title="保留文档", catalog_path="保留文档",
@@ -340,7 +358,6 @@ async def test_remote_deletion_skipped_when_remote_empty_but_local_present(
 ) -> None:
     """P1 完成性门（保守臂真库形态）：远端 walk 完整但零文档单元而本地非空 →
     「空响应」不判「已清空」——零级联零 deleted_docs，任务仍 completed。"""
-    monkeypatch.setattr(feishu_settings, "space_id", "sp-test", raising=False)
     doc_id = await _seed_local_doc(node_token="tok-gone", edit=1, chunks=1)
     es_indexer = _FakeEsIndexer()
     pipeline = _FakePipeline()
@@ -383,7 +400,6 @@ async def test_reimport_replacement_cascades_then_rebuilds(
 ) -> None:
     """重导替换级联（api.md §4.7）：obj_edit_time 变大 → 先删（三面）后建（新行 +
     流水线入队）；替换删除不计入 stats.deleted_docs（净效果是替换非删除）。"""
-    monkeypatch.setattr(feishu_settings, "space_id", "sp-test", raising=False)
     old_doc_id = await _seed_local_doc(node_token="tok-x", edit=100, chunks=1)
     es_indexer = _FakeEsIndexer()
     pipeline = _FakePipeline()
@@ -432,5 +448,87 @@ async def test_reimport_replacement_cascades_then_rebuilds(
         assert new_row.parse_meta["parser"] == "feishu_blocks"
         assert new_row.parse_meta["feishu"]["node_token"] == "tok-x"
         assert new_row.catalog_path == "替换文档"  # C9=(a) 顶层=自身标题
+    finally:
+        await _cleanup_kb_tables()
+
+
+async def test_multi_space_remote_deletion_cascades_both_spaces(
+    migrated_db, minio_client
+) -> None:
+    """MI-1 双空间差集三面级联（多空间工单 D1/D6/D10 真库形态）：单任务双空间
+    （sp-a/sp-b 各 keep 完整 + gone 差集）→ 两空间 gone 各自三存储级联删除，
+    stats.deleted_docs=2、stats.spaces 分解 per-space deleted=1；keep 双双保全。"""
+    keep_a = await _seed_local_doc(
+        node_token="tok-keep-a", edit=100, chunks=1,
+        title="保留甲", catalog_path="保留甲", space_id="sp-a",
+    )
+    gone_a = await _seed_local_doc(
+        node_token="tok-gone-a", edit=1, chunks=1, space_id="sp-a",
+    )
+    keep_b = await _seed_local_doc(
+        node_token="tok-keep-b", edit=100, chunks=1,
+        title="保留乙", catalog_path="保留乙", space_id="sp-b",
+    )
+    gone_b = await _seed_local_doc(
+        node_token="tok-gone-b", edit=1, chunks=2, space_id="sp-b",
+    )
+    es_indexer = _FakeEsIndexer()
+    pipeline = _FakePipeline()
+    jobs = KbImportJobRepository()
+    job_id = await jobs.create_job(
+        user_id=_USER_STR,
+        trigger="manual",  # manual=全部可读空间（D3）
+        progress={"total_docs": 0, "processed_docs": 0, "imported_docs": 0,
+                  "failed_docs": 0, "skipped_docs": 0},
+        stats={},
+    )
+    client = _FakeClient(
+        spaces=[("sp-a", "空间A"), ("sp-b", "空间B")],
+        nodes_by_space={
+            "sp-a": [NodeInfo(
+                node_token="tok-keep-a", obj_token="obj-keep-a", obj_type="docx",
+                parent_node_token="", node_type="", has_child=False,
+                title="保留甲", obj_edit_time=100,
+            )],
+            "sp-b": [NodeInfo(
+                node_token="tok-keep-b", obj_token="obj-keep-b", obj_type="docx",
+                parent_node_token="", node_type="", has_child=False,
+                title="保留乙", obj_edit_time=100,
+            )],
+        },
+    )
+
+    worker = FeishuImportWorker(
+        jobs=jobs,
+        docs=FeishuImportDocRepository(),
+        client_provider=lambda: client,
+        pipeline=pipeline,  # type: ignore[arg-type]
+        spec_payload_provider=lambda: {},
+        minio_client=_minio_client,
+        purger=None,  # 缺省 MinioPrefixPurger（真 MinIO 前缀清理）
+        es_indexer=es_indexer,
+        bucket=TokenBucket(min_interval_s=0.0),
+    )
+
+    try:
+        outcome = await worker.process_job(job_id)
+
+        assert outcome == "completed"
+        row = await jobs.load(job_id)
+        assert row is not None
+        assert row["stats"]["deleted_docs"] == 2  # 双空间差集聚合
+        assert row["progress"]["total_docs"] == 0  # keep 双双 unchanged
+        space_entries = {e["space_id"]: e for e in row["stats"]["spaces"]}
+        assert space_entries["sp-a"]["deleted"] == 1  # D10 per-space 分解
+        assert space_entries["sp-b"]["deleted"] == 1
+
+        for gone_id in (gone_a, gone_b):  # 三面级联逐空间验证
+            assert await _doc_row(gone_id) is None  # pg 行删
+            assert await _chunk_count(gone_id) == 0  # chunks FK CASCADE
+            assert _list_minio_prefix(_USER_STR, gone_id) == []  # MinIO 前缀清理
+        assert await _doc_row(keep_a) is not None
+        assert await _doc_row(keep_b) is not None
+        assert sorted(esid for esid, _u in es_indexer.deleted) == sorted([gone_a, gone_b])
+        assert client.walk_calls == ["sp-a", "sp-b"]  # 双空间各 walk 一次（作用域序）
     finally:
         await _cleanup_kb_tables()

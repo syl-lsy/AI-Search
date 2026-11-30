@@ -669,3 +669,61 @@ def test_observe_decision_reuses_same_client_across_calls(
         assert decision_client._langfuse_client() is decision_client._langfuse_client()
     finally:
         decision_client._langfuse_client.cache_clear()
+
+
+# ---- v1.53 shadow_collect 采集开关（严格布尔，与 shadow 解耦）----
+
+
+def _prompts_snapshot(monkeypatch: pytest.MonkeyPatch, prompts: dict[str, Any]) -> None:
+    """prompts 快照打桩（暴露指定 prompts 节——标量键解析面）。"""
+
+    class _FakeSnapshot:
+        payload = {"prompts": prompts}
+
+    class _FakeCenter:
+        def snapshot(self, data_id: str) -> _FakeSnapshot:
+            return _FakeSnapshot()
+
+    monkeypatch.setattr(decision_client, "get_asset_center", lambda: _FakeCenter())
+
+
+def test_resolve_shadow_collect_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    """键值 JSON true → True。"""
+    _prompts_snapshot(monkeypatch, {"fast.decision.shadow_collect": True})
+    assert decision_client.resolve_shadow_collect() is True
+
+
+def test_resolve_shadow_collect_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    _prompts_snapshot(monkeypatch, {"fast.decision.shadow_collect": False})
+    assert decision_client.resolve_shadow_collect() is False
+
+
+def test_resolve_shadow_collect_missing_defaults_false_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """键缺失 → 回落 False 并告警（配置面缺键应被看见）。"""
+    from loguru import logger
+
+    _prompts_snapshot(monkeypatch, {})
+    records: list[Any] = []
+    sink_id = logger.add(lambda m: records.append(m.record), format="{message}", level=0)
+    try:
+        assert decision_client.resolve_shadow_collect() is False
+    finally:
+        try:
+            logger.remove(sink_id)
+        except ValueError:
+            pass
+    assert any(
+        r["level"].name == "WARNING" and "shadow_collect" in str(r["message"])
+        for r in records
+    )
+
+
+@pytest.mark.parametrize("bad", ["true", "false", 1, 0, None])
+def test_resolve_shadow_collect_strict_bool_rejects_non_bool(
+    monkeypatch: pytest.MonkeyPatch, bad: Any
+) -> None:
+    """字符串/数字形态（含 'true'/'false' 陷阱）→ 回落 False（严格布尔防线）。"""
+    _prompts_snapshot(monkeypatch, {"fast.decision.shadow_collect": bad})
+    assert decision_client.resolve_shadow_collect() is False

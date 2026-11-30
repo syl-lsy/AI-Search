@@ -39,6 +39,7 @@ from langgraph.types import Send
 
 from app.agent.graphs.signals import emit_stage
 from app.agent.guards import ensure_not_canceled
+from app.agent.nodes.hitl_override import override_scope_of
 from app.agent.nodes.fuse_rerank import MODEL_MAPPING_CONFIG, rerank_via_gateway
 from app.agent.nodes.kb_search import _candidate_from_row
 from app.agent.nodes.merge_dedupe import rrf_fuse_kb
@@ -702,8 +703,15 @@ def deep_hitl_gate_armed(state: Mapping[str, Any], spec: Mapping[str, Any] | Non
 
 
 def deep_route_after_planner(state: Mapping[str, Any]) -> str:
-    """planner 出条件边（deep_enabled 门分支——G3 缺省=false→research 现状逐字节，
-    条件边与普通边执行面等价零事件差异）。"""
+    """planner 出条件边（v1.46 HITL 手动重选 override 分流 + deep_enabled 门分支
+    ——G3 缺省=false→research 现状逐字节，条件边与普通边执行面等价零事件差异）。
+
+    override 在场 → 直达 research（**在 armed 判定之前分流**——门判定跳过：零门内
+    检索零弹窗零 awaiting，hitl.deep_enabled/shadow 不参与判定，api.md §2.1 v1.46；
+    planner 照常已跑——本函数是 planner 出边；工具面作用域归 resolve_tool_scope 读
+    override 桩化，supplement 短路自动覆盖；留痕帧归 planner 节点，路由器零信号）。"""
+    if override_scope_of(state) is not None:
+        return "research"
     spec = state.get("spec")
     spec = spec if isinstance(spec, Mapping) else {}
     if deep_hitl_gate_armed(state, spec):
@@ -867,8 +875,14 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
             "kb_candidates": _dedupe_candidates(results),
             # R30 兼容扩展：planner 产物持久化（阶段 2 跳过 planner——ARCH §4.2
             # 分期注「planner 产物（subtopics/outline，体量小）持久化进 gate_payload」；
-            # schema_version=1 不变——data-model §1.20 :622 planner? 预留键承载）
-            "planner": {"subtopics": subtopics, "outline": outline},
+            # schema_version=1 不变——data-model §1.20 :622 planner? 预留键承载）；
+            # M4 批次 1 段 2：needs_code_exec 随载荷持久化（HITL 门轮阶段 2 恢复
+            # 不丢计算信号——route_guards 双开关门第三条件，代码执行可选段恢复面）
+            "planner": {
+                "subtopics": subtopics,
+                "outline": outline,
+                "needs_code_exec": bool(state.get("needs_code_exec")),
+            },
         }
 
     # 判定面留痕帧（deep 侧 plan 帧——api.md §7.4:1723 挂账注批次 4 契约增量随批钉正）

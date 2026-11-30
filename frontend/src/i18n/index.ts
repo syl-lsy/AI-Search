@@ -128,6 +128,13 @@ const zhCN = {
     approvalNoteLabel: '补充指令',
     approvalWaitedSeconds: '审批等待 {n} 秒',
     approvalNoteLimit: '已达 500 字上限，超出部分不再录入',
+    // HITL 手动重选（v1.46 增；ask 审计定案约束①②③文案基准——实施新增键随批上报：
+    // 契约 frontend-api §5 v1.46「按此范围重新回答」入口组措辞与本实现「重新选择」入口 +
+    // 复用弹窗重选模式存在交互形态级差异，差异随批上报不私改契约）
+    approvalReselectEntry: '重新选择',
+    approvalReselectHint: '将以此前问题+新选范围发起新一轮',
+    approvalReselectTitle: '重新选择检索范围',
+    approvalReselectPreviewEmpty: '未保留当时的命中预览，可直接重新选择检索范围',
     snapshotMetaType: '类型',
     stop: '停止',
     followPlaceholder: '提出后续问题…（深度报告后默认快速，携带报告上下文）',
@@ -149,6 +156,11 @@ const zhCN = {
     outlineNav: '对话内容导航',
     loadFailed: '线程加载失败',
     emptyThread: '该线程暂无轮次',
+    // REQ-024 产物面板（api.md §5.2 消费面——frontend-api §5 ArtifactPanel 行；类型徽标
+    // report/code_output 区分沿 tokens 徽标先例。只读面：零上传/改名/删除词条——PRD REQ-024）
+    artifactTitle: '产物',
+    artifactTypeReport: '报告',
+    artifactTypeCodeOutput: '代码输出',
   },
   threads: {
     title: '历史',
@@ -451,6 +463,13 @@ const enUS: typeof zhCN = {
     approvalNoteLabel: 'Custom instruction',
     approvalWaitedSeconds: 'Waited {n}s for approval',
     approvalNoteLimit: '500-character limit reached; further input is not recorded',
+    // HITL manual reselect (v1.46; copy per the reselect audit constraints — implementation-added
+    // keys reported in-batch: contract §5 v1.46 entry wording differs from this "Reselect" entry +
+    // reused-sheet interaction, reported as-is without editing the frozen contract)
+    approvalReselectEntry: 'Reselect',
+    approvalReselectHint: 'Starts a new round with the original question and a newly chosen scope',
+    approvalReselectTitle: 'Reselect retrieval scope',
+    approvalReselectPreviewEmpty: 'Hit previews from that round were not retained; pick a new scope to continue',
     snapshotMetaType: 'Type',
     stop: 'Stop',
     followPlaceholder: 'Ask a follow-up… (defaults to Fast after a deep report)',
@@ -472,6 +491,10 @@ const enUS: typeof zhCN = {
     outlineNav: 'Conversation outline',
     loadFailed: 'Failed to load thread',
     emptyThread: 'No turns in this thread yet',
+    // REQ-024 artifact panel (api.md §5.2; read-only face — zero upload/rename/delete wording, PRD REQ-024)
+    artifactTitle: 'Artifacts',
+    artifactTypeReport: 'Report',
+    artifactTypeCodeOutput: 'Code output',
   },
   threads: {
     title: 'Threads',

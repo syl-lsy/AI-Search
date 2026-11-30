@@ -379,7 +379,12 @@ async def test_deep_two_phase_full_flow_kb_only(
     assert approval["status"] == "pending" and approval["verdict"] == "has_hit"
     payload = approval["gate_payload"]
     assert payload["schema_version"] == 1  # R30 兼容扩展——版本不变
-    assert payload["planner"] == {"subtopics": _SUBTOPICS, "outline": _OUTLINE}
+    # M4 批次 1 段 2：needs_code_exec 随载荷持久化（恒在键；桩 planner 未产出→False）
+    assert payload["planner"] == {
+        "subtopics": _SUBTOPICS,
+        "outline": _OUTLINE,
+        "needs_code_exec": False,
+    }
     assert payload["rewritten_queries"] == _SUBTOPICS
     assert payload["kb_candidates"], "门内候选在载荷"
     events = _events(info)

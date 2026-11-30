@@ -12,6 +12,7 @@
 """
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
@@ -24,6 +25,10 @@ _TITLE_PATCH_MAX_CHARS = 120  # api.md §2.10：重命名 1~120 字符（对齐 
 _Q_MAX_CHARS = 200  # api.md §2.2：标题搜索 1~200 字符（超长 → 400001）
 
 SummaryMode = Literal["fast", "deep", "mixed"]  # 线程模式聚合值（§2.2：写入时计算）
+
+#: HITL 手动重选范围覆盖值域（api.md §2.1 v1.46——custom 不是 override 值：弹窗
+#: custom 选项的实际范围经范围三值传递；非法枚举 400001 经 Literal 校验）
+HitlScopeOverride = Literal["kb_only", "web_only", "both"]
 
 
 class ThreadCreate(BaseModel):
@@ -56,6 +61,31 @@ class ThreadCreate(BaseModel):
             "进程内捕获为执行依据不落库（api.md §0）"
         ),
     )
+    hitl_scope_override: HitlScopeOverride | None = Field(
+        default=None,
+        description=(
+            "HITL 手动重选范围覆盖（api.md §2.1 v1.46）：门判定直接跳过（零门检索零弹窗"
+            "零 awaiting，hitl.enabled/deep_enabled/shadow 不参与判定）+按范围直跑检索扇出；"
+            "custom 不是合法值（非法枚举 400001）；缺省缺键零改动（G3）；执行面=进程内"
+            "捕获不落库（on_conflict 同款——重启丢排队轮 override 回落现状）"
+        ),
+    )
+    hitl_reselect_of: UUID | None = Field(
+        default=None,
+        description=(
+            "源轮 id（api.md §2.1 v1.46，审计串联）：回带进 extra.hitl.reselect_of；"
+            "仅与 hitl_scope_override 同时携带合法（单独携带 400001——validator）；"
+            "不校验源轮存在性/归属（纯回带零行为面）"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _reselect_requires_scope(self) -> "ThreadCreate":
+        """hitl_reselect_of 单独携带 → 校验失败（RequestValidationError → 400001）：
+        无 override 则轮为普通轮、extra.hitl 零键——审计串联无处落静默丢弃不可接受。"""
+        if self.hitl_reselect_of is not None and self.hitl_scope_override is None:
+            raise ValueError("hitl_reselect_of 仅可与 hitl_scope_override 同时携带")
+        return self
 
 
 class ThreadCreateResult(BaseModel):

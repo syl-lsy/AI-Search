@@ -49,6 +49,10 @@ class Turn(Base):
     status: Mapped[str] = mapped_column(String(24), server_default="pending")
     query: Mapped[str] = mapped_column(Text)  # 原始问题（≤2000 字符，api 层校验）
     query_lang: Mapped[str | None] = mapped_column(String(4))  # zh|en（TurnRunner 注入）
+    # 轮次题型（0015_b22_turn_query_type / §1.3 v1.24，B22 落痕）：nullable varchar(16)
+    # 无索引无 CHECK、不回填——planner/rewrite 产出的题型经 TurnRunner 持久化（评测/
+    # 审计面；0015 迁移与模型两侧同型，alembic check 零漂移承载面）
+    query_type: Mapped[str | None] = mapped_column(String(16))
     rewritten_queries: Mapped[list[Any]] = mapped_column(JSONB, server_default=text("'[]'"))
     answer_md: Mapped[str | None] = mapped_column(Text)  # 流式增量 UPDATE，终态全量写一次
     chat_model_key: Mapped[str] = mapped_column(String(16))  # qwen|glm|deepseek（M4 视觉轮 vision）

@@ -131,6 +131,10 @@ _STAGE_KEYS = {
     "duration_ms",
     "extra",
 }
+#: §2.5 stages[].detail（M4 批次 1 A11：stage 帧 detail 经 timing.stages 投影回看面；
+#: 键可省——帧无 detail 的条目不带该键）。**契约钉注待主会话收口批**（api.md §2.5
+#: 尚未冻结本键，钉正前以本常量登记增量面）
+_STAGE_OPTIONAL_KEYS = {"detail"}
 _USAGE_KEYS = {"prompt_tokens", "completion_tokens", "total_tokens", "cost_usd"}
 
 # §7.4 快速主干（桩期序列）：rewrite(r,d) → search(r,d) → sources → write(r,d) → done
@@ -271,7 +275,7 @@ async def test_post_threads_success_and_turn_events_reconciliation(
     # stages[]：§2.5 形状 + running/done 配对聚合结果
     assert [s["stage_key"] for s in detail["stages"]] == ["rewrite", "search", "write"]
     for stage in detail["stages"]:
-        assert set(stage) == _STAGE_KEYS
+        assert _STAGE_KEYS <= set(stage) <= _STAGE_KEYS | _STAGE_OPTIONAL_KEYS
         assert stage["status"] == "done"
         assert stage["started_at"] is not None and stage["ended_at"] is not None
         assert stage["duration_ms"] is not None

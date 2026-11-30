@@ -61,6 +61,9 @@ DEEP_EXPECTED_PLACEHOLDERS: dict[str, set[str]] = {
         "subagent_reports_block",
         "sources_block",
         "cite_rules",
+        # M4 批次 1 段 2（REQ-023）：code_exec 结果摘要注入位（nacos §1 v1.51——
+        # 空串合法渲染，无代码执行轮零噪音；发布次序=先码后 prompts 单向安全）
+        "code_exec_block",
     },
     "deep.degraded_writer": {
         "reason_note",
@@ -102,6 +105,7 @@ DEEP_RENDER_VARS: dict[str, dict[str, str]] = {
         "subagent_reports_block": "",
         "sources_block": "",
         "cite_rules": "1. 编号对应：[n] 对应来源列表第 n 条。",
+        "code_exec_block": "",
     },
     "deep.degraded_writer": {
         "reason_note": "轮次超时",

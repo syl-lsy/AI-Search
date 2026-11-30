@@ -315,18 +315,46 @@ def _assert_deep_skeleton(frames: list[dict]) -> int:
     missing_core = set(DEEP_TRUNK_CORE) - set(order)
     assert not missing_core, f"深度骨架硬核缺段：{sorted(missing_core)}（实测序 {order}）"
 
-    # plan done：恰 1 帧 + extra.subtopics 数值在场（§7.4:872 钉死形态）
+    # plan done：extra.subtopics 帧恰 1（§7.4:872 钉死形态——A2 判定语义保持）。
+    # deep 门 armed 态（hitl.deep_enabled 翻键后，B22/REQ-069）另有第二
+    # stage(plan,done) 门判定帧（extra.hitl——api.md §7.2 v1.39 载体钉正：deep 无
+    # rewrite 节点、门挂 planner 后；shadow 态 gate="shadow" 零行为只留痕），与
+    # subtopics 帧同 stage_key 异 extra——「同一 stage_key 可多次出现」契约先例，
+    # 按 extra 键面区分非按帧数（M2 时代「恰 1 帧」断言在门 armed 态下过时，随
+    # 契约载体形态演进；批次 4 交付挂账「审批流 deep 真机 e2e 待翻键」到期面）。
     plan_done = [
         f for f in stage_frames
         if f["data"]["stage_key"] == "plan" and f["data"]["status"] == "done"
     ]
-    assert len(plan_done) == 1, f"stage(plan,done) 应恰 1 帧，实测 {len(plan_done)}"
-    subtopics = (plan_done[0]["data"].get("extra") or {}).get("subtopics")
+    subtopics_frames = [
+        f
+        for f in plan_done
+        if isinstance((f["data"].get("extra") or {}).get("subtopics"), int)
+    ]
+    assert len(subtopics_frames) == 1, (
+        f"stage(plan,done).extra.subtopics 帧应恰 1，实测 {len(subtopics_frames)}"
+        f"（plan_done 总帧数 {len(plan_done)}）"
+    )
+    subtopics = (subtopics_frames[0]["data"].get("extra") or {}).get("subtopics")
     assert isinstance(subtopics, int) and subtopics >= 1, (
         f"stage(plan,done).extra.subtopics 应为 ≥1 整数，实测 {subtopics!r}"
     )
+    hitl_frames = [
+        f
+        for f in plan_done
+        if isinstance((f["data"].get("extra") or {}).get("hitl"), dict)
+    ]
+    for frame in hitl_frames:
+        gate = frame["data"]["extra"]["hitl"]
+        assert gate.get("gate") in {"triggered", "shadow"}, f"门判定帧 gate 形态违规：{gate}"
+        assert gate.get("verdict") in {"has_hit", "no_hit"}, f"门判定帧 verdict 形态违规：{gate}"
 
-    # reflect 回路：≥1 running + done 退出帧（§7.4:875 反思段）
+    # reflect 回路（§7.4:875）：done 退出帧恒在场（恰序）；running 为**条件帧**——
+    # 仅「进补搜回路」的轮发出（首评 sufficient / reflect_gate 短路 / 回路中途 trip
+    # 三短路形态零 running——deep_reflect.py:416-444 事件面设计原文「进 supplement
+    # 发 running、退出发 done」；M3 exit §10「reflect 回路 sufficient 短路条件帧」
+    # 甄别同源、处置线 ㉛「deep 骨架断言条件化」承载——LLM 首评即足的轮为合法形态
+    # 非缺段）。running 在场时必先于 done（同 key 相对序显式守卫）。
     reflect_running = [
         f for f in stage_frames
         if f["data"]["stage_key"] == "reflect" and f["data"]["status"] == "running"
@@ -335,8 +363,14 @@ def _assert_deep_skeleton(frames: list[dict]) -> int:
         f for f in stage_frames
         if f["data"]["stage_key"] == "reflect" and f["data"]["status"] == "done"
     ]
-    assert reflect_running, "无 stage(reflect,running)——反思回路未运行"
     assert reflect_done, "无 stage(reflect,done)——反思回路未收束"
+    assert len(reflect_done) >= 1
+    if reflect_running:
+        running_seq = [f["data"]["seq"] for f in reflect_running]
+        done_seq = [f["data"]["seq"] for f in reflect_done]
+        assert min(done_seq) > max(running_seq), (
+            f"reflect 相对序违规：running {running_seq} 应先于 done {done_seq}"
+        )
 
     # read 段（数据依赖）：present 时 running/done 配对在位
     read_running = [
@@ -611,9 +645,22 @@ def test_e2e_deep_zh_research_full_contract(deep_round):
     _assert_report_structure(answer_md)
     _assert_citations_align(answer_md, detail["sources"])  # [n]↔sources 双向（含零悬空）
 
-    # §2.5 stages[] REST 镜像（timing 落库面）：骨架段在场 + extra 契约键透传
+    # §2.5 stages[] REST 镜像（timing 落库面）：条件化口径（M3 exit 处置线 ㉛——
+    # 「deep 骨架断言条件化」的 REST 镜像面）。stages[] 由 _absorb_stage 配对聚合
+    # （running 开档/done·failed 合档）——两段为**条件帧吸收**：
+    # - search：deep 侧 done 唯一来源=supplement 补搜批次（v1.19 source_retries 载体，
+    #   research 主检索 running-only）——首评 sufficient 轮零补搜 → stages[] 无 search；
+    # - reflect：running 仅「进补搜回路」发出（退出恒 done）→ 无 running 开档则 done
+    #   落不了档 → stages[] 无 reflect。
+    # 因此恒在场硬核 = {plan, write}（配对恒成立——吸收逻辑回归仍被此断言抓住）；
+    # search/reflect 的帧面完整性由 SSE 骨架（上方 _assert_deep_skeleton）与
+    # turn_events 落库承载。rest_keys ⊆ SSE stage_keys 一致性守卫防投影多键漂移。
     rest_keys = {s["stage_key"] for s in detail["stages"]}
-    assert set(DEEP_TRUNK_CORE) <= rest_keys, f"§2.5 stages 缺骨架段：{sorted(rest_keys)}"
+    assert {"plan", "write"} <= rest_keys, f"§2.5 stages 缺恒在场硬核段：{sorted(rest_keys)}"
+    sse_stage_keys = {f["data"]["stage_key"] for f in frames if f["event"] == "stage"}
+    assert rest_keys <= sse_stage_keys, (
+        f"§2.5 stages[] 投影多键漂移（超出 SSE 帧面）：{sorted(rest_keys - sse_stage_keys)}"
+    )
     rest_plan = next(s for s in detail["stages"] if s["stage_key"] == "plan" and s["status"] == "done")
     assert isinstance(rest_plan.get("extra", {}).get("subtopics"), int), (
         f"§2.5 stages[].extra.subtopics 应透传（§2.5 extra 透传条款）：{rest_plan.get('extra')!r}"

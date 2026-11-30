@@ -1,9 +1,9 @@
 """deep 模式子图（M2 批次 4：ARCH §4.2 全拓扑接真——writer/finalize/degraded_writer
-实装收口）。
+实装收口；M4 批次 1 段 2：guards 出口第三分支 code_exec 可选节点 REQ-023）。
 
 正常路径 planner → research → reflect ⇄（supplement → reflect 回路）→ guards →
-writer → finalize → END；降级路径 guards -.-> degraded_writer → END（stage_key 见
-api.md §7.2）。
+[code_exec（双开关门三条件相与可选段，缺省直达 writer）] → writer → finalize →
+END；降级路径 guards -.-> degraded_writer → END（stage_key 见 api.md §7.2）。
 planner 为真节点（强模型结构化输出，`nodes/deep_planner.py`——子课题拆分 + 报告大纲 +
 顺带分类，history 指代消解，兜底单子课题不终止）；research 为真节点（deepagents 首次
 接入，`nodes/deep_research.py`——create_deep_agent 装配子代理并行研究，OQ-33 装配形态 /
@@ -55,6 +55,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agent.nodes.deep_code_exec import code_exec as code_exec_node
 from app.agent.nodes.deep_degraded_writer import degraded_writer as degraded_writer_node
 from app.agent.nodes.deep_finalize import finalize as finalize_node
 from app.agent.nodes.deep_guards import guards as guards_node, route_guards
@@ -96,6 +97,10 @@ def build_deep_graph() -> Any:
     builder.add_node("writer", writer_node)
     builder.add_node("finalize", finalize_node)
     builder.add_node("degraded_writer", degraded_writer_node)
+    # M4 批次 1 段 2（REQ-023）：code_exec 可选节点（ARCH §4.2 mermaid G→CX→WR；
+    # api.md §7.4 v1.42 code_exec 形态段——route_guards 三条件相与才路由，缺省
+    # writer 逐字节 G3；快速模式永不挂载=fast 图结构哨兵单测锁死）
+    builder.add_node("code_exec", code_exec_node)
     builder.add_node("kb_gate", deep_kb_gate)
     builder.add_node("approval_wait", approval_wait)
     builder.add_conditional_edges(START, deep_route_by_approval, ["planner", "research"])
@@ -108,11 +113,14 @@ def build_deep_graph() -> Any:
     )
     builder.add_edge("supplement", "reflect")
     builder.add_conditional_edges(
-        "guards", route_guards, {"writer": "writer", "degraded_writer": "degraded_writer"}
+        "guards",
+        route_guards,
+        {"writer": "writer", "degraded_writer": "degraded_writer", "code_exec": "code_exec"},
     )
     builder.add_conditional_edges(
         "kb_gate", deep_route_after_gate, ["approval_wait", "research"]
     )
+    builder.add_edge("code_exec", "writer")
     builder.add_edge("writer", "finalize")
     builder.add_edge("finalize", END)
     builder.add_edge("degraded_writer", END)

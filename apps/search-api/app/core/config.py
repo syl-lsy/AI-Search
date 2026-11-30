@@ -9,9 +9,12 @@ compose 消费型变量**不在此声明**（注入对应容器、应用不读�
 - NACOS_AUTH_* 四变量（注入 nacos 容器开启鉴权）；
 - LITELLM_MASTER_KEY + LiteLLM DB 模式四变量 LITELLM_SALT_KEY/LITELLM_UI_USERNAME/
   LITELLM_UI_PASSWORD/LITELLM_DB_PASSWORD（注入 litellm 容器，ADR-014）；
-- MINIO_ROOT_USER/MINIO_ROOT_PASSWORD（注入 minio 容器）、OPEN_SANDBOX_API_KEY、
+- MINIO_ROOT_USER/MINIO_ROOT_PASSWORD（注入 minio 容器）、
   Langfuse 容器侧五件套与 AI_API_KEY（SALT/ENCRYPTION_KEY/NEXTAUTH_SECRET/
   DB_PASSWORD/AI_API_KEY）、ZHIPU_*/DASHSCOPE_*/OTEL_*/LANGSMITH_* 等上游组；
+  （OPEN_SANDBOX_API_KEY 自 M4 批次 1 起移出本清单：双端共用密钥——compose ${VAR:?}
+  注入 opensandbox server 容器 + 应用 SandboxSettings.open_sandbox_api_key 经
+  X-API-Key 消费同一 .env 值，validation_alias 显式指名无前缀命中）；
 - SEARXNG_SECRET（注入 searxng 容器 Flask secret_key，应用不读取；test_config.py
   按反例断言其不入 McpCredentialSettings）；
 - ES_MEM_LIMIT（注入 elasticsearch 容器 mem_limit，应用不读取；M3 批次 4 B18；
@@ -35,7 +38,7 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import AfterValidator, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, AfterValidator, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode
 
 
@@ -207,12 +210,27 @@ class LangfuseSettings(BaseSettingsWithEnv):
     model_config = {"env_prefix": "LANGFUSE_"}
 
 
-# OpenSandbox 配置（SANDBOX_，M4）：仅连接类变量——运行参数归 Agent Spec 热调（§7）；
+# OpenSandbox 配置（SANDBOX_，M4）：连接类变量 + 镜像（部署环境绑定）——运行参数归 Agent Spec 热调（§7）；
 # OPEN_SANDBOX_API_KEY 为 compose 消费型，不声明
 class SandboxSettings(BaseSettingsWithEnv):
     enabled: bool = False  # 实验功能硬口径：默认关闭
     api_base_url: HttpUrlStr = "http://127.0.0.1:8801"
     artifacts_dir: str = "./data/sandbox"
+    # M4 批次 1 修复批（2026-11-30）：镜像名 env 化（SANDBOX_IMAGE）。缺省常量=
+    # 基线镜像（与 code_exec.DEFAULT_SANDBOX_IMAGE 恒等，test_config 双源断言锁）；
+    # 图表题需 matplotlib/numpy/pandas——用 deploy/sandbox/Dockerfile.python-node
+    # 派生镜像并以 SANDBOX_IMAGE=opensandbox-python-node:1.1 覆盖（升级纪律：新 tag
+    # 不覆盖 1.0，基线与派生并行，见该 Dockerfile 头注）。
+    image: str = "opensandbox-python-node:1.0"
+    # M4 批次 1（REQ-023 执行面）：OPEN_SANDBOX_API_KEY 翻转为双端共用密钥（compose
+    # ${VAR:?} 注入 opensandbox server 容器 + 应用经 X-API-Key 消费同一 .env 值）；
+    # validation_alias 显式指名——env_prefix 不前置（SANDBOX_API_KEY 前缀键不命中，
+    # test_config.py test_sandbox_api_key_alias_read 反向锁定）。空缺省=未配置态
+    # （integration 用例按此 skip）。SecretStr 全链路打码，取值仅限 X-API-Key 头出口。
+    open_sandbox_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("OPEN_SANDBOX_API_KEY"),
+    )
     model_config = {"env_prefix": "SANDBOX_"}
 
 
@@ -260,13 +278,17 @@ class KbSettings(BaseSettingsWithEnv):
 
 # 飞书开放平台（FEISHU_，M3 批次 3 / B20；凭据只进 .env 禁入 Nacos——裁决 #8，
 # Nacos 拒收疑似密钥字段）。app_id/app_secret 为 SecretStr：业务侧一律 get_secret_value
-# 消费、零 str 化零打印（异常文本经 feishu_client.redact 脱敏）。space_id 为目标 wiki
-# 知识空间（自用部署绑定，空=未绑定态由调用方决定降级）；api_base 沿 notebook
+# 消费、零 str 化零打印（异常文本经 feishu_client.redact 脱敏）。space_id 已**停止
+# 消费**（多空间工单 D4，2026-11-30——同步为全部可读空间自动遍历：manual=全空间、
+# scheduled=存量空间 diff；绑定已设仍全空间遍历，RT-4 弃用回归锁；字段保留+.env
+# 用户侧零破坏，删除待用户裁决）；api_base 沿 notebook
 # FEISHU_API_BASE 形态（默认官方域名；出站 URL scheme 在配置层收紧——HttpUrlStr）。
 class FeishuSettings(BaseSettingsWithEnv):
     app_id: SecretStr = SecretStr("")
     app_secret: SecretStr = SecretStr("")
-    space_id: str = ""  # 目标 wiki space id；空=未绑定（触发导入时按空间列表裁决）
+    # 弃用注（多空间工单 D4）：FEISHU_SPACE_ID 停止消费——全空间自动遍历（2026-11-30
+    # 用户裁决）；字段保留（.env 零破坏），删除待用户裁决
+    space_id: str = ""
     api_base: HttpUrlStr = "https://open.feishu.cn"
     model_config = {"env_prefix": "FEISHU_"}
 

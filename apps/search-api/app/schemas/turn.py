@@ -118,6 +118,16 @@ class StageBrief(BaseModel):
     ended_at: datetime | None = None
     duration_ms: int | None = None
     extra: dict[str, Any] | None = None
+    # §2.5 stages[].detail（自 §7.2 stage 帧 detail 经 turns.timing.stages 落库重建）
+    # ——running 占位条目/无 detail 帧不携带该键（键可省不置 null，serializer 弹 None）
+    detail: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_detail_optional(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("detail") is None:
+            data.pop("detail", None)
+        return data
 
 
 class UsageBrief(BaseModel):

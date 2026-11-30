@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 
 from app.api.v1 import health
 from app.config_center import DATA_IDS, DegradationLevel
+from app.core.config import sandbox_settings
 from app.main import app
 
 client = TestClient(app)
@@ -47,6 +48,17 @@ def _patch_all_ok(monkeypatch: pytest.MonkeyPatch) -> None:
     """四探针全替换为恒 ok 假体（端点级契约测试的零网络基座）。"""
     for name in _PROBE_NAMES:
         monkeypatch.setattr(health, name, _ok_probe)
+
+
+def _pin_sandbox_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """sandbox 静态位钉 disabled（环境无关化——2026-11-30 门禁第 1 轮实锤）。
+
+    断言「sandbox": "disabled"」的用例必须显式钉住总闸：sandbox_settings 单例在
+    import 期读 `.env`，用户翻键 SANDBOX_ENABLED=true 后原隐式依赖 .env 缺省值
+    的断言即红（components.sandbox 实际 "enabled"）。health_ready :164 惰性局部
+    import 读的就是本单例对象属性，monkeypatch 即生效。
+    """
+    monkeypatch.setattr(sandbox_settings, "enabled", False)
 
 
 def _patch_http_client(
@@ -89,6 +101,7 @@ def test_health_liveness_returns_ok_without_envelope():
 def test_ready_all_ok_matches_contract_shape(monkeypatch: pytest.MonkeyPatch):
     """四组件全可用 → 200，响应体逐字段对照契约 §1.2 示例（含 sandbox 静态位）。"""
     _patch_all_ok(monkeypatch)
+    _pin_sandbox_disabled(monkeypatch)
     resp = client.get("/health/ready")
     assert resp.status_code == 200
     assert resp.json() == {
@@ -113,6 +126,7 @@ def test_ready_single_component_unavailable_returns_503(
         raise RuntimeError(f"{failing_probe} 故障")
 
     _patch_all_ok(monkeypatch)
+    _pin_sandbox_disabled(monkeypatch)
     monkeypatch.setattr(health, failing_probe, _boom)
     resp = client.get("/health/ready")
     assert resp.status_code == 503

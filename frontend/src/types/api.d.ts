@@ -132,6 +132,13 @@ export type ChatModelKey = 'qwen' | 'glm' | 'deepseek'
 /** §0 on_conflict 四策略（对齐 LangGraph Agent Server multitask_strategy） */
 export type OnConflictStrategy = 'reject' | 'enqueue' | 'interrupt' | 'rollback'
 
+/**
+ * §2.1/§2.4 HITL 手动重选范围覆盖（v1.46 增，api.md §2.1）：显式用户范围意图——门判定直接跳过
+ * （零门检索零弹窗零 awaiting，hitl.enabled/deep_enabled/shadow 不参与判定）+ 按范围直跑检索扇出。
+ * 三值枚举；**custom 不是合法值**（弹窗 custom 选项的实际范围经范围三值传递）。缺省缺键零改动（G3）。
+ */
+export type HitlScopeOverride = 'kb_only' | 'web_only' | 'both'
+
 /** §2.5 status 枚举（v1.4 起 +queued；v1.37 起 +awaiting_approval——B22 HITL 审批门挂起态：占线/无协程/孤儿清理豁免；canceling 仅为 cancel 端点响应信号、非枚举值 §2.7） */
 export type TurnStatus =
   | 'pending'
@@ -189,7 +196,7 @@ export interface StageExtra {
   correction?: boolean
   /** api.md v1.33 零面判定行（B19）：融合链路观测投影（A35 可观测留痕）——stage(search,done) extra 携带 {per_query_top_k, rrf_k, kb_fuse_top_k, es_hits, vec_hits, type_weights}（通道活跃副本才携带，键可省）；观测/评测判读键、前端零渲染义务（宽松 Record<string, unknown>） */
   kb_funnel?: Record<string, unknown>
-  /** api.md §7.2/§2.5 v1.37 B22 HITL 门留痕（REQ-069）：仅门轮（含 shadow）携带 {gate: triggered|shadow, verdict: has_hit|no_hit, subqueries: [{query_index, top_k_count, top1_score?}], gate_ms?}——载体按模式（api.md §7.2 v1.39 载体钉正）：fast=stage(rewrite,done)、deep=stage(plan,done)（类型形状零变更）（评测/审计判读键——弹窗率分子=has_hit、误弹窗率=has_hit∧web_only；非门轮零键不置 null，前端零渲染义务；宽松 Record<string, unknown> 同 kb_funnel 先例） */
+  /** api.md §7.2/§2.5 v1.37 B22 HITL 门留痕（REQ-069）：仅门轮（含 shadow）携带 {gate: triggered|shadow, verdict: has_hit|no_hit, subqueries: [{query_index, top_k_count, top1_score?}], gate_ms?}——载体按模式（api.md §7.2 v1.39 载体钉正）：fast=stage(rewrite,done)、deep=stage(plan,done)（类型形状零变更）（评测/审计判读键——弹窗率分子=has_hit、误弹窗率=has_hit∧web_only；非门轮零键不置 null，前端零渲染义务；宽松 Record<string, unknown> 同 kb_funnel 先例）。v1.46 gate 值域 +override（HITL 手动重选轮：{gate:'override', scope, origin:'manual_reselect', reselect_of?}——不带 verdict/subqueries/gate_ms 不伪造门数据；评测分母不含 override 轮；宽松 Record 零类型形状变更，同 strategy 宽松先例）（v1.46 修复批注释前缀对齐） */
   hitl?: Record<string, unknown>
 }
 
@@ -260,7 +267,7 @@ export interface MemoryHits {
  * 2.1 POST /api/v1/threads —— 首问建线程并启动轮次
  * ----------------------------------------------------------- */
 
-/** §2.1/§2.4 提问请求体（v1.2 +incognito、v1.4 +on_conflict、M4 预留 images） */
+/** §2.1/§2.4 提问请求体（v1.2 +incognito、v1.4 +on_conflict、M4 预留 images、v1.46 +hitl_scope_override/hitl_reselect_of） */
 export interface CreateThreadRequest {
   /** 1~2000 字符 */
   query: string
@@ -273,6 +280,16 @@ export interface CreateThreadRequest {
   incognito?: boolean
   /** 同线程并发提问策略（REQ-042）；null=不携带走服务端缺省（frontend-api.md §2） */
   on_conflict?: OnConflictStrategy
+  /**
+   * §2.1/§2.4 HITL 手动重选范围覆盖（v1.46）：门判定跳过+按范围直跑；非法枚举 400001；
+   * kb_only 且 KB 不可用回落 web+errors[] 诊断条（非降级）；不携带零改动（G3）。
+   */
+  hitl_scope_override?: HitlScopeOverride
+  /**
+   * §2.1/§2.4 源轮 id（v1.46，审计串联回带 extra.hitl.reselect_of（extra.hitl 内键名无 hitl_ 前缀，沿 gate/verdict 短键先例））；仅与
+   * hitl_scope_override 同时携带合法（单独携带 400001）；不校验源轮存在性/归属。
+   */
+  hitl_reselect_of?: Uuid
 }
 
 /** §2.1/§2.4 响应 data：status 为 running（立即执行）或 queued（enqueue 排队轮） */
@@ -382,6 +399,12 @@ export interface StageRecord {
   started_at: IsoTimestamp | null
   ended_at: IsoTimestamp | null
   duration_ms: number | null
+  /**
+   * v1.45（M4 批次 1 修复批）：对应 §7.4 stage 事件的 detail 透传（REST 重建面，
+   * 经 turns.timing.stages 落库重建）。**可选键缺则省略**（不置 null——沿 v1.12
+   * images 键可省先例；running 占位条目/无 detail 帧不携带）；前端零渲染义务。
+   */
+  detail?: string
   extra?: StageExtra
 }
 
@@ -564,6 +587,30 @@ export interface Artifact {
   created_at: IsoTimestamp
   /** 原样请求/跳转（§5.3：前端只用 download_path；消费面过形态守卫——AnswerActions P2-4） */
   download_path: string
+}
+
+/**
+ * §5.2 GET /api/v1/threads/{thread_id}/artifacts 响应 data.items 条目（REQ-024 产物面板，
+ * M4；api.md §5.2 v1.36 实装状态钉注——后端列表端点未实装，本 schema 冻结为实装依据）。
+ * 八键逐字镜像 api.md §5.2 冻结 schema；与 §2.8 export 响应型（上方 Artifact）**不同构**
+ * （本型带 turn_id、无 thread_id）——:552-556 docstring 明令另立本型，不共用不互指。
+ */
+export interface ArtifactListItem {
+  artifact_id: Uuid
+  artifact_type: 'report' | 'code_output'
+  filename: string
+  size_bytes: number
+  content_type: string
+  turn_id: Uuid
+  created_at: IsoTimestamp
+  /** 原样请求/跳转（§5.3：前端只用 download_path；消费面过形态守卫——DOWNLOAD_PATH 同款线形） */
+  download_path: string
+}
+
+/** §5.2 响应 data（total + items；纯快速线程返回空 items——前端不渲染区块，api.md §5.2） */
+export interface ArtifactListData {
+  total: number
+  items: ArtifactListItem[]
 }
 
 /* =============================================================

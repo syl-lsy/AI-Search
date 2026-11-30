@@ -45,6 +45,7 @@ class _FakeClient:
                 "shortcut_count": 0,
                 "truncated_nodes": 0,
                 "truncated_depth": 0,
+                "root_error": False,
             },
         )()
 
@@ -102,7 +103,7 @@ async def test_startup_requeue_consumes_pending_and_running_rows(job_repo) -> No
         )
         await job_repo.transition(
             running_id, expect={"pending"}, to="running",
-            fields={"cursor": {"space_id": "sp-test", "processed_index": 0}},
+            fields={"cursor": {"spaces": {"sp-test": 0}, "done_spaces": []}},
         )
 
         # 重入队清单含两行（pending + running——§1.17 四态中未完成态全量）

@@ -11,7 +11,13 @@
   不落列〔G4〕、skip 类也计入且与 skipped_docs 正交；stats.deleted_docs 不进五数
   〔C5=(a)〕；进度恒等式 processed=imported+failed+skipped）；
 - data-model.md §1.17（cursor 断点游标续跑；worker 图外组件 ADR-011；catalog_path
-  列=「/」连接串；§1.18 catalog_path 含自身标题——判定序②比对基准）。
+  列=「/」连接串；§1.18 catalog_path 含自身标题——判定序②比对基准）；
+- 多空间同步定案 2026-11-30（.zcode/tmp/multi-space-sync-spec-20261130.md）：单任务
+  多空间两阶段（D1/D2）、trigger 作用域（D3）、FEISHU_SPACE_ID 停止消费（D4，RT-4
+  弃用回归锁）、cursor spaces/done_spaces 形态+legacy 迁移（D5，MW-2/MW-8）、
+  per-space 删除门（D6，MW-6）、空间级失败 space_walk_failed（D7，MW-3）、远端消失
+  空间（D8，MW-4）、per-space 隔离（D9，MW-7）、聚合与 stats.spaces（D10，MW-1/MW-5）、
+  scheduled 多空间化（D11，MS-1~5）。
 
 全假体零网络零 DB（DB 形态归 integration）；令牌桶/重试节奏经注入 clock/sleep 零等待。
 """
@@ -22,7 +28,6 @@ from typing import Any
 
 import pytest
 
-from app.core.config import feishu_settings
 from app.rag.feishu_client import (
     FeishuAttachmentTooLargeError,
     FeishuClientError,
@@ -34,6 +39,7 @@ from app.rag.import_worker import (
     CATEGORY_BLOCK_FETCH_FAILED,
     CATEGORY_NORMALIZE_FAILED,
     CATEGORY_PERMISSION_DENIED,
+    CATEGORY_SPACE_WALK_FAILED,
     CATEGORY_UNSUPPORTED_TYPE,
     IMPORT_MIN_INTERVAL_S,
     IMPORT_QPS,
@@ -52,18 +58,11 @@ from app.rag.import_worker import (
     compute_sync_plan,
     derive_failure_summary,
     judge_unit_action,
-    resolve_space_id,
+    resolve_spaces,
     scheduled_sync_once,
 )
 
 _USER = "00000000-0000-4000-8000-000000000001"
-
-
-@pytest.fixture(autouse=True)
-def _pin_feishu_space_unbound(monkeypatch: pytest.MonkeyPatch) -> None:
-    """固定 FEISHU_SPACE_ID=未绑定：单元面不依赖 .env 绑定态，space 裁决走假体
-    spaces[0]（本机 .env 可能已配置真实绑定值——环境依赖即 flaky）。"""
-    monkeypatch.setattr(feishu_settings, "space_id", "", raising=False)
 
 # ---------------------------------------------------------------------------
 # 常量组（api.md §4.7 钉注 / data-model §1.17——令牌桶参数为代码常量不入 Nacos）
@@ -400,6 +399,10 @@ class _FakeDocsRepo:
         # 与真仓储同语义：按 parse_meta.feishu.space_id 过滤（跨空间行不进比对/差集）
         return [d for d in self.local_rows if not space_id or d.space_id == space_id]
 
+    async def list_local_space_ids(self, user_id: str) -> list[str]:
+        # 与真仓储同语义：本地飞书行 distinct space_id（D3 trigger 作用域/D8 消失空间原料）
+        return sorted({d.space_id for d in self.local_rows if d.space_id})
+
     async def list_feishu_user_ids(self) -> list[str]:
         return list(self.feishu_users)
 
@@ -442,25 +445,35 @@ class _FakePurger:
 
 
 class _FakeClient:
-    """FeishuClient 假体：树遍历 / blocks / 附件下载（调用计数供顺序性断言）。"""
+    """FeishuClient 假体：树遍历 / blocks / 附件下载（调用计数供顺序性断言）。
+
+    多空间加性扩展（默认单空间 sp1 保既有用例零改）：`spaces` 多空间可配；
+    `nodes_by_space`/`walk_errors_by_space`/`root_error_spaces`/`walk_raise_spaces`
+    供 MW 组按空间定制；`walk_calls` 记录每次 walk 的 space_id（MW-2 done 跳过断言）。
+    """
 
     def __init__(
         self,
-        nodes: list[NodeInfo],
+        nodes: list[NodeInfo] | None = None,
         *,
         spaces: list[tuple[str, str]] | None = None,
+        nodes_by_space: dict[str, list[NodeInfo]] | None = None,
         blocks_by_obj: dict[str, list[Any]] | None = None,
         block_fail_times: int = 0,
         download: bytes | None = b"pdf-bytes",
         download_error: bool = False,
         walk_errors: list[str] | None = None,
+        walk_errors_by_space: dict[str, list[str]] | None = None,
+        root_error_spaces: frozenset[str] | set[str] = frozenset(),
+        walk_raise_spaces: frozenset[str] | set[str] = frozenset(),
         truncated_nodes: int = 0,
         truncated_depth: int = 0,
         sheet_values: dict[str, Any] | None = None,
         sheet_errors: dict[str, Exception] | None = None,
     ) -> None:
-        self.nodes = nodes
+        self.nodes = nodes or []
         self.spaces = spaces or [("sp1", "空间")]
+        self.nodes_by_space = nodes_by_space or {}
         self.blocks_by_obj = blocks_by_obj or {}
         self.block_fail_times = block_fail_times  # 前 N 次 block 调用失败（瞬态假体）
         self.block_calls: list[str] = []
@@ -473,23 +486,32 @@ class _FakeClient:
         self._download = download
         self._download_error = download_error
         self._walk_errors = walk_errors or []
+        self._walk_errors_by_space = walk_errors_by_space or {}
+        self._root_error_spaces = set(root_error_spaces)
+        self._walk_raise_spaces = set(walk_raise_spaces)
         self._truncated_nodes = truncated_nodes
         self._truncated_depth = truncated_depth
+        self.walk_calls: list[str] = []  # 每空间 walk 调用记录（D5 done 跳过断言）
 
     async def list_spaces(self) -> list[Any]:
         return [type("S", (), {"space_id": s, "name": n})() for s, n in self.spaces]
 
     async def walk_space_tree(self, space_id: str, **kw: Any) -> Any:
+        self.walk_calls.append(space_id)
+        if space_id in self._walk_raise_spaces:
+            # 连接层整体抛异常（D7：同走空间级失败分支）
+            raise FeishuClientError(f"飞书 API 失败：code=131006 msg=walk raise {space_id}")
         return type(
             "W",
             (),
             {
                 "space_id": space_id,
-                "nodes": self.nodes,
-                "errors": list(self._walk_errors),
+                "nodes": self.nodes_by_space.get(space_id, self.nodes),
+                "errors": list(self._walk_errors_by_space.get(space_id, self._walk_errors)),
                 "shortcut_count": 0,
                 "truncated_nodes": self._truncated_nodes,
                 "truncated_depth": self._truncated_depth,
+                "root_error": space_id in self._root_error_spaces,
             },
         )()
 
@@ -956,8 +978,9 @@ async def test_attachment_download_uses_file_channel_not_media(
 async def test_process_job_resume_from_cursor_skips_processed_units(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """断点游标续跑（data-model §1.17）：cursor.processed_index=1 → 首单元零重复
-    拉取，进度自游标续算（total_docs 重算、已推进数保留）。"""
+    """断点游标续跑（data-model §1.17 + 多空间 D5 新 cursor 形态）：cursor.
+    spaces[sp1]=1 → 首单元零重复拉取，进度自游标续算（total_docs 快照保留、
+    已推进数保留）；终态该空间进 done_spaces。"""
     client = _FakeClient(
         [_node("t1", title="文档一"), _node("t2", title="文档二")],
         blocks_by_obj={"obj-t2": _docx_blocks("obj-t2")},
@@ -965,7 +988,7 @@ async def test_process_job_resume_from_cursor_skips_processed_units(
     job = _pending_job()
     job.update(
         status="running",
-        cursor={"space_id": "sp1", "processed_index": 1},
+        cursor={"spaces": {"sp1": 1}, "done_spaces": []},
         progress={
             "total_docs": 2,
             "processed_docs": 1,
@@ -983,7 +1006,9 @@ async def test_process_job_resume_from_cursor_skips_processed_units(
     assert client.block_calls == ["obj-t2"]  # t1 已推进段零重复拉取
     progress = jobs.rows["job-1"]["progress"]
     assert progress["imported_docs"] == 2 and progress["processed_docs"] == 2
-    assert jobs.rows["job-1"]["cursor"]["processed_index"] == 2
+    assert progress["total_docs"] == 2  # 快照保留（续跑不重 derive）
+    assert jobs.rows["job-1"]["cursor"]["spaces"]["sp1"] == 2
+    assert jobs.rows["job-1"]["cursor"]["done_spaces"] == ["sp1"]  # D5 空间完成标记
 
 
 async def test_process_job_delete_skipped_when_remote_empty_but_local_present(
@@ -1231,6 +1256,7 @@ async def test_process_job_walk_errors_traced_as_permission_denied(
                 "shortcut_count": 0,
                 "truncated_nodes": 0,
                 "truncated_depth": 0,
+                "root_error": False,  # 子树失败非根层失败（D7：导入照常、删除门兜住）
             },
         )()
 
@@ -1443,14 +1469,652 @@ def test_scheduled_sync_step4_conservative_creates_row_without_content_pull() ->
 
 
 # ---------------------------------------------------------------------------
+# 多空间同步（D1~D11 定案——单任务多空间两阶段；GWT 见测试面清单 §3.2）
+# ---------------------------------------------------------------------------
+
+_SPACES_AB = [("sp-a", "空间A"), ("sp-b", "空间B")]
+
+
+def _gone_local(token: str, *, space_id: str, document_id: str | None = None) -> LocalDoc:
+    return LocalDoc(
+        document_id=document_id or str(uuid.uuid5(uuid.NAMESPACE_URL, token)),
+        node_token=token,
+        obj_edit_time=1,
+        catalog_path="旧文档",
+        content_hash=None,
+        space_id=space_id,
+        title="旧文档",
+    )
+
+
+async def test_process_job_multi_space_aggregated_five_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-1 双空间聚合五数 + total 快照（D2 两阶段）：阶段一全量 walk 出各空间
+    plan → total_docs 一次写定（首个 running transition 已含双空间总数，不随执行
+    跳增）；阶段二逐空间执行聚合五数。"""
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a1", title="甲文档")],
+            "sp-b": [_node("b1", title="乙文档")],
+        },
+        blocks_by_obj={"obj-a1": _docx_blocks("obj-a1"), "obj-b1": _docx_blocks("obj-b1")},
+    )
+    jobs, docs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakeDocsRepo(), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    # 阶段一落列（transitions[0]=pending→running；[1]=阶段一快照）已含双空间 total
+    phase1_fields = jobs.transitions[1][2]
+    assert phase1_fields["progress"]["total_docs"] == 2
+    progress = jobs.rows["job-1"]["progress"]
+    assert progress == {
+        "total_docs": 2,
+        "processed_docs": 2,
+        "imported_docs": 2,
+        "failed_docs": 0,
+        "skipped_docs": 0,
+    }  # 跨空间聚合 + 恒等式
+    assert sorted(jobs.rows["job-1"]["cursor"]["done_spaces"]) == ["sp-a", "sp-b"]
+    assert {e["space_id"] for e in jobs.rows["job-1"]["stats"]["spaces"]} == {"sp-a", "sp-b"}
+
+
+async def test_process_job_multi_space_per_space_cursor_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-2 per-space 游标续跑（D5）：A 已 done（done_spaces 标记）→ 续跑跳过
+    重 walk/判定/删除；B 断点第二单元自游标续算（首单元零重复拉取）；total 快照
+    保留不缩水。"""
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a1", title="甲一"), _node("a2", title="甲二")],
+            "sp-b": [_node("b1", title="乙一"), _node("b2", title="乙二")],
+        },
+        blocks_by_obj={
+            "obj-b2": _docx_blocks("obj-b2"),
+        },
+    )
+    job = _pending_job()
+    job.update(
+        status="running",
+        cursor={"spaces": {"sp-a": 2, "sp-b": 1}, "done_spaces": ["sp-a"]},
+        progress={
+            "total_docs": 4,
+            "processed_docs": 3,
+            "imported_docs": 3,
+            "failed_docs": 0,
+            "skipped_docs": 0,
+        },
+        failures=[],
+        stats={"spaces": [
+            {"space_id": "sp-a", "name": "空间A", "total": 2, "imported": 2,
+             "failed": 0, "skipped": 0, "deleted": 0},
+        ]},
+    )
+    jobs, docs, pipeline = _FakeJobsRepo({"job-1": job}), _FakeDocsRepo(), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    assert client.walk_calls == ["sp-b"]  # A done 跳过重 walk（防整文件重拉）
+    assert client.block_calls == ["obj-b2"]  # B 首单元已推进段零重复拉取
+    progress = jobs.rows["job-1"]["progress"]
+    assert progress["total_docs"] == 4  # 快照保留（A done 不参与重 derive）
+    assert progress["processed_docs"] == 4 and progress["imported_docs"] == 4
+    cursor = jobs.rows["job-1"]["cursor"]
+    assert cursor["spaces"]["sp-b"] == 2
+    assert sorted(cursor["done_spaces"]) == ["sp-a", "sp-b"]
+    space_ids = {e["space_id"] for e in jobs.rows["job-1"]["stats"]["spaces"]}
+    assert space_ids == {"sp-a", "sp-b"}  # A 条目保留、B 条目落列
+
+
+async def test_process_job_space_level_failure_walk_failed_entry_others_proceed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-3 空间级失败（D7）：A root_error / A walk 整体抛（连接层）→ failures
+    一条 space_walk_failed 条目（title=知识空间 <name>、message 带错误码、
+    document_id=null）+ A 零导入零删除不落 done；B 照常导入；终态 completed
+    （全部可达空间处理完即 completed——空间级失败进 failures 不置 failed）。"""
+
+    async def _run(root_error_arm: bool) -> dict[str, Any]:
+        if root_error_arm:
+            client = _FakeClient(
+                spaces=_SPACES_AB,
+                nodes_by_space={
+                    "sp-a": [_node("a1", title="甲文档")],
+                    "sp-b": [_node("b1", title="乙文档")],
+                },
+                root_error_spaces={"sp-a"},
+                walk_errors_by_space={
+                    "sp-a": ["depth1 parent=<root> → 飞书 API 失败：code=131006 msg=denied"],
+                },
+                blocks_by_obj={"obj-b1": _docx_blocks("obj-b1")},
+            )
+        else:
+            client = _FakeClient(
+                spaces=_SPACES_AB,
+                nodes_by_space={
+                    "sp-a": [_node("a1", title="甲文档")],
+                    "sp-b": [_node("b1", title="乙文档")],
+                },
+                walk_raise_spaces={"sp-a"},
+                blocks_by_obj={"obj-b1": _docx_blocks("obj-b1")},
+            )
+        jobs, docs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakeDocsRepo(), _FakePipeline()
+        worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+        outcome = await worker.process_job("job-1")
+        row = jobs.rows["job-1"]
+        assert outcome == "completed"  # 空间级失败不置 failed（终态语义 D7）
+        (entry,) = row["failures"]
+        assert entry["category"] == CATEGORY_SPACE_WALK_FAILED
+        assert entry["title"] == "知识空间 空间A"
+        assert "code=" in entry["message"] and "131006" in entry["message"]
+        assert entry["document_id"] is None
+        assert row["progress"]["imported_docs"] == 1  # 仅 B 照常
+        assert row["progress"]["failed_docs"] == 0
+        assert row["cursor"]["done_spaces"] == ["sp-b"]  # A 未 done（下次同步重试）
+        space_entries = {e["space_id"]: e for e in row["stats"]["spaces"]}
+        assert space_entries["sp-a"]["total"] == 0  # A 零导入零删除（可观测零值）
+        assert space_entries["sp-b"]["imported"] == 1
+        assert "deleted_docs" not in (row["stats"] or {})
+        assert len(docs.created_rows) == 1  # 仅 B 建行
+
+    await _run(root_error_arm=True)
+    await _run(root_error_arm=False)
+
+
+async def test_process_job_subtree_title_never_leaks_space_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """子树失败条目 title 兜底（评审 P3）：space.name 为空时用「未知」兜底——
+    内部标识 space_id 不写进 failures[]（经 §4.9 REST 外泄面纪律，与
+    _space_walk_failed_entry 兜底形态一致）。"""
+    client = _FakeClient(
+        spaces=[("sp-x", "")],  # name 为空
+        walk_errors=["depth2 parent=tokX → 飞书 API 失败：code=99991679 msg=forbidden"],
+        nodes=[_node("t1")],
+    )
+    jobs, docs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakeDocsRepo(), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    failures = jobs.rows["job-1"]["failures"]
+    assert failures and all(e["category"] == CATEGORY_PERMISSION_DENIED for e in failures)
+    for entry in failures:
+        assert entry["title"] == "知识空间 未知 子树"
+    assert "sp-x" not in str(failures)  # 内部标识零外泄（含 title/message 全键）
+
+
+async def test_process_job_resume_purges_stale_space_walk_failed_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """断点续跑窗内空间级失败条目防重复/陈旧（评审 P3）：阶段一对本轮将重 walk
+    （非 done）的空间先剔除既有 space_walk_failed 条目再重试登记——重试成功→
+    陈旧条目不残留；仍失败→本轮重新登记恰一条（failure_summary 计数不虚高）；
+    done 空间条目不受影响。"""
+    stale = {
+        "title": "知识空间 空间A",
+        "category": CATEGORY_SPACE_WALK_FAILED,
+        "message": "空间遍历失败，已跳过（code=131006）",
+        "document_id": None,
+    }
+    stale_done = {
+        "title": "知识空间 已完成空间",
+        "category": CATEGORY_SPACE_WALK_FAILED,
+        "message": "空间遍历失败，已跳过（code=131006）",
+        "document_id": None,
+    }
+    common_job = {
+        "status": "running",
+        "progress": {"total_docs": 0, "processed_docs": 0, "imported_docs": 0,
+                     "failed_docs": 0, "skipped_docs": 0},
+    }
+
+    async def _run(*, raise_a: bool) -> tuple[str, dict[str, Any]]:
+        client = _FakeClient(
+            spaces=_SPACES_AB + [("sp-done", "已完成空间")],
+            nodes_by_space={
+                "sp-a": [_node("a1", title="甲文档")],
+                "sp-b": [_node("b1", title="乙文档")],
+            },
+            walk_raise_spaces={"sp-a"} if raise_a else set(),
+            blocks_by_obj={"obj-a1": _docx_blocks("obj-a1"), "obj-b1": _docx_blocks("obj-b1")},
+        )
+        job = dict(_pending_job())
+        job.update(**common_job)
+        job["failures"] = [dict(stale), dict(stale_done)]
+        job["cursor"] = {"spaces": {}, "done_spaces": ["sp-done"]}
+        jobs, docs, pipeline = _FakeJobsRepo({"job-1": job}), _FakeDocsRepo(), _FakePipeline()
+        worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+        outcome = await worker.process_job("job-1")
+        return outcome, jobs.rows["job-1"]
+
+    # 正臂：A 重试成功 → 陈旧条目剔除零残留；done 空间条目保留
+    outcome, row = await _run(raise_a=False)
+    assert outcome == "completed"
+    walk_failed = [e for e in row["failures"] if e["category"] == CATEGORY_SPACE_WALK_FAILED]
+    assert walk_failed == [stale_done]  # 仅 done 空间既有条目保留（A 陈旧条目已剔）
+    assert row["progress"]["imported_docs"] == 2  # A 本轮成功导入
+
+    # 反例臂：A 重试仍失败 → 恰一条新登记（不叠加旧条目）
+    outcome, row = await _run(raise_a=True)
+    assert outcome == "completed"
+    walk_failed = [e for e in row["failures"] if e["category"] == CATEGORY_SPACE_WALK_FAILED]
+    assert len(walk_failed) == 2  # done 空间条目 + A 本轮恰好一条（不重复）
+    assert walk_failed.count(stale_done) == 1
+    a_entries = [e for e in walk_failed if e["title"] == "知识空间 空间A"]
+    assert len(a_entries) == 1
+
+
+async def test_process_job_remote_disappeared_space_silent_in_stats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-4 远端消失空间（D8）：本地有行、list_spaces 无 → 保守静默（零删除、
+    不进 failures——space_id 属内部标识）；stats.spaces 记 local_rows 可观测。"""
+    gone = _gone_local("gone-tok", space_id="sp-gone")
+    docs = _FakeDocsRepo([gone])
+    client = _FakeClient(spaces=[("sp1", "空间")], nodes=[])
+    jobs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    assert jobs.rows["job-1"]["failures"] == []  # 静默——不进 failures/响应
+    assert docs.deleted == []  # 保守零删除（回收走手动 §4.5）
+    entries = {e["space_id"]: e for e in jobs.rows["job-1"]["stats"]["spaces"]}
+    assert entries["sp-gone"]["local_rows"] == 1
+    assert entries["sp-gone"]["total"] == 0 and entries["sp-gone"]["deleted"] == 0
+
+
+async def test_process_job_stats_spaces_breakdown_import_and_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-5 stats.spaces 分解（D10）：导入/删除按空间分解——A 导入 1+删除 1、
+    B 删除 1（keep unchanged 与本地全同不进计划）；stats.deleted_docs 聚合计数
+    不进五数。"""
+    keep_b = LocalDoc(document_id=str(uuid.uuid4()), node_token="b-keep",
+                      obj_edit_time=100, catalog_path="保留文档",
+                      content_hash="a" * 64, space_id="sp-b", title="保留文档")
+    gone_a = _gone_local("gone-a", space_id="sp-a")
+    gone_b = _gone_local("gone-b", space_id="sp-b")
+    docs = _FakeDocsRepo([keep_b, gone_a, gone_b])
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a1", title="甲文档")],  # 新增 → 导入
+            "sp-b": [_node("b-keep", title="保留文档", edit=100)],  # unchanged → 删除段可信
+        },
+        blocks_by_obj={"obj-a1": _docx_blocks("obj-a1")},
+    )
+    jobs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    row = jobs.rows["job-1"]
+    assert row["stats"]["deleted_docs"] == 2  # A gone + B gone
+    entries = {e["space_id"]: e for e in row["stats"]["spaces"]}
+    assert entries["sp-a"]["imported"] == 1 and entries["sp-a"]["deleted"] == 1
+    assert entries["sp-a"]["total"] == 1
+    assert entries["sp-b"]["imported"] == 0 and entries["sp-b"]["deleted"] == 1
+    assert entries["sp-b"]["total"] == 0
+    assert row["progress"]["imported_docs"] == 1  # 五数不含删除
+
+
+async def test_process_job_deletion_gate_per_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-6 删除门 per-space（D6）：A walk 不完整（子树失败非 root_error）→ A
+    零删（导入照常）；B 完整 → 正常删（keep unchanged 不进计划）；其余空间不受
+    牵连。"""
+    keep_b = LocalDoc(document_id=str(uuid.uuid4()), node_token="b-keep",
+                      obj_edit_time=100, catalog_path="保留文档",
+                      content_hash="a" * 64, space_id="sp-b", title="保留文档")
+    gone_a = _gone_local("gone-a", space_id="sp-a")
+    gone_b = _gone_local("gone-b", space_id="sp-b")
+    docs = _FakeDocsRepo([keep_b, gone_a, gone_b])
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a1", title="甲文档")],
+            "sp-b": [_node("b-keep", title="保留文档", edit=100)],
+        },
+        walk_errors_by_space={
+            "sp-a": ["depth2 parent=tokX → 飞书 API 失败：code=99991679 msg=forbidden"],
+        },
+        blocks_by_obj={"obj-a1": _docx_blocks("obj-a1")},
+    )
+    jobs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    row = jobs.rows["job-1"]
+    assert row["stats"]["deleted_docs"] == 1  # 仅 B 差集可信可删
+    assert docs.deleted == [gone_b.document_id]  # A 不完整零删（缺席≠已删除）
+    entries = {e["space_id"]: e for e in row["stats"]["spaces"]}
+    assert entries["sp-a"]["deleted"] == 0
+    assert entries["sp-b"]["deleted"] == 1
+    assert entries["sp-a"]["imported"] == 1  # A 导入段不受删除门牵连
+
+
+async def test_process_job_deferred_step4_per_space_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-7 deferred 精判 per-space 隔离（D9 结构消除）：④ 收集器为每空间局部
+    （实例字段已删）；连续两空间各自按本空间 local hash 精判——A 命中相同跳过、
+    B 不同导入，收集器不串空间。"""
+    docs = _FakeDocsRepo([
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="tok-a", obj_edit_time=100,
+                 catalog_path="甲文档", content_hash="h-a", space_id="sp-a"),
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="tok-b", obj_edit_time=100,
+                 catalog_path="乙文档", content_hash="h-b-old", space_id="sp-b"),
+    ])
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("tok-a", title="甲文档", edit=None)],  # ④ 候选
+            "sp-b": [_node("tok-b", title="乙文档", edit=None)],  # ④ 候选
+        },
+    )
+    jobs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+    pulls: list[tuple[str, str]] = []
+
+    async def _spy(unit: RemoteUnit, *, tokens: Any, obj_map: Any, space_id: str) -> str:
+        pulls.append((unit.node_token, space_id))
+        return {"tok-a": "h-a", "tok-b": "h-b-new"}[unit.node_token]
+
+    monkeypatch.setattr(worker, "_pull_content_hash", _spy)
+
+    assert not hasattr(worker, "_deferred_step4")  # 结构消除（实例字段已不存在）
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    assert pulls == [("tok-a", "sp-a"), ("tok-b", "sp-b")]  # 各自按本空间上下文精判
+    row = jobs.rows["job-1"]
+    assert row["progress"] == {
+        "total_docs": 1,  # A ④ 相同 → 未变更不计；B ④ 不同 → 计
+        "processed_docs": 1,
+        "imported_docs": 1,
+        "failed_docs": 0,
+        "skipped_docs": 0,
+    }
+    entries = {e["space_id"]: e for e in row["stats"]["spaces"]}
+    assert entries["sp-a"]["total"] == 0
+    assert entries["sp-b"]["total"] == 1
+
+
+async def test_process_job_legacy_cursor_migrated_and_progress_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-8 legacy cursor 迁移（D5 零 DDL）：旧平铺形状 {space_id, processed_index}
+    读取时显式映射为 {spaces, done_spaces}——不抛、保住该空间进度（首单元零重复
+    拉取）。"""
+    client = _FakeClient(
+        [_node("t1", title="文档一"), _node("t2", title="文档二")],
+        blocks_by_obj={"obj-t2": _docx_blocks("obj-t2")},
+    )
+    job = _pending_job()
+    job.update(
+        status="running",
+        cursor={"space_id": "sp1", "processed_index": 1},  # legacy 平铺形状
+        progress={
+            "total_docs": 2,
+            "processed_docs": 1,
+            "imported_docs": 1,
+            "failed_docs": 0,
+            "skipped_docs": 0,
+        },
+        failures=[],
+    )
+    jobs, docs, pipeline = _FakeJobsRepo({"job-1": job}), _FakeDocsRepo(), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
+
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"  # legacy 形状不抛
+    assert client.block_calls == ["obj-t2"]  # 进度保住：首单元零重复拉取
+    cursor = jobs.rows["job-1"]["cursor"]
+    assert cursor["spaces"] == {"sp1": 2}
+    assert cursor["done_spaces"] == ["sp1"]
+    assert jobs.rows["job-1"]["progress"]["imported_docs"] == 2
+
+
+async def test_process_job_trigger_scope_scheduled_vs_manual(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MW-9 trigger 作用域（D3 执行侧门）：scheduled 行=可读空间 ∩ 用户本地行空间
+    （零本地行空间跳过——零导入零 walk）；manual 行=全部可读空间。"""
+    keep = LocalDoc(document_id=str(uuid.uuid4()), node_token="a-keep", obj_edit_time=100,
+                    catalog_path="保留文档", content_hash="a" * 64, space_id="sp-a")
+    remote_b = _node("b-new", title="乙新文档")
+
+    async def _run(trigger: str) -> tuple[str, dict[str, Any], list[str]]:
+        client = _FakeClient(
+            spaces=_SPACES_AB,
+            nodes_by_space={
+                "sp-a": [_node("a-keep", title="保留文档", edit=100)],
+                "sp-b": [remote_b],
+            },
+            blocks_by_obj={"obj-b-new": _docx_blocks("obj-b-new")},
+        )
+        docs = _FakeDocsRepo([keep])
+        job = _pending_job()
+        job["trigger"] = trigger
+        jobs = _FakeJobsRepo({"job-1": job})
+        worker = _make_worker(jobs, docs, client, pipeline=_FakePipeline())
+        outcome = await worker.process_job("job-1")
+        return outcome, jobs.rows["job-1"], docs.created_rows
+
+    # scheduled：sp-b 零本地行 → 跳过（零 walk 零导入——首导绝不因 scheduled 顺带）
+    outcome, row, created = await _run("scheduled")
+    assert outcome == "completed"
+    assert client_walk_scope(row) == ["sp-a"]  # sp-b 未 walk（作用域门在 walk 前）
+    assert created == []  # sp-b 新文档零导入
+    assert row["progress"]["total_docs"] == 0
+
+    # manual：全空间遍历——sp-b 新文档照常导入
+    outcome, row, created = await _run("manual")
+    assert outcome == "completed"
+    assert sorted(client_walk_scope(row)) == ["sp-a", "sp-b"]
+    assert len(created) == 1
+    assert row["progress"]["imported_docs"] == 1
+
+
+def client_walk_scope(row: dict[str, Any]) -> list[str]:
+    """从行 stats.spaces 反推 walk 过的空间（测试辅助——作用域观测面）。"""
+    return [e["space_id"] for e in (row.get("stats") or {}).get("spaces", [])
+            if "local_rows" not in e]
+
+
+def _flip_active_jobs_repo() -> Any:
+    """has_active 时序假体：首查放行（False）、复查拦下（True）——模拟多空间
+    walk 窗口内出现进行中任务（MS-5 G7 复查原料）。"""
+
+    class _FlipActiveJobs(_FakeJobsRepo):
+        def __init__(self) -> None:
+            super().__init__()
+            self.has_active_calls = 0
+
+        async def has_active(self) -> bool:
+            self.has_active_calls += 1
+            return self.has_active_calls >= 2  # 第 2 次（建行前复查）拦下
+
+    return _FlipActiveJobs()
+
+
+def test_scheduled_sync_any_space_meaningful_creates_one_row() -> None:
+    """MS-1 任一空间 meaningful 建 1 行（D1 单任务多空间）：A unchanged、B 变更 →
+    恰建 1 行（trigger=scheduled）+ 入队；每空间 walk 一次共享。"""
+    docs = _FakeDocsRepo([
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="a-keep", obj_edit_time=100,
+                 catalog_path="保留文档", content_hash="a" * 64, space_id="sp-a"),
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="b-doc", obj_edit_time=100,
+                 catalog_path="乙文档", content_hash=None, space_id="sp-b"),
+    ])
+    jobs = _FakeJobsRepo()
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a-keep", title="保留文档", edit=100)],  # unchanged
+            "sp-b": [_node("b-doc", title="乙文档", edit=200)],  # 变更
+        },
+    )
+    enqueue: list[str] = []
+    created = _run_sync(jobs, docs, client, enqueue=enqueue)
+    assert created == 1
+    assert jobs.created[0]["trigger"] == "scheduled"
+    assert enqueue == [jobs.created[0]["job_id"]]
+    assert sorted(client.walk_calls) == ["sp-a", "sp-b"]  # 每空间恰 walk 一次
+
+
+def test_scheduled_sync_gates_are_per_space() -> None:
+    """MS-2 门 per-space（D11）：A walk 不完整 → A 零贡献（不再整轮放弃）；
+    B 完整且有变更 → 照常建 1 行。反例：仅 A 有变更且 A 被门挡 → 零建行。"""
+    changed = LocalDoc(document_id=str(uuid.uuid4()), node_token="a-doc", obj_edit_time=100,
+                       catalog_path="甲文档", content_hash=None, space_id="sp-a")
+    b_doc = LocalDoc(document_id=str(uuid.uuid4()), node_token="b-doc", obj_edit_time=100,
+                     catalog_path="乙文档", content_hash=None, space_id="sp-b")
+
+    # 正臂：A 门挡、B 变更 → 建 1 行
+    docs = _FakeDocsRepo([changed, b_doc])
+    jobs = _FakeJobsRepo()
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a-doc", title="甲文档", edit=200)],
+            "sp-b": [_node("b-doc", title="乙文档", edit=200)],
+        },
+        walk_errors_by_space={
+            "sp-a": ["depth2 parent=tokX → 飞书 API 失败：code=99991679 msg=forbidden"],
+        },
+    )
+    assert _run_sync(jobs, docs, client) == 1
+
+    # 反例：仅 A 有变更且 A 被门挡、B unchanged → 零建行
+    docs2 = _FakeDocsRepo([changed])
+    jobs2 = _FakeJobsRepo()
+    client2 = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a-doc", title="甲文档", edit=200)],
+            "sp-b": [_node("b-keep", title="保留文档", edit=100)],
+        },
+        walk_errors_by_space={
+            "sp-a": ["depth2 parent=tokX → 飞书 API 失败：code=99991679 msg=forbidden"],
+        },
+    )
+    assert _run_sync(jobs2, docs2, client2) == 0
+    assert jobs2.created == []
+
+
+def test_scheduled_sync_first_import_never_via_scheduled() -> None:
+    """MS-3 首导不走 scheduled（D3 判定侧锁）：用户零本地行空间跳过（零 walk）+
+    info 门日志——新空间首导走手动。执行侧双锁的另一半在 MW-9（scheduled 行作用域）。"""
+    docs = _FakeDocsRepo([
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="a-keep", obj_edit_time=100,
+                 catalog_path="保留文档", content_hash="a" * 64, space_id="sp-a"),
+    ])
+    jobs = _FakeJobsRepo()
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a-keep", title="保留文档", edit=100)],  # unchanged
+            "sp-b": [_node("b-new", title="乙新文档", edit=1)],  # 新空间待首导
+        },
+    )
+    assert _run_sync(jobs, docs, client) == 0  # 零建行（sp-b 被首导门挡、sp-a unchanged）
+    assert jobs.created == []
+    assert client.walk_calls == ["sp-a"]  # sp-b 判定侧未 walk（门在 walk 前）
+
+
+def test_scheduled_sync_no_row_when_all_spaces_zero_change() -> None:
+    """MS-4 全零变更不建行：双空间 diff 均 unchanged 且无删除 → 0 行（仅日志）。"""
+    docs = _FakeDocsRepo([
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="a1", obj_edit_time=100,
+                 catalog_path="甲一", content_hash=None, space_id="sp-a"),
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="b1", obj_edit_time=100,
+                 catalog_path="乙一", content_hash=None, space_id="sp-b"),
+    ])
+    jobs = _FakeJobsRepo()
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-a": [_node("a1", title="甲一", edit=100)],
+            "sp-b": [_node("b1", title="乙一", edit=100)],
+        },
+    )
+    assert _run_sync(jobs, docs, client) == 0
+    assert jobs.created == []
+
+
+def test_scheduled_sync_has_active_recheck_before_create() -> None:
+    """MS-5 建行前 has_active 复查（G7）：多空间 walk 窗口内出现进行中任务 →
+    复查拦下零建行（initial 门放行、复查拦下——时序假体）。"""
+    docs = _FakeDocsRepo([
+        LocalDoc(document_id=str(uuid.uuid4()), node_token="b-doc", obj_edit_time=100,
+                 catalog_path="乙文档", content_hash=None, space_id="sp-b"),
+    ])
+    jobs = _flip_active_jobs_repo()
+    client = _FakeClient(
+        spaces=_SPACES_AB,
+        nodes_by_space={
+            "sp-b": [_node("b-doc", title="乙文档", edit=200)],  # meaningful
+        },
+    )
+    enqueue: list[str] = []
+    seen = enqueue
+
+    def _provider() -> Any:
+        return client
+
+    def _enqueue(job_id: str) -> None:
+        seen.append(job_id)
+
+    created = asyncio.run(
+        scheduled_sync_once(
+            jobs=jobs,  # type: ignore[arg-type]
+            docs=docs,  # type: ignore[arg-type]
+            client_provider=_provider,
+            enqueue=_enqueue,
+        )
+    )
+    assert created == 0
+    assert jobs.created == []
+    assert jobs.has_active_calls == 2  # initial 门 + 建行前复查各一次
+
+
+# ---------------------------------------------------------------------------
 # 仓储/装配协作面
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_space_id_prefers_bound_space_then_single_space() -> None:
-    """space 裁决（P2 收紧）：settings 绑定值优先；未绑定时仅单空间直取、多空间
-    显式拒绝（fail 任务要求绑定——静默取首个会把全量 diff 对着错误空间跑）、
-    零空间仍拒（无可用知识空间）。"""
+def test_resolve_spaces_empty_list_rejected() -> None:
+    """RT-1 空列表拒：零可读空间仍拒 FeishuClientError「无可用知识空间」（D4）。"""
+
+    class _Empty:
+        async def list_spaces(self) -> list[Any]:
+            return []
+
+    with pytest.raises(FeishuClientError, match="无可用知识空间"):
+        asyncio.run(resolve_spaces(_Empty()))
+
+
+def test_resolve_spaces_returns_all_multi_space() -> None:
+    """RT-2 多空间全返回：list_spaces() 全量返回不截断不挑首（D4 全空间遍历裁决）。"""
 
     class _Multi:
         async def list_spaces(self) -> list[Any]:
@@ -1459,23 +2123,53 @@ def test_resolve_space_id_prefers_bound_space_then_single_space() -> None:
                 type("S", (), {"space_id": "sp-9", "name": "九"})(),
             ]
 
+    spaces = asyncio.run(resolve_spaces(_Multi()))
+    assert [s.space_id for s in spaces] == ["sp-8", "sp-9"]
+
+
+def test_resolve_spaces_single_space() -> None:
+    """RT-3 单空间：单空间直返（唯一元素，形态与多空间一致）。"""
+
     class _Single:
         async def list_spaces(self) -> list[Any]:
             return [type("S", (), {"space_id": "sp-only", "name": "唯一"})()]
 
-    assert asyncio.run(resolve_space_id(_Multi(), preferred_space_id="sp-7")) == "sp-7"
+    spaces = asyncio.run(resolve_spaces(_Single()))
+    assert [s.space_id for s in spaces] == ["sp-only"]
 
-    with pytest.raises(FeishuClientError, match="FEISHU_SPACE_ID"):
-        asyncio.run(resolve_space_id(_Multi(), preferred_space_id=""))  # 多空间未绑定
 
-    assert asyncio.run(resolve_space_id(_Single(), preferred_space_id="")) == "sp-only"
+async def test_process_job_bound_space_id_still_full_traversal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RT-4 FEISHU_SPACE_ID 弃用回归锁（D4）：settings 绑定已设仍全空间遍历——
+    绑定值零消费（多空间全部 walk + 导入），任务 completed。本机 .env 若已配置
+    真实绑定值同样被钉住忽略（单元面环境无关）。"""
+    from app.core.config import feishu_settings
 
-    class _Empty:
-        async def list_spaces(self) -> list[Any]:
-            return []
+    monkeypatch.setattr(feishu_settings, "space_id", "sp-bound", raising=False)
+    client = _FakeClient(
+        spaces=[("sp-bound", "绑定空间"), ("sp-other", "其他空间")],
+        nodes_by_space={
+            "sp-bound": [_node("b1", title="绑定文档")],
+            "sp-other": [_node("o1", title="其他文档")],
+        },
+        blocks_by_obj={"obj-b1": _docx_blocks("obj-b1"), "obj-o1": _docx_blocks("obj-o1")},
+    )
+    jobs, docs, pipeline = _FakeJobsRepo({"job-1": _pending_job()}), _FakeDocsRepo(), _FakePipeline()
+    worker = _make_worker(jobs, docs, client, pipeline=pipeline)
 
-    with pytest.raises(FeishuClientError):
-        asyncio.run(resolve_space_id(_Empty(), preferred_space_id=""))
+    outcome = await worker.process_job("job-1")
+
+    assert outcome == "completed"
+    assert sorted(client.walk_calls) == ["sp-bound", "sp-other"]  # 绑定不缩作用域
+    progress = jobs.rows["job-1"]["progress"]
+    assert progress == {
+        "total_docs": 2,
+        "processed_docs": 2,
+        "imported_docs": 2,
+        "failed_docs": 0,
+        "skipped_docs": 0,
+    }
 
 
 def test_repo_classes_exposed_for_production_wiring() -> None:
