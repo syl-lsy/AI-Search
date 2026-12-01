@@ -3,8 +3,10 @@
 语义、不计 passed/failed、报告单列、该维度 run 置 failed——pipeline 消费）。
 
 依赖注入缝：`chain_factory(schema) -> chain(.ainvoke(prompt))`——unit 全 mock 注入
-fake（零网络零真链路）；缺省工厂 lazy 构建 `build_light_model(mapping).
-with_structured_output(schema)`（真链路只在评测进程触达，CI unit 零触碰）。
+fake（零网络零真链路）；缺省工厂按键取 `judge_models.json` 值构建（真链路只在评测
+进程触达，CI unit 零触碰）：**定档值非 None → 生产同形 chat 工厂
+`build_chat_model(别名)`（OQ-22 定档 `chat-speed`）；None → 沿
+`build_light_model(mapping)` light 兜底**（向后兼容）。
 
 装配防御（2026-12-01 缺陷修复）：工厂产物缺 `ainvoke` 或工厂自身抛错 → JudgeChainError
 （清晰报错带产物类型，不重试、不裸 AttributeError——此前 harness 把回调 handler 当
@@ -41,7 +43,8 @@ class JudgeChainError(TypeError):
 
 
 def load_judge_models(path: Path | None = None) -> dict[str, str | None]:
-    """读 judge_models.json 两键（OQ-22 定档前值恒 None——不写死模型名）。"""
+    """读 judge_models.json 两键（OQ-22 定档后 default=`chat-speed` 显式定值——
+    2026-12-01 用户拍板；local 留作本地对照通道，保持 None 不写死）。"""
     target = path or _MODELS_PATH
     data = json.loads(target.read_text(encoding="utf-8"))
     if set(data) != set(JUDGE_MODEL_KEYS):
@@ -49,13 +52,33 @@ def load_judge_models(path: Path | None = None) -> dict[str, str | None]:
     return data
 
 
-def _default_chain_factory(mapping: dict | None) -> Callable[[type[BaseModel]], Any]:
-    """缺省真链路工厂（lazy import——CI unit 注入 fake 永不触达）。"""
+def _default_chain_factory(
+    model_key: str = "default",
+    mapping: dict | None = None,
+    models: dict[str, str | None] | None = None,
+) -> Callable[[type[BaseModel]], Any]:
+    """缺省真链路工厂（lazy import——CI unit 注入 fake 永不触达）。
+
+    OQ-22 定档接线（2026-12-01 用户拍板=`chat-speed`）——按键取 `judge_models.json` 值：
+    - **值非 None → 生产同形 chat 工厂**：`app.agent.llm.build_chat_model(值)`，值=LiteLLM
+      别名原样进工厂（不复刻别名解析；与 Nacos `model.mapping.memory` 现值为同一别名
+      `chat-speed` 对齐，测试锁 parity）+ `.with_structured_output(schema)`；
+    - **值 None（未定档/本地对照通道）→ 沿 `build_light_model(mapping)` light 兜底**
+      （向后兼容，零行为变化）。
+
+    `models` 为测试注入缝（缺省读 `judge_models.json` 现盘）。
+    """
+    resolved = (models if models is not None else load_judge_models()).get(model_key)
 
     def factory(schema: type[BaseModel]) -> Any:
-        from app.agent.nodes.fast_rewrite import build_light_model
+        if resolved is None:
+            from app.agent.nodes.fast_rewrite import build_light_model
 
-        return build_light_model(mapping).with_structured_output(schema)
+            return build_light_model(mapping).with_structured_output(schema)
+
+        from app.agent.llm import build_chat_model
+
+        return build_chat_model(str(resolved)).with_structured_output(schema)
 
     return factory
 
@@ -73,7 +96,7 @@ class JudgeClient:
         if model_key not in JUDGE_MODEL_KEYS:
             raise ValueError(f"model_key 应为 {JUDGE_MODEL_KEYS} 之一，得到 {model_key!r}")
         self.model_key = model_key
-        self._chain_factory = chain_factory or _default_chain_factory(mapping)
+        self._chain_factory = chain_factory or _default_chain_factory(self.model_key, mapping)
 
     def _build_chain(self, schema: type[BaseModel]) -> Any:
         """构建并校验单次判分链（装配缺陷 → JudgeChainError，不消耗重试预算）。"""
