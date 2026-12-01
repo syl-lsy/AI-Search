@@ -27,6 +27,7 @@ from app.exception.kb import (
 )
 from app.exception.not_found import NotFoundException
 from app.exception.snapshot import SnapshotNotFoundException
+from app.exception.webhook import BenchmarkRunConflictException, WebhookUnauthorizedException
 
 ERROR_MAP: dict[type, tuple[str, int, str]] = {
     # 校验失败（api.md §0 400001「请求参数错误」：query 为空/超 2000 字、枚举非法等）
@@ -55,6 +56,11 @@ ERROR_MAP: dict[type, tuple[str, int, str]] = {
     # / 同轮不同 choice 再提交 / 超时收口后再到的人为裁决；同 choice 幂等 200
     # 不产生本码——409008 定号注：计划草案 409007 已被 kb_import_jobs 占用顺延）
     ApprovalConflictException: ("409008", 409, "轮次不在待审批态或审批裁决冲突"),
+    # Langfuse webhooks（langfuse-webhooks.md v1.0 §4）：401001=四败因同码收敛
+    # （不泄露败因与配置状态）；409009=experiments 同 benchmark+dataset 不同
+    # config 在跑——409009 定号注：顺延 409008 之后首空闲号
+    WebhookUnauthorizedException: ("401001", 401, "webhook 签名校验失败"),
+    BenchmarkRunConflictException: ("409009", 409, "评测已在运行"),
     ConfigCenterException: ("503001", 503, "配置中心不可达且无缓存"),
     # KB 上传面（api.md §0 v1.30 M3 三码——§4.1 :527 / §4.2 :555）：
     # 413001 大小上限（KB_MAX_FILE_MB）/ 415001 类型白名单外（音视频同码，message

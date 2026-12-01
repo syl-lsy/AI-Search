@@ -727,6 +727,10 @@ class DeepSpec(BaseModel):
     turn_timeout_s: int = Field(gt=0)
     #: §3 v1.32（B14 增量 C）：deep 档思考开关（裁决值 default=on）
     thinking: Literal["on", "off"] = "on"
+    #: §3 v1.54（2026-12-01 用户裁决——成本护栏）：每子代理 web_search 调用次数硬帽。
+    #: 缺省 5 承载代码缺省（键缺失合法——旧 spec 可过校验，运行面回落=裁决值生效）；
+    #: 调值走单键热更（int ≥ 1，非法拒收）。
+    max_search_calls: int = Field(default=5, ge=1)
     code_exec_enabled: bool = False
     code_exec_timeout_s: int = Field(gt=0)
     code_exec_cpu_limit: float = Field(gt=0, le=4)  # §3 v1.5：0 < cpu ≤ 4（核）

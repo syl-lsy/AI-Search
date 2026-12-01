@@ -310,8 +310,15 @@ def _convert_to_markdown(data: bytes, ext: str) -> str:
             detail="pdf_engine=markitdown 为 spec 合法值但依赖未声明；"
             "现行依赖线仅 markitdown[docx,html]（pyproject B17 依赖批）",
         )
+    # 扩展名以 markitdown 规范形（带点，同其 convert(path) 的 os.path.splitext 口径）
+    # 传入：各转换器 accepts() 的 ACCEPTED_FILE_EXTENSIONS 是点号形（[".docx"]），
+    # 裸 "docx" 永不命中 → 转换器选择完全依赖 magika 内容嗅探（概率分类器），
+    # 体积小/布局特殊的合法 docx 会被判 unknown → UnsupportedFormatException。
+    # 已声明扩展名是确定性信号；内容是否真为 docx 仍由 mammoth 解析裁决（坏件照常抛错）。
     try:
-        result = _get_markitdown().convert_stream(BytesIO(data), file_extension=ext)
+        result = _get_markitdown().convert_stream(
+            BytesIO(data), file_extension=f".{ext}"
+        )
     except NormalizationError:
         raise
     except Exception as exc:

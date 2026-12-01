@@ -48,6 +48,12 @@ nacos-config v1.35 §5 light 行 / ARCHITECTURE v1.63 S14 行与 §6.7 / ADR-008
 - `read_min/read_max` 引导提示：节点侧配额块追加进子代理系统提示词（契约占位符集
   {subtopic, summary_max_tokens} 零变更；批次 2 修复轮强化为硬性读取要求——live
   发现 A「真模型零 firecrawl_read」处置，M4 评测探针挂账）；
+- **搜索预算帽（§3 v1.54，2026-12-01 用户裁决——成本护栏）**：每子代理 web_search
+  次数硬帽 `spec.deep.max_search_calls`（缺省 5；实测单轮 18~29 次≈28 Tavily credits）。
+  双层 enforcement：①子代理系统提示词预算行（与工具帽同源 `_max_search_calls`）；
+  ②工具闭包计数器——超限调用不再真实外呼、返回固定系统注（零插值零 payload 回显，
+  不抛异常不打断，子代理自然转综合）。kb_only 桩化调用/空链引导路径不计入；计数器
+  作用域=每 SubAgent 各自闭包（并行公平）；首次触帽记 AgentLog warning 一次；
 - `visited_urls/searched_queries` 去重回写：记录器全局去重（URL/查询首现登记），
   节点收口回写全量并集（含既有 state 值——普通列表覆盖语义）；
 - 单子代理失败 `failed:true` 不阻断其余：门控捕获子代理异常 → 合成 failed 报告 +
@@ -179,6 +185,10 @@ DEFAULT_MAX_SUBAGENTS = 3
 #: spec.deep.recursion_limit 缺失/非法回落（defaults.py SPEC_CONFIG deep 节同源）
 DEFAULT_RECURSION_LIMIT = 25
 
+#: spec.deep.max_search_calls 缺失/非法回落（defaults.py SPEC_CONFIG deep 节同源；§3 v1.54
+#: 2026-12-01 用户裁决成本护栏——每子代理 web_search 次数硬帽缺省 5）
+DEFAULT_MAX_SEARCH_CALLS = 5
+
 
 class SummarySchema(BaseModel):
     """子代理结构化回传契约（ARCH §4.2 subagent_reports 模板；response_format 面）。"""
@@ -207,6 +217,13 @@ _QUOTA_GUIDANCE = (
     "不可用，则按系统注跳过读取，基于搜索结果回传（不受本配额约束）。"
 )
 
+#: 搜索预算行（§3 v1.54——追加进子代理系统提示词；N 从 spec.deep.max_search_calls 读，
+#: 与工具层硬帽同源，不允许两处漂移；占位符集 {max_search_calls} 仅代码模板面消费）
+_SEARCH_BUDGET_GUIDANCE = (
+    "\n\n搜索预算：本轮最多 {max_search_calls} 次 web_search，超限后搜索工具将返回"
+    "上限提示，请据此规划检索与综合。"
+)
+
 #: 主协调器系统提示词（代码模板，deepagents harness 专属——无契约键）
 _ORCHESTRATOR_TEMPLATE = (
     "你是深度研究协调器。你的唯一职责：把下列子课题逐一派发给对应的研究员子代理"
@@ -217,6 +234,10 @@ _ORCHESTRATOR_TEMPLATE = (
 
 #: 搜索链空引导（该轮 search 失败语义由节点入口 500201 族收轮；工具面防御性文案）
 _SEARCH_EMPTY_GUIDANCE = "（系统注：搜索链当前不可用，请基于已有信息直接沉淀摘要回传。）"
+
+#: 搜索预算耗尽注（§3 v1.54——超限调用不再真实外呼；固定文案零插值零 payload 回显，
+#: R36 桩注先例形态；不抛异常不打断，子代理自然转综合）
+_SEARCH_BUDGET_EXHAUSTED_NOTE = "（系统注：本轮搜索预算已用尽，请基于已有检索结果综合。）"
 
 #: 读取链空引导（nacos-config §2 v1.8「双断跳过读原文」语义）
 _READ_EMPTY_GUIDANCE = (
@@ -575,21 +596,48 @@ def _build_contract_tools(deps: _Deps) -> list[Any]:
       结果即发 sources 批次（ref_no 首现冻结）；
     - firecrawl_read：读原文全量 → save_snapshot（读后回写）→ token 窗口包裹；
     - save_snapshot：显式补存面（读后回写通常已自动触发；幂等）。
+
+    搜索预算帽（§3 v1.54，2026-12-01 用户裁决）：本函数每次调用即一个 SubAgent 的
+    工具面装配，计数器落闭包 → **每子代理独立预算**（并行公平）。kb_only 桩化调用
+    在计数之前短路返回（本来就没外呼，不消耗）；空链/空 query 引导路径同不计。
     """
     recorder = deps.recorder
+    deep_spec = (deps.spec.get("deep") or {}) if isinstance(deps.spec, Mapping) else {}
+    deep_spec = deep_spec if isinstance(deep_spec, Mapping) else {}
+    search_budget = _max_search_calls(deep_spec)
+    search_calls = 0
+    budget_logged = False
 
     @tool
     async def web_search(query: str) -> str:
         """搜索本子课题：返回带 URL/标题/摘要/相关度的检索结果列表。"""
+        nonlocal search_calls, budget_logged
         if deps.tool_scope == _TOOL_SCOPE_KB_ONLY:
             # R36 桩（kb_only 裁决）：固定系统注——短路与 record_search/物理检索之前
-            # （零副作用零回显）；工具保留在表（摘除会诱发幻觉调用空转）
+            # （零副作用零回显）；工具保留在表（摘除会诱发幻觉调用空转）。
+            # 预算不计入：被桩拦下的调用本来就没外呼（§3 v1.54）。
             return _STUB_WEB_NOTE_KB_ONLY
         if deps.registry is None or not deps.search_chain.sources:
             return _SEARCH_EMPTY_GUIDANCE
         query = (query or "").strip()
         if not query:
             return "（系统注：query 不能为空，请给出检索词。）"
+        if search_calls >= search_budget:
+            # 硬帽（§3 v1.54）：超限零外呼——固定系统注（零插值零 payload），
+            # 不抛异常不打断；首次触帽记 warning（此后不重复刷屏——成本可观测）
+            if not budget_logged:
+                budget_logged = True
+                AgentLog(
+                    message=(
+                        f"deep 子代理搜索预算耗尽（node=research, mode=deep, "
+                        f"预算={search_budget} 次）——超限调用返回系统注零外呼"
+                    ),
+                    graph="deep",
+                    mode="deep",
+                    node="research",
+                ).warning()
+            return _SEARCH_BUDGET_EXHAUSTED_NOTE
+        search_calls += 1
         recorder.record_search(query)
         outcomes = await asyncio.gather(
             *(
@@ -878,6 +926,20 @@ def _recursion_limit(deep_spec: Mapping[str, Any]) -> int:
     return DEFAULT_RECURSION_LIMIT
 
 
+def _max_search_calls(deep_spec: Mapping[str, Any]) -> int:
+    """每子代理 web_search 预算（§3 v1.54；缺失/非法回落 DEFAULT_MAX_SEARCH_CALLS）。
+
+    单一事实源：工具层硬帽与系统提示词预算行共用本函数（不允许两处漂移）。
+    """
+    try:
+        value = int(deep_spec.get("max_search_calls", DEFAULT_MAX_SEARCH_CALLS))
+        if value >= 1:
+            return value
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_MAX_SEARCH_CALLS
+
+
 def subagent_spec(
     subtopic: str,
     *,
@@ -891,7 +953,8 @@ def subagent_spec(
     - middleware=只读 FS（泄漏面①防：read_file 必含白名单，卸载取回回路完好）；
     - response_format=SummarySchema（create_sub_agent 转发 create_agent——原生机制）；
     - system_prompt=deep.subagent.system 渲染 + read_min/read_max 配额引导（契约
-      占位符集零变更，引导文本节点侧追加——reflect 先例同款）。
+      占位符集零变更，引导文本节点侧追加——reflect 先例同款）+ 搜索预算行
+      （§3 v1.54——`max_search_calls` 与工具层硬帽同源）。
     """
     deep_spec = (deps.spec.get("deep") or {}) if isinstance(deps.spec, Mapping) else {}
     deep_spec = deep_spec if isinstance(deep_spec, Mapping) else {}
@@ -905,6 +968,8 @@ def subagent_spec(
     ) + _QUOTA_GUIDANCE.format(
         read_min=int(deep_spec.get("read_min", 2) or 0) if isinstance(deep_spec.get("read_min", 2), (int, float)) else 2,
         read_max=int(deep_spec.get("read_max", 5) or 0) if isinstance(deep_spec.get("read_max", 5), (int, float)) else 5,
+    ) + _SEARCH_BUDGET_GUIDANCE.format(
+        max_search_calls=_max_search_calls(deep_spec),  # §3 v1.54：与工具硬帽同源
     )
     return {
         "name": f"research-{index}",

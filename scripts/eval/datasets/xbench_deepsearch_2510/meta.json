@@ -1,0 +1,15 @@
+{
+  "name": "xbench_deepsearch_2510",
+  "sample_cap": 50,
+  "sampled_at": "2026-11-30",
+  "item_count": 50,
+  "kind": "real",
+  "source": "huggingface.co/datasets/xbench/DeepSearch-2510",
+  "hf_revision": "658971e1a3bb7c7681c4d7112fddd88ce5ab6084",
+  "license": "mit",
+  "synthetic_ratio": 0.0,
+  "judge_method": "llm_judge",
+  "encrypted": true,
+  "grader_prompt": "app/benchmarks/prompts/xbench_deepsearch_grader.md（官方复刻）",
+  "notes": "上游明文禁散布：密文入库；官方评分 prompt 复刻入 prompts/（MIT）"
+}

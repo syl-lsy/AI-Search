@@ -421,6 +421,13 @@ export interface TurnError {
   stage_key?: string | null
 }
 
+/** §2.5 errors 可选数组条目（M4 批次 2 s0 落地，api.md §2.5 升版随钉正批）——轮内非终态诊断聚合；服务侧 code 正则守卫 ^[a-z0-9_]{1,64}$ 不合置 unknown；白名单两键 code/stage（detail/url/source/kind/dropped 不出 REST） */
+export interface TurnDiagnosticItem {
+  code: string
+  stage: string | null
+  count: number
+}
+
 /** §2.5 响应 data（进行中调用同样合法：返回已持久化部分） */
 export interface TurnDetail {
   turn_id: Uuid
@@ -467,6 +474,8 @@ export interface TurnDetail {
   approval?: TurnApproval
   /** v1.37（B22）awaiting_approval 累计时长毫秒——非零才携带（键可省口径；duration_ms 同步扣除 awaiting 时长〔hitl-OQ-03〕） */
   awaiting_ms?: number
+  /** M4 批次 2 s0（D4）非终态诊断聚合——completed/degraded/failed 都可有；无诊断键整体省略不置 null；与 error（终态失败载荷，仅 failed 轮）互不派生；前端本批零消费义务（frontend-api.md 零渲染判定） */
+  errors?: TurnDiagnosticItem[]
 }
 
 /* -------------------------------------------------------------

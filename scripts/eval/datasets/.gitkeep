@@ -1,0 +1,1 @@
+数据集 git 快照目录（D12：<name>/{meta.json, items.jsonl} + 注入语料 + blocklist 同源；记 HF commit SHA revision + license；快照落盘归 s2）。

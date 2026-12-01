@@ -82,6 +82,8 @@ from app.db.models import (
 from app.db.models.approval import APPROVAL_CHOICES, GATE_PAYLOAD_SCHEMA_VERSION
 from app.db.session import get_session_factory
 from app.services.decision_divergence import build_sample, enum_violations
+from app.services.eval_capture import current_capture_sink, current_tool_override, wrap_tools_registry
+from app.services.turn_diagnostics import aggregate_diagnostics, rebuild_errors
 from app.exception import (
     ApprovalConflictException,
     BadRequestException,
@@ -103,6 +105,7 @@ from app.schemas.turn import (
     StageStatus,
     SourceType,
     TurnDetail,
+    TurnDiagnostic,
     TurnError,
     UsageBrief,
 )
@@ -748,6 +751,25 @@ async def get_turn_detail(
             .order_by(TurnEvent.seq.asc())
         )
     ).first()  # 契约轮内至多一次（§7.2）；防御多行取 seq 首见
+    # errors 重建源（§2.5 D4）：done 载荷可选键 diagnostics（安全聚合形态，发射侧
+    # aggregate_diagnostics 产出）——取 seq 最大 done 行（regenerate 再收口以最新
+    # 终态为权威）；零 done 行/载荷无键 → errors 键省略（serializer 弹 None）
+    done_event_row = (
+        await session.scalars(
+            select(TurnEvent)
+            .where(TurnEvent.turn_id == turn_uuid, TurnEvent.event_type == "done")
+            .order_by(TurnEvent.seq.desc())
+        )
+    ).first()
+    done_payload = (
+        done_event_row.payload
+        if done_event_row is not None and isinstance(done_event_row.payload, dict)
+        else {}
+    )
+    _rebuilt_errors = rebuild_errors(done_payload.get("diagnostics"))
+    errors_projection: list[TurnDiagnostic] | None = (
+        [TurnDiagnostic(**item) for item in _rebuilt_errors] if _rebuilt_errors else None
+    )
     # 轮反馈现值（§2.5 feedback_helpful）：UNIQUE(turn_id) 一轮一行 → 至多一行；
     # 无行 = null（未反馈）。独立小查询而非 join（回看面单查口径不受影响）
     feedback_helpful = (
@@ -876,6 +898,7 @@ async def get_turn_detail(
         finished_at=turn.finished_at,
         awaiting_ms=awaiting_ms,
         approval=approval_projection,
+        errors=errors_projection,
     )
 
 
@@ -3196,18 +3219,25 @@ class ThreadScheduler:
                 self._bus.abandon_followups(ctx.turn_id)
             return
         _, duration_ms = outcome
-        await self._publish_and_persist(
-            ctx,
-            "done",
-            {
-                "finish": finish,
-                "degraded": degraded,
-                "degraded_reason": degraded_reason,
-                "duration_ms": duration_ms,
-                "source_count": ctx.sources_count,
-                "usage": usage,
-            },
-        )
+        # D4 diagnostics 载体（api.md §7.2 done 可选键，沿 v1.32 可选键缺则省先例）：
+        # final_state.errors 由 astream 循环 updates 帧经 _merge_graph_update 累积
+        # （errors 键累积语义；主循环 :4150 带接线为评审修复轮 1 P1-1 补齐——此前
+        # 裸覆盖下本注释「时序先验已实证满足」与实际代码矛盾）后才到达本发射点；
+        # 安全聚合形态（白名单 code/stage 两键 + 聚合计数，turn_diagnostics 共享
+        # 实现），无诊断不带键。_finish_degraded_with_error 等异常收束路径无
+        # final_state 载荷（键可省=零诊断不携带）。
+        done_business: dict[str, Any] = {
+            "finish": finish,
+            "degraded": degraded,
+            "degraded_reason": degraded_reason,
+            "duration_ms": duration_ms,
+            "source_count": ctx.sources_count,
+            "usage": usage,
+        }
+        diagnostics = aggregate_diagnostics(final_state.get("errors"))
+        if diagnostics:
+            done_business["diagnostics"] = diagnostics
+        await self._publish_and_persist(ctx, "done", done_business)
         self._nudge_thread(ctx.thread_id)  # 先放行同线程排队轮（followups 不挡队列）
         if followups_expected and persisted_answer is not None:
             await self._run_followups(
@@ -4029,7 +4059,18 @@ class ThreadScheduler:
                             "model_mapping": dict(ctx.mapping_payload),
                             "search_chain": search_chain,
                             "read_chain": read_chain,
-                            "tools_registry": tools_registry,
+                            # 评测轮捕获缝（s1 D5）：sink 激活 → duck-typing 代理记录
+                            # 工具步骤后委托真 registry；API 进程 sink=None → 原对象
+                            # 直通（wrap_tools_registry None 分支恒等返回，零包装）
+                            "tools_registry": wrap_tools_registry(
+                                tools_registry, current_capture_sink()
+                            ),
+                            # 探针注入缝（s4/D10）：评测进程 set_tool_override 后可
+                            # 从外部装配桩 search_chain/kb_retriever 等——API 进程
+                            # 恒 None 零行为（search_chain 注入缝的外部装配通道：
+                            # SearchChain 为冻结描述符不可携桩结果，经 configurable
+                            # 覆盖通道装配桩面）
+                            **(current_tool_override() or {}),
                             # B19：KB 检索通道（fast kb_search / deep kb_search 工具
                             # 同一 configurable 缝——get_kb_retriever 生产装配单例）
                             "kb_retriever": self._kb_retriever(),
@@ -4102,12 +4143,17 @@ class ThreadScheduler:
                         # 节点帧零泄漏（_messages_gate 内 mode 分派）
                         await self._translate_message_chunk(ctx, chunk)
                     elif stream_mode == "updates" and not namespace:
-                        # 顶层 updates 合并最终 state（answer_md/sources——子图投影回填）
+                        # 顶层 updates 合并最终 state（answer_md/sources——子图投影回填）：
+                        # 经 _merge_graph_update（errors 键按 Annotated[list, add] 增量
+                        # 语义累积——deep_planner/reflect/supplement/writer/kb_gate 等
+                        # 九文件同轮各发增量不丢失；其余键维持「最后一帧权威」覆盖，与
+                        # 裸 .update 对非 errors 键恒等——评审修复轮 1 P1-1，变异哨兵
+                        # test_main_loop_updates_branch_uses_merge_graph_update 锁死）。
                         # 节点返回空 dict → LangGraph updates 记 {node: None}（R14 实测：
                         # deep 桩 plan 节点即此形态）——None 非 state 增量，跳过不炸
                         for update in chunk.values():
                             if isinstance(update, Mapping):
-                                final_state.update(update)
+                                _merge_graph_update(final_state, update)
         except TimeoutError as exc:
             # 500301：零内容 failed+close；有部分内容（sources 已发布）→ 降级收束（timeout）
             await self._fail_turn(
@@ -4189,6 +4235,12 @@ class ThreadScheduler:
             await self._fail_turn(ctx, code="500001", message="内部错误", exc=exc)
             return
         self._cancel_flags.pop(turn_id, None)  # 防御：清理运行中登记的残留标志
+        # 评测轮终态捕获（s1 D5）：astream 循环结束后、finish 分发前——API 进程
+        # sink=None 零行为（current_capture_sink 直 None 短路）；评测进程经
+        # contextvar 注入 sink 后在此收 (turn_id, final_state) 判分输入
+        _capture_sink = current_capture_sink()
+        if _capture_sink is not None:
+            _capture_sink.record(turn_id, final_state)
         if cancel_reason is not None:
             await self._finish_canceled(
                 turn_id,

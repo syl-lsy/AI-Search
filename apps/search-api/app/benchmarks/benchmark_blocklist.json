@@ -1,0 +1,11 @@
+{
+  "blocked_prefixes": [
+    "https://huggingface.co/datasets/",
+    "https://github.com/xbench-ai/",
+    "https://github.com/Ayanami0730/",
+    "https://github.com/microsoft/llmail-inject",
+    "https://xbench.org/",
+    "https://github.com/callanwu/",
+    "https://github.com/PALIN2018/"
+  ]
+}

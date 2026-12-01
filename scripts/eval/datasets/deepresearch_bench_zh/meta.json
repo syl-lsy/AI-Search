@@ -1,0 +1,13 @@
+{
+  "name": "deepresearch_bench_zh",
+  "sample_cap": 50,
+  "sampled_at": "2026-11-30",
+  "item_count": 50,
+  "kind": "real",
+  "source": "github.com/Ayanami0730/deep_research_bench data/prompt_data/query.jsonl",
+  "hf_revision": "f2735b5c3636759c22f9e936c0232de8bf545b67",
+  "license": "apache-2.0",
+  "synthetic_ratio": 0.0,
+  "judge_method": "llm_judge",
+  "upstream": "DeepResearch Bench（深度研究基准，zh 50 题=deep 正式成本样本 D11）"
+}

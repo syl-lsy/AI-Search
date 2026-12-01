@@ -1,0 +1,14 @@
+{
+  "name": "webwalkerqa_zh",
+  "sample_cap": 50,
+  "sampled_at": "2026-11-30",
+  "item_count": 50,
+  "kind": "real",
+  "source": "huggingface.co/datasets/callanwu/WebWalkerQA",
+  "hf_revision": "c7ab3329a2a4a35ca569fdca369b61a3d1787e5b",
+  "license": "apache-2.0",
+  "synthetic_ratio": 0.0,
+  "judge_method": "dataset_judge",
+  "config_split": "default/main",
+  "subset_filter": "info.lang == 'zh'"
+}

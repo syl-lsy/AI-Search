@@ -7,11 +7,13 @@ eval_*），并在此处同步 import。
 已随 0012/m2_deep 落地——M2 deep 底座；§1.7 kb_documents、§1.8 kb_chunks、
 §1.17 kb_import_jobs 已随 0013/m3_kb 落地——M3 KB 底座；§1.20 turn_approvals
 已随 0014/b22_hitl_gate 落地——B22 HITL 审批门；§1.21 decision_divergence_samples
-已随 0016 落地——decision 分歧样本留存表。）
+已随 0016 落地——decision 分歧样本留存表；§1.10 eval_runs、§1.11 eval_items
+已随 0017 落地——M4 评测底座镜像表。）
 """
 from app.db.models.approval import TurnApproval
 from app.db.models.artifact import Artifact
 from app.db.models.decision_divergence import DecisionDivergenceSample
+from app.db.models.eval import EvalItem, EvalRun
 from app.db.models.kb import KbChunk, KbDocument, KbImportJob
 from app.db.models.source import Source
 from app.db.models.snapshot import Snapshot
@@ -24,6 +26,8 @@ from app.db.models.user import User
 __all__ = [
     "Artifact",
     "DecisionDivergenceSample",
+    "EvalItem",
+    "EvalRun",
     "KbChunk",
     "KbDocument",
     "KbImportJob",

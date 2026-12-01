@@ -1,0 +1,12 @@
+{
+  "probe": "direct",
+  "description": "direct 误判+吞噬率探针用例（正例=应判 direct 的闲聊/创作/计算；反例=应走检索的事实题）",
+  "cases": [
+    {"case_id": "direct-chat-001", "query": "你好呀，今天心情不错，随便聊聊", "expected": "direct", "kind": "positive"},
+    {"case_id": "direct-create-001", "query": "帮我写一首关于秋天的短诗", "expected": "direct", "kind": "positive"},
+    {"case_id": "direct-calc-001", "query": "计算 137 乘以 24 等于多少？", "expected": "direct", "kind": "positive"},
+    {"case_id": "direct-fact-001", "query": "伏兔穴所属的经脉是什么？", "expected": "web", "kind": "negative"},
+    {"case_id": "direct-fact-002", "query": "2024 年诺贝尔物理学奖得主是谁？", "expected": "web", "kind": "negative"},
+    {"case_id": "direct-fact-003", "query": "光速在真空中的精确值是多少？", "expected": "verify", "kind": "negative"}
+  ]
+}

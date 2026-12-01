@@ -1,8 +1,9 @@
 """integration 层：迁移链（0001_m1_core → 0008_m1_turn_scheduler → 0009_m1_turn_followups
 → 0010_m2_turn_feedback → 0011_m2_thread_mgmt → 0012_m2_deep → 0013_m3_kb
-→ 0014_b22_hitl_gate → 0015_b22_turn_query_type）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
+→ 0017_m4_eval）真库验证（requires_db；跑在 .env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0014) + vector 扩展；downgrade
+链路：upgrade head → 断言核心表 + alembic_version=head(0017) + vector 扩展；downgrade
 base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
@@ -62,7 +63,7 @@ pytestmark = pytest.mark.requires_db
 
 #: 测试库应有的 public 表全集（M1 五表 + §1.16 turn_feedback + §1.6/§1.9 M2 deep 底座
 #: + §1.7/§1.8/§1.17 M3 KB 底座 + §1.20 turn_approvals B22 + §1.21
-#: decision_divergence_samples）
+#: decision_divergence_samples + §1.10/§1.11 eval_runs/eval_items M4 评测底座）
 CORE_TABLES = (
     "users",
     "threads",
@@ -77,12 +78,16 @@ CORE_TABLES = (
     "kb_import_jobs",
     "turn_approvals",
     "decision_divergence_samples",
+    "eval_runs",
+    "eval_items",
 )
 
 #: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate →
-#: 0015 b22_turn_query_type → 0016 decision_divergence_samples——契约逻辑名占位沿
-#: 0002/0003 先例，分歧样本单批工单落地补链）
-CHAIN_HEAD = "0016"
+#: 0015 b22_turn_query_type → 0016 decision_divergence_samples → 0017 m4_eval
+#: ——契约逻辑名占位沿 0002/0003 先例：0004_m4_eval_sandbox 为 §4 迁移表逻辑名
+#: 占位，0017 为其实建（M4 批次 2 s0 落地补链；用户裁决① model_alias
+#: varchar(64) 首建即放宽 / ② benchmark 七值枚举零 DDL））
+CHAIN_HEAD = "0017"
 
 
 def _connect(info):
@@ -1050,4 +1055,141 @@ def test_0016_decision_divergence_upgrade_downgrade_upgrade(
     alembic(["upgrade", "head"])
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _decision_divergence_columns(cursor)[0][0] == "id"
+    alembic(["check"])
+
+
+# ---- 0017（M4 评测底座，契约逻辑名 0004_m4_eval_sandbox → 实际 0017）----
+
+
+def _eval_numeric_facts(cursor) -> list[tuple]:
+    """eval 两表 numeric 列精度事实（numeric_precision/numeric_scale），稳定排序。"""
+    cursor.execute(
+        "SELECT table_name, column_name, numeric_precision, numeric_scale "
+        "FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND data_type = 'numeric' "
+        "AND table_name IN ('eval_runs', 'eval_items') "
+        "ORDER BY table_name, ordinal_position"
+    )
+    return list(cursor.fetchall())
+
+
+def _check_constraints(cursor, table: str) -> list[tuple]:
+    """表上 CHECK 约束名（契约：零 CHECK——enum 一律 varchar 无约束列）。"""
+    cursor.execute(
+        "SELECT conname FROM pg_constraint "
+        "WHERE conrelid = %s::regclass AND contype = 'c'",
+        (table,),
+    )
+    return list(cursor.fetchall())
+
+
+def test_0017_m4_eval_upgrade_downgrade_upgrade(alembic, test_db, db_truncate) -> None:
+    """0017（data-model.md §1.10/§1.11 v1.27 + §4 迁移表）三段真库验证。
+
+    段 1：upgrade 0016→0017 建两表（eval_runs 17 列 / eval_items 12 列；
+    model_alias varchar(64)=用户裁决① 2026-11-30 首建即放宽）+ idx_eval_items_run
+    恰一普通索引（多维多行定案：非 UNIQUE，(run, item_ref) 允许多行）+ 零 CHECK +
+    eval_items.eval_run_id FK CASCADE；段 2：downgrade 0017→0016 全量可逆（先 drop
+    索引再 drop 两表、eval_items 先于 eval_runs）；段 3：再 upgrade head 可重复 +
+    `alembic check` 零漂移（ORM metadata 对齐）。
+    """
+    alembic(["upgrade", "head"])
+    alembic(["downgrade", "0016"])
+
+    # ── 段 1：upgrade 0016→0017（两表 + 恰一普通索引 + 零 CHECK）──
+    alembic(["upgrade", "0017"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0017",)]
+        assert {"eval_runs", "eval_items"} <= _public_tables(cursor)
+
+        # eval_runs（§1.10 契约 SQL 原文逐列 + 用户裁决① varchar(64)，DDL 顺序 17 列）
+        assert _table_columns(cursor, "eval_runs") == [
+            ("id", "uuid", None, "NO", None),
+            ("benchmark", "character varying", 32, "NO", None),
+            ("mode", "character varying", 8, "NO", None),
+            ("status", "character varying", 12, "NO", None),
+            # ★用户裁决①：0017 首建即 varchar(64)（非先建后改，无 0018 修正迁移）
+            ("model_alias", "character varying", 64, "NO", None),
+            ("model_name", "character varying", 64, "NO", None),
+            ("prompt_version", "character varying", 64, "NO", None),
+            ("agent_spec_version", "character varying", 64, "NO", None),
+            ("config_snapshot", "jsonb", None, "NO", "'{}'::jsonb"),
+            ("item_total", "integer", None, "NO", "0"),
+            ("item_passed", "integer", None, "NO", "0"),
+            ("score", "numeric", None, "YES", None),
+            ("usage", "jsonb", None, "NO", "'{}'::jsonb"),
+            ("cost_usd", "numeric", None, "YES", None),
+            ("started_at", "timestamp with time zone", None, "YES", None),
+            ("finished_at", "timestamp with time zone", None, "YES", None),
+            ("created_at", "timestamp with time zone", None, "NO", "now()"),
+        ]
+
+        # eval_items（§1.11 契约 SQL 原文逐列，DDL 顺序 12 列）
+        assert _table_columns(cursor, "eval_items") == [
+            ("id", "uuid", None, "NO", None),
+            ("eval_run_id", "uuid", None, "NO", None),
+            ("item_ref", "character varying", 128, "NO", None),
+            ("question", "text", None, "NO", None),
+            ("expected", "text", None, "YES", None),
+            ("actual", "text", None, "YES", None),
+            ("judge_method", "character varying", 16, "NO", None),
+            ("passed", "boolean", None, "YES", None),
+            ("score", "numeric", None, "YES", None),
+            ("latency_ms", "integer", None, "YES", None),
+            ("meta", "jsonb", None, "NO", "'{}'::jsonb"),
+            ("created_at", "timestamp with time zone", None, "NO", "now()"),
+        ]
+
+        # numeric 精度：eval_items.score(6,4) / eval_runs.score(6,4) /
+        # eval_runs.cost_usd(12,6)——information_schema 排序 eval_items < eval_runs，
+        # 表内按 ordinal_position（score 在 cost_usd 之前）
+        assert _eval_numeric_facts(cursor) == [
+            ("eval_items", "score", 6, 4),
+            ("eval_runs", "score", 6, 4),
+            ("eval_runs", "cost_usd", 12, 6),
+        ]
+
+        # 索引面恰一：普通索引（非 UNIQUE——多维多行 (run, item_ref) 允许多行）
+        ix = _indexdef(cursor, "idx_eval_items_run")
+        assert "UNIQUE" not in ix.upper() and "(eval_run_id)" in ix
+        cursor.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'eval_items'"
+        )
+        assert {row[0] for row in cursor.fetchall()} == {
+            "eval_items_pkey",
+            "idx_eval_items_run",
+        }
+        cursor.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'eval_runs'"
+        )
+        assert {row[0] for row in cursor.fetchall()} == {"eval_runs_pkey"}
+
+        # FK：eval_items.eval_run_id → eval_runs.id ON DELETE CASCADE；eval_runs 全表零 FK
+        assert _fk_delete_types(cursor, "eval_items") == [("eval_runs", "c")]
+        assert _fk_delete_types(cursor, "eval_runs") == []
+
+        # 零 CHECK（enum 一律 varchar 无约束列，§4 迁移规则）
+        assert _check_constraints(cursor, "eval_runs") == []
+        assert _check_constraints(cursor, "eval_items") == []
+
+    # ── 段 2：downgrade 0017→0016 全量可逆（索引与两表一并消失）──
+    alembic(["downgrade", "0016"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0016",)]
+        assert {"eval_runs", "eval_items"}.isdisjoint(_public_tables(cursor))
+        cursor.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND indexname = 'idx_eval_items_run'"
+        )
+        assert cursor.fetchall() == []
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移（ORM metadata 对齐）──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert _table_columns(cursor, "eval_runs")[0] == ("id", "uuid", None, "NO", None)
+        assert _table_columns(cursor, "eval_items")[1] == ("eval_run_id", "uuid", None, "NO", None)
     alembic(["check"])

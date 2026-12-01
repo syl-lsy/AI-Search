@@ -224,6 +224,10 @@ SPEC_CONFIG = {
         "turn_timeout_s": 600,
         # §3 v1.32（B14 增量 C）：deep=on（深度模式开思考）
         "thinking": "on",
+        # §3 v1.54（2026-12-01 用户裁决——成本护栏）：每子代理 web_search 次数硬帽 5
+        # （实测单轮 18~29 次≈28 Tavily credits/轮；每子代理 6~10 次，5=砍半）。
+        # 键缺失回落代码缺省 5=零发布生效；与 defaults.py SPEC_CONFIG deep 节逐字同源。
+        "max_search_calls": 5,
         "code_exec_enabled": False,
         "code_exec_timeout_s": 120,
         "code_exec_cpu_limit": 1.0,

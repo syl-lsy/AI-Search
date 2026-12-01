@@ -331,6 +331,28 @@ class TestSpecRules:
         with pytest.raises(AssetValidationError):
             validate_asset(SPEC_DATA_ID, payload)
 
+    def test_max_search_calls_defaults_five_and_missing_key_legal(self):
+        """§3 v1.54（deep web_search 预算帽）：种子 5；键缺失合法（缺省回落=裁决值，
+        零 Nacos 发布即生效）。"""
+        from app.config_center.validator import DeepSpec
+
+        assert BUILTIN_DEFAULTS[SPEC_DATA_ID]["deep"]["max_search_calls"] == 5
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["deep"].pop("max_search_calls"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+        assert DeepSpec.model_validate(payload["deep"]).max_search_calls == 5
+
+    def test_max_search_calls_override_accepted(self):
+        """§3 v1.54：≥1 的整数值合法（调值 = 单键热更）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["deep"].update({"max_search_calls": 3}))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_max_search_calls_below_one_rejected(self, value):
+        """§3 v1.54：int ≥ 1（非法拒收——沿既有键同款）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["deep"].update({"max_search_calls": value}))
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
     def test_turn_conflict_invalid_value_rejected(self):
         """§3 v1.6：default_on_conflict ∈ {reject, enqueue, interrupt, rollback}。"""
         payload = _mutated(
