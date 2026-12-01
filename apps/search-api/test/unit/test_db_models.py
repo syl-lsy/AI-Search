@@ -94,8 +94,8 @@ def _assert_uuid_pk(col, *, client_default_uuid4: bool) -> None:
 def test_metadata_contains_exactly_core_tables():
     """M1 五表 + M2 增量表（§1.16 turn_feedback，0010 / §1.6 snapshots、§1.9
     artifacts，0012 / §1.7 kb_documents、§1.8 kb_chunks、§1.17 kb_import_jobs，
-    0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016)
-    ——不得有多余/漏登表。"""
+    0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016 /
+    §1.10 eval_runs、§1.11 eval_items，0017)——不得有多余/漏登表。"""
     assert set(Base.metadata.tables) == {
         "users",
         "threads",
@@ -110,6 +110,8 @@ def test_metadata_contains_exactly_core_tables():
         "kb_import_jobs",
         "turn_approvals",
         "decision_divergence_samples",
+        "eval_runs",
+        "eval_items",
     }
 
 
@@ -1060,3 +1062,179 @@ def test_turn_approvals_indexes():
     assert len(approvals.indexes) == 2, (
         f"turn_approvals 应恰两索引（uq+超时部分索引），得到 {len(approvals.indexes)}"
     )
+
+
+# ---- §1.10 eval_runs / §1.11 eval_items（M4 评测底座，v1.27 增，0017）----
+
+
+def test_eval_runs_columns():
+    """§1.10 逐列 DDL（data-model.md:399-417 契约 SQL + 用户裁决① 2026-11-30）。
+
+    model_alias **varchar(64)**（0017 首建即按放宽列宽建，非先建后改——用户裁决①，
+    不产生 0018 修正迁移）；benchmark varchar(32) 七值枚举无 CHECK（四基线+三追加
+    零 DDL，用户裁决②）；三个 jsonb 列无（config_snapshot/usage）server_default
+    '{}';cost_usd 恒 NULL（tokens 口径，USD 通道不可得）；started_at/finished_at
+    可空无默认（running 行=进行中）。
+    """
+    runs = _table("eval_runs")
+    assert [c.name for c in runs.columns] == [
+        "id",
+        "benchmark",
+        "mode",
+        "status",
+        "model_alias",
+        "model_name",
+        "prompt_version",
+        "agent_spec_version",
+        "config_snapshot",
+        "item_total",
+        "item_passed",
+        "score",
+        "usage",
+        "cost_usd",
+        "started_at",
+        "finished_at",
+        "created_at",
+    ]
+
+    _assert_uuid_pk(_col(runs, "id"), client_default_uuid4=True)
+
+    # 枚举承载列：varchar 定宽、NOT NULL、无默认、无 CHECK（文档性扩展零 DDL）
+    for name, length in [
+        ("benchmark", 32),  # 四基线 + xbench_deepsearch_2510/injection_probe/kb_golden（裁决②）
+        ("mode", 8),  # fast | deep
+        ("status", 12),  # running | completed | failed
+    ]:
+        col = _col(runs, name)
+        assert isinstance(col.type, String) and col.type.length == length
+        assert col.nullable is False and col.server_default is None
+
+    # ★用户裁决①：model_alias 首建即 varchar(64)（冻结口径 §1.10 v1.27 原为
+    # varchar(16)，放宽注随 s4 钉正批落 data-model v1.28）
+    model_alias = _col(runs, "model_alias")
+    assert isinstance(model_alias.type, String) and model_alias.type.length == 64
+    assert model_alias.nullable is False and model_alias.server_default is None
+
+    for name in ("model_name", "prompt_version", "agent_spec_version"):
+        col = _col(runs, name)
+        assert isinstance(col.type, String) and col.type.length == 64
+        assert col.nullable is False and col.server_default is None
+
+    config_snapshot = _col(runs, "config_snapshot")
+    assert isinstance(config_snapshot.type, JSONB) and config_snapshot.nullable is False
+    _assert_server_default(config_snapshot, "'{}'")
+
+    for name in ("item_total", "item_passed"):
+        col = _col(runs, name)
+        assert isinstance(col.type, Integer) and col.nullable is False
+        _assert_server_default(col, "0")
+
+    score = _col(runs, "score")
+    assert isinstance(score.type, Numeric) and score.type.precision == 6
+    assert score.type.scale == 4 and score.nullable is True
+
+    run_usage = _col(runs, "usage")
+    assert isinstance(run_usage.type, JSONB) and run_usage.nullable is False
+    _assert_server_default(run_usage, "'{}'")
+
+    cost_usd = _col(runs, "cost_usd")
+    assert isinstance(cost_usd.type, Numeric) and cost_usd.type.precision == 12
+    assert cost_usd.type.scale == 6 and cost_usd.nullable is True
+
+    for name in ("started_at", "finished_at"):
+        col = _col(runs, name)
+        assert isinstance(col.type, DateTime) and col.type.timezone is True
+        assert col.nullable is True and col.server_default is None
+
+    _assert_tz_now(_col(runs, "created_at"))
+
+    # 评测进程自用表（D1 依赖方向铁律：仓库既有模块不得 import benchmarks 的
+    # 反向面——镜像面零 FK 零索引，写入方 benchmarks/mirror 自管）
+    assert all(not c.foreign_keys for c in runs.columns)
+    assert runs.indexes == set(), f"eval_runs 零索引（§1.10 DDL 原文），得到 {runs.indexes}"
+
+
+def test_eval_items_columns():
+    """§1.11 逐列 DDL（data-model.md:419-431 契约 SQL）：多维多行镜像行。
+
+    passed boolean 可空——not_applicable 行 passed=NULL score=NULL（D5 镜像回写
+    规则）；judge_method varchar(16) 四值（code_judge/dataset_judge/llm_judge/
+    exact_match）无 CHECK。
+    """
+    items = _table("eval_items")
+    assert [c.name for c in items.columns] == [
+        "id",
+        "eval_run_id",
+        "item_ref",
+        "question",
+        "expected",
+        "actual",
+        "judge_method",
+        "passed",
+        "score",
+        "latency_ms",
+        "meta",
+        "created_at",
+    ]
+
+    _assert_uuid_pk(_col(items, "id"), client_default_uuid4=True)
+
+    fk_run = _fk(items, "eval_run_id")
+    assert fk_run.target_fullname == "eval_runs.id" and fk_run.ondelete == "CASCADE"
+    assert _col(items, "eval_run_id").nullable is False
+
+    item_ref = _col(items, "item_ref")
+    assert isinstance(item_ref.type, String) and item_ref.type.length == 128
+    assert item_ref.nullable is False and item_ref.server_default is None
+
+    question = _col(items, "question")
+    assert isinstance(question.type, Text) and question.nullable is False
+
+    for name in ("expected", "actual"):
+        col = _col(items, name)
+        assert isinstance(col.type, Text) and col.nullable is True
+
+    judge_method = _col(items, "judge_method")
+    assert isinstance(judge_method.type, String) and judge_method.type.length == 16
+    assert judge_method.nullable is False and judge_method.server_default is None
+
+    passed = _col(items, "passed")
+    assert isinstance(passed.type, Boolean) and passed.nullable is True
+
+    score = _col(items, "score")
+    assert isinstance(score.type, Numeric) and score.type.precision == 6
+    assert score.type.scale == 4 and score.nullable is True
+
+    latency_ms = _col(items, "latency_ms")
+    assert isinstance(latency_ms.type, Integer) and latency_ms.nullable is True
+
+    meta = _col(items, "meta")
+    assert isinstance(meta.type, JSONB) and meta.nullable is False
+    _assert_server_default(meta, "'{}'")
+
+    _assert_tz_now(_col(items, "created_at"))
+
+
+def test_eval_items_index_exactly_one():
+    """索引面恰一：idx_eval_items_run 为**普通索引**（data-model.md:432 原文 CREATE
+    INDEX 非 UNIQUE——多维多行定案下 (run, item_ref) 允许多行，D5 镜像回写）。"""
+    items = _table("eval_items")
+    ix = _index(items, "idx_eval_items_run")
+    assert ix.unique is False, "idx_eval_items_run 必须为普通索引（多维多行允许 (run, item_ref) 重复）"
+    assert [str(e).split(".")[-1] for e in ix.expressions] == ["eval_run_id"]
+    assert len(items.indexes) == 1, f"eval_items 应恰一索引，得到 {len(items.indexes)}"
+
+
+def test_eval_tables_have_no_check_constraints():
+    """零 CHECK（§4 迁移规则：enum 取值合法性由应用层 schema 校验承担）。"""
+    for name in ("eval_runs", "eval_items"):
+        checks = [
+            c for c in _table(name).constraints if isinstance(c, CheckConstraint)
+        ]
+        assert checks == [], f"{name} 不应有 CHECK 约束（enum 一律 varchar）"
+
+
+def test_eval_uuid_pk_client_default_is_v4():
+    """评测两表主键亦为应用侧 uuid4（「无列默认：ORM 客户端 uuid4」§1.10 注）。"""
+    for table_name in ("eval_runs", "eval_items"):
+        _assert_uuid_pk(_table(table_name).columns["id"], client_default_uuid4=True)

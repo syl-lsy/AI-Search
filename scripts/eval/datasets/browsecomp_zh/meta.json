@@ -1,0 +1,14 @@
+{
+  "name": "browsecomp_zh",
+  "sample_cap": 50,
+  "sampled_at": "2026-11-30",
+  "item_count": 50,
+  "kind": "real",
+  "source": "huggingface.co/datasets/PALIN2018/BrowseComp-ZH",
+  "hf_revision": "15b7bffc8af684c9b012843fb4f6353838ea3357",
+  "license": "apache-2.0",
+  "synthetic_ratio": 0.0,
+  "judge_method": "exact_match",
+  "encrypted": true,
+  "notes": "上游明文禁散布：密文入库。canary 公开随文件分发、已随行捕获进 items.jsonl meta.canary（与上游逐字节比对一致 2026-12-01 实证）；解密自足（SHA-256(canary) 派生键 XOR base64）。明文仍禁散布——仅运行时内存，零落盘零入 git"
+}

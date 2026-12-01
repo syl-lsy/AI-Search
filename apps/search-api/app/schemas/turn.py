@@ -147,6 +147,20 @@ class TurnError(BaseModel):
     stage_key: str | None = None
 
 
+class TurnDiagnostic(BaseModel):
+    """§2.5 errors[] 条目（M4 批次 2 D4）：轮内非终态诊断聚合。
+
+    与 `error`（终态失败载荷，仅 failed 轮）互不派生；code 不封闭枚举（服务侧
+    已守卫 `^[a-z0-9_]{1,64}$` 不合置 unknown）；白名单两键 code/stage——
+    detail/url/source/kind/dropped 不出 REST（防泄漏面，聚合实现在
+    app/services/turn_diagnostics.py）。
+    """
+
+    code: str
+    stage: str | None
+    count: int
+
+
 class MemoryHits(BaseModel):
     """记忆注入命中（api.md §2.5：结构与 §7.2 memory 事件一致，memory-api.md §5.2）。
 
@@ -240,12 +254,17 @@ class TurnDetail(BaseModel):
     # 非门轮/canceled 审批行键整体省略不置 null，serializer 弹 None 键；形态见
     # api.md §2.5 与镜像 TurnApproval 联合）
     approval: dict[str, Any] | None = None
+    # §2.5 errors 可选数组（M4 批次 2 D4）：轮内非终态诊断聚合——completed/degraded/
+    # failed 都可有；无诊断键整体省略不置 null（serializer 弹 None 键，键可省口径
+    # 同 awaiting_ms/approval）；载体=done 事件 payload 可选键 diagnostics（api.md
+    # §7.2，沿 v1.32 先例）重建
+    errors: list[TurnDiagnostic] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_awaiting_ms_optional(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if isinstance(data, dict):
-            for optional_key in ("awaiting_ms", "approval"):
+            for optional_key in ("awaiting_ms", "approval", "errors"):
                 if data.get(optional_key) is None:
                     data.pop(optional_key, None)
         return data

@@ -386,6 +386,21 @@ class TestNacosInitScriptParity:
             assert side["code_exec_cpu_limit"] == 1.0
             assert side["code_exec_mem_limit_mb"] == 1024
 
+    def test_spec_deep_max_search_calls_parity(self):
+        """§3 v1.54（deep web_search 预算帽，2026-12-01 用户裁决）：`max_search_calls`
+        三源一致——defaults.py / scripts/nacos_init.py 双投影均 5 + validator DeepSpec
+        缺省 5（≥1 拒收面见 test_config_center_validator.py 同键用例）。"""
+        from app.config_center.validator import DeepSpec
+
+        module = self._load_script_module()
+        script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
+        for side in (script_spec["deep"], BUILTIN_DEFAULTS[SPEC_DATA_ID]["deep"]):
+            assert side["max_search_calls"] == 5
+        # validator 侧：键缺失 → pydantic 缺省 5（旧 spec 可过校验的回落口径）
+        deep_payload = dict(BUILTIN_DEFAULTS[SPEC_DATA_ID]["deep"])
+        deep_payload.pop("max_search_calls")
+        assert DeepSpec.model_validate(deep_payload).max_search_calls == 5
+
 
 class TestCodeExecPromptSeedParity:
     """§1 v1.51（M4 批次 1 段 2）：deep.planner 输出 schema 串含 needs_code_exec

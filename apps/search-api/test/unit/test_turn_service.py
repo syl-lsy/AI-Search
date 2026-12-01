@@ -3112,3 +3112,53 @@ async def test_get_turn_detail_projects_stage_detail_and_omits_when_absent() -> 
     payload = detail.model_dump(mode="json")
     assert "detail" not in payload["stages"][0]
     assert payload["stages"][1]["detail"].startswith("代码执行未完成")
+
+
+# ---- 评审修复轮 1 P1-1：主 astream 循环 updates 帧必须经 _merge_graph_update ----
+
+
+def test_merge_graph_update_accumulates_errors_across_nodes():
+    """多节点同轮各发 errors 增量 → 累积不丢（deep_planner/reflect/supplement/writer/
+    kb_gate 九文件形态：Annotated[list, add] 增量语义在 TurnRunner 侧的承载）。"""
+    final_state: dict = {}
+    turn_service._merge_graph_update(final_state, {"errors": [{"stage": "plan", "reason": "a"}]})
+    turn_service._merge_graph_update(final_state, {"errors": [{"stage": "reflect", "reason": "b"}]})
+    turn_service._merge_graph_update(final_state, {"errors": [{"stage": "write", "reason": "c"}]})
+    assert [e["reason"] for e in final_state["errors"]] == ["a", "b", "c"]  # 三增量全保留
+
+
+def test_merge_graph_update_non_errors_keys_cover():
+    """非 errors 键维持「最后一帧权威」覆盖语义（与裸 .update 恒等——行为不变面）。"""
+    final_state: dict = {"answer_md": "旧", "degraded": False}
+    turn_service._merge_graph_update(final_state, {"answer_md": "新", "degraded": True})
+    assert final_state == {"answer_md": "新", "degraded": True}
+
+
+def test_merge_graph_update_defends_non_list_errors():
+    """errors 增量为非 list 时防御性忽略（与图内 add 空增量一致）。"""
+    final_state: dict = {"errors": [{"reason": "keep"}]}
+    turn_service._merge_graph_update(final_state, {"errors": "junk"})
+    assert final_state["errors"] == [{"reason": "keep"}]
+
+
+def test_main_loop_updates_branch_uses_merge_graph_update():
+    """变异哨兵（评审 P1-1）：主 astream 循环顶层 updates 分支必须经
+    _merge_graph_update（errors Annotated[list, add] 增量语义承载）——裸
+    final_state.update(update) 会把前面节点的 errors 增量被最后帧覆盖，
+    done.diagnostics 与评测捕获 sink.record 只见到末条。"""
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[4]
+        / "apps"
+        / "search-api"
+        / "app"
+        / "services"
+        / "turn_service.py"
+    ).read_text(encoding="utf-8")
+    assert "final_state.update(update)" not in source, (
+        "主循环 updates 分支仍在裸覆盖 final_state.update(update)——errors 增量丢失面"
+    )
+    assert source.count("_merge_graph_update(final_state, update)") >= 2, (
+        "主循环与 regenerate 循环两处 updates 分支都应经 _merge_graph_update"
+    )

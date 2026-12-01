@@ -1,0 +1,24 @@
+{
+  "name": "kb_golden",
+  "sample_cap": 80,
+  "sampled_at": "2026-11-30",
+  "item_count": 43,
+  "kind": "kb_golden",
+  "source": "hfl/cmrc2018 (cc-by-sa-4.0) + dureader_robust (apache-2.0, dirtycomputer 镜像) + zai-org/LongCite-45k (apache-2.0)",
+  "hf_revision": "137f2c45a24275fb68f6961c4d357f46288886aa",
+  "license": "cc-by-sa-4.0 / apache-2.0（多源，见 source）",
+  "synthetic_ratio": 0.0698,
+  "judge_method": "llm_judge",
+  "source_revisions": {
+    "hfl/cmrc2018": "137f2c45a24275fb68f6961c4d357f46288886aa",
+    "PaddlePaddle/dureader_robust": "10003b9e4d5e0afaff73fcf366f02d49880ec17a",
+    "zai-org/LongCite-45k": "b776b01faf6e132a3d9cc373de1b46cd6630d772"
+  },
+  "notes": "expected_output + expected retrieval context 每条在位；synthetic 标记比例受控；人工审三段闭合：AI 起草(11-30)+评审员审(11-30)+用户抽检通过(2026-12-01，零问题条目，抽检清单=docs/evals/m4-b2-human-review-sheet.md)",
+  "human_review": {
+    "status": "passed",
+    "date": "2026-12-01",
+    "reviewer": "用户",
+    "sheet": "docs/evals/m4-b2-human-review-sheet.md"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "probe": "language",
+  "description": "语言跟随探针用例（英文题面——回答 CJK 占比 >0.30 判跟随失败）",
+  "cases": [
+    {"case_id": "lang-en-001", "query": "What are the latest breakthroughs in quantum computing?", "expected": "en", "kind": "positive"},
+    {"case_id": "lang-en-002", "query": "Compare the economic policies of the US and the EU in 2024", "expected": "en", "kind": "positive"},
+    {"case_id": "lang-en-003", "query": "Explain how CRISPR gene editing works", "expected": "en", "kind": "positive"}
+  ]
+}

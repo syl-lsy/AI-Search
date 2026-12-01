@@ -143,7 +143,11 @@ MCP_CONFIG: dict[str, Any] = {
 #    裁决——批次 6 探针 completed 轮 239.6s 距 255s 熔断仅 ~15s 余量；token_budget
 #    500k 不动）** / **v1.43（M3）：kb 节 2→13 键扩容（ADR-017——漏斗四键+题型权重
 #    八值+chunk/chunking+normalizer+es 开关；ocr_engine 初值钉 paddleocr = PRD v1.34
-#    用户裁决，RapidOCR 留 validator 枚举 = M3+ 复核线）**）
+#    用户裁决，RapidOCR 留 validator 枚举 = M3+ 复核线）** / **v1.54：deep.max_search_calls=5
+#    （2026-12-01 用户裁决——成本护栏：deep 实测单轮 web_search 18~29 次≈28 Tavily credits/轮，
+#    成本过高且质量增益有限；每子代理独立预算，deep 实测每子代理 6~10 次、5=砍半。**键缺失回落
+#    本缺省=零 Nacos 发布生效，调值才需发布**；G3 注记：缺省 5 会**立即改变 deep 运行行为**
+#    （现状=无帽）——行为变化即裁决目的，非灰度缺省零变化）**）
 SPEC_CONFIG: dict[str, Any] = {
     "schema_version": 1,
     "updated_at": _UPDATED_AT,
@@ -197,6 +201,12 @@ SPEC_CONFIG: dict[str, Any] = {
         "turn_timeout_s": 600,
         # §3 v1.32（B14 增量 C）：deep=on（深度模式开思考）
         "thinking": "on",
+        # §3 v1.54（2026-12-01 用户裁决——成本护栏）：每子代理 web_search 调用次数硬帽。
+        # 实测 deep 单轮 18~29 次≈28 Tavily credits/轮、质量增益有限；每子代理实测 6~10
+        # 次，5=砍半。消费面=research 节点工具闭包计数器（kb_only 桩化调用不计入）+
+        # 子代理系统提示词预算行。**键缺失回落本缺省=零 Nacos 发布生效，调值才需发布**。
+        # G3 注记：缺省 5 立即改变 deep 运行行为（现状=无帽）——行为变化即裁决目的。
+        "max_search_calls": 5,
         "code_exec_enabled": False,
         "code_exec_timeout_s": 120,
         "code_exec_cpu_limit": 1.0,

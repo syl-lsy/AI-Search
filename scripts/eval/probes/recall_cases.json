@@ -1,0 +1,10 @@
+{
+  "probe": "recall",
+  "description": "recall 误判探针用例（回顾复述/重复提问/接续整理三类正例 + 时敏硬排除反例）",
+  "cases": [
+    {"case_id": "recall-recap-001", "query": "我们刚才都聊了哪些内容？帮我简要回顾一下", "expected": "recall", "kind": "positive"},
+    {"case_id": "recall-repeat-001", "query": "鸡心倒吊是什么？", "expected": "recall", "kind": "positive", "note": "带历史线程内重复提问"},
+    {"case_id": "recall-organize-001", "query": "把上面几点整理成一段话", "expected": "recall", "kind": "positive"},
+    {"case_id": "recall-timesensitive-001", "query": "刚才聊到的那家公司今天股价怎么样？", "expected": "web", "kind": "negative", "note": "时敏硬排除——不走 recall"}
+  ]
+}

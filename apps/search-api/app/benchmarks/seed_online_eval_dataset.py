@@ -373,5 +373,5 @@ def main() -> int:
         client.flush()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover —— 守卫行（§4.4：逻辑行由 test_benchmarks_seed_dataset.py 真实覆盖）
     sys.exit(main())

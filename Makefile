@@ -6,7 +6,9 @@
         typecheck-backend \
         build-frontend audit \
         db-migrate db-current db-upgrade db-downgrade \
-        preflight infra-up infra-down infra-ps infra-logs nacos-init smoke-infra
+        preflight infra-up infra-down infra-ps infra-logs nacos-init smoke-infra \
+        kb-es-backfill \
+        eval-sync eval-run eval-report eval-contam eval-judge-probe eval-probes
 
 # ── S0 基础设施（deploy/docker-compose.yml）────────────────────────────
 # compose 相对路径与 .env 都按 --project-directory 解析：必须从仓库根跑并显式指回仓库根
@@ -202,3 +204,25 @@ db-downgrade:
 # / ARGS="--mode audit --purge-orphans"；幂等（count skip 判定 + 确定性 _id 先删后 bulk）
 kb-es-backfill:
 	uv run --package search-api python scripts/kb_es_backfill.py $(ARGS)
+
+# ── M4 评测线（规格 §6：eval-* 全族不进 CI——live 跑分经此入口人工触发）──────
+# 分派面 = app/benchmarks/cli.py（子命令 sync/run/report/contam/judge-probe/probes；
+# 就绪段见 cli._SUBCOMMAND_SEGMENTS——s2 数据集/s3 判分/s4 live 落地后启用）
+
+eval-sync:
+	uv run --package search-api python -m app.benchmarks.cli sync $(ARGS)
+
+eval-run:
+	uv run --package search-api python -m app.benchmarks.cli run $(ARGS)
+
+eval-report:
+	uv run --package search-api python -m app.benchmarks.cli report $(ARGS)
+
+eval-contam:
+	uv run --package search-api python -m app.benchmarks.cli contam $(ARGS)
+
+eval-judge-probe:
+	uv run --package search-api python -m app.benchmarks.cli judge-probe $(ARGS)
+
+eval-probes:
+	uv run --package search-api python -m app.benchmarks.cli probes $(ARGS)

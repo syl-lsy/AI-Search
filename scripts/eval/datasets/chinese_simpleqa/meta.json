@@ -1,0 +1,13 @@
+{
+  "name": "chinese_simpleqa",
+  "sample_cap": 80,
+  "sampled_at": "2026-11-30",
+  "item_count": 60,
+  "kind": "real",
+  "source": "huggingface.co/datasets/OpenStellarTeam/Chinese-SimpleQA",
+  "hf_revision": "336305fc5f1da8184e3f70aff4473408418383a0",
+  "license": "cc-by-nc-sa-4.0",
+  "synthetic_ratio": 0.0,
+  "judge_method": "code_judge",
+  "config_split": "default/train"
+}

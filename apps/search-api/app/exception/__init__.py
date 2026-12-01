@@ -26,10 +26,15 @@ from app.exception.kb import (
 )
 from app.exception.not_found import NotFoundException
 from app.exception.snapshot import SnapshotNotFoundException
+from app.exception.webhook import (
+    BenchmarkRunConflictException,
+    WebhookUnauthorizedException,
+)
 
 __all__ = [
     "ApprovalConflictException",
     "BadRequestException",
+    "BenchmarkRunConflictException",
     "BusinessException",
     "ConfigCenterException",
     "ConflictException",
@@ -46,4 +51,5 @@ __all__ = [
     "ThreadBusyException",
     "TurnNotRegenerableException",
     "TurnTerminalException",
+    "WebhookUnauthorizedException",
 ]

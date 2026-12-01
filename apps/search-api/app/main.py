@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from starlette.exceptions import HTTPException
 
 from app.agent.tools.registry import get_tools_registry, start_tools_registry
+from app.api import webhooks
 from app.api.v1 import artifacts, kb, models, sources, threads, turns
 from app.api.v1.health import router as health_router
 from app.config_center import start_asset_center
@@ -336,3 +337,8 @@ app.include_router(models.router)
 app.include_router(artifacts.router)
 app.include_router(sources.router)
 app.include_router(kb.router)
+
+# Langfuse webhooks（langfuse-webhooks.md v1.0，M4 批次 2 s4 实装）：非 /api/v1
+# 前缀（/api/webhooks/* 命中 /api/ 成功信封包装前缀，core/middleware/response.py
+# ——信封边界实测钉死于 test_webhooks_api）
+app.include_router(webhooks.router)
