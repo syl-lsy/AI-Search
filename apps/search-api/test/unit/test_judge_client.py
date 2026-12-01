@@ -39,11 +39,110 @@ def _chain_factory(results: list):
     return factory
 
 
-def test_judge_models_two_keys_not_pinned():
-    """OQ-22 未定档不写死模型名：两键俱在、值恒 None。"""
+def test_judge_models_default_pinned_to_chat_speed_after_oq22():
+    """OQ-22 定档（2026-12-01 用户拍板=chat-speed）：两键俱在，default 显式定值、
+    local 保持 None（本地对照通道，未定档不写死）。"""
     models = load_judge_models()
     assert set(models) == set(JUDGE_MODEL_KEYS) == {"default", "local"}
-    assert models["default"] is None and models["local"] is None
+    assert models["default"] == "chat-speed"
+    assert models["local"] is None
+
+
+def test_judge_default_alias_matches_production_speed_channel():
+    """与生产同形：定档值 == Nacos model.mapping.memory 的 LiteLLM 别名（chat-speed）——
+    判分链走生产同款解析值，不私接别名。"""
+    from app.config_center.defaults import MODEL_MAPPING_CONFIG
+
+    assert load_judge_models()["default"] == MODEL_MAPPING_CONFIG["memory"]
+
+
+class _FakeStructuredModel:
+    """fake chat/light 模型：with_structured_output(schema) 返回可 ainvoke 的链。"""
+
+    def __init__(self, sink: dict) -> None:
+        self._sink = sink
+
+    def with_structured_output(self, schema):
+        self._sink["schema"] = schema
+
+        class _Chain:
+            async def ainvoke(self, prompt):
+                return Verdict(label="ok")
+
+        return _Chain()
+
+
+def test_judge_client_default_pinned_wired_to_production_chat_chain(monkeypatch):
+    """定档接线：default=chat-speed → 经生产 chat 工厂（build_chat_model）构建链，
+    不再回落 light。"""
+    import asyncio
+
+    seen: dict = {}
+
+    def fake_build_chat_model(alias):
+        seen["alias"] = alias
+        return _FakeStructuredModel(seen)
+
+    def light_must_not_be_used(*args, **kwargs):
+        raise AssertionError("default 已定档 chat-speed，不得回落 light 链")
+
+    monkeypatch.setattr("app.agent.llm.build_chat_model", fake_build_chat_model)
+    monkeypatch.setattr("app.agent.nodes.fast_rewrite.build_light_model", light_must_not_be_used)
+
+    client = JudgeClient()  # 无 chain_factory 注入 → 缺省工厂读现盘 judge_models.json
+    verdict = asyncio.run(client.judge_structured("p", Verdict))
+    assert verdict.label == "ok"
+    assert seen["alias"] == "chat-speed"  # 值=LiteLLM 别名原样进生产工厂
+    assert seen["schema"] is Verdict
+
+
+def test_judge_client_null_value_falls_back_to_light_chain(monkeypatch):
+    """向后兼容：值 None（未定档形态）→ 沿 light 兜底链（build_light_model）。"""
+    import asyncio
+
+    seen: dict = {}
+
+    def fake_build_light_model(mapping):
+        seen["mapping"] = mapping
+        return _FakeStructuredModel(seen)
+
+    def chat_must_not_be_used(alias):
+        raise AssertionError("值为 None 应沿 light 兜底，不得走 chat 链")
+
+    monkeypatch.setattr("app.agent.nodes.fast_rewrite.build_light_model", fake_build_light_model)
+    monkeypatch.setattr("app.agent.llm.build_chat_model", chat_must_not_be_used)
+    monkeypatch.setattr(
+        "app.benchmarks.judge_client.load_judge_models",
+        lambda: {"default": None, "local": None},
+    )
+
+    client = JudgeClient()
+    verdict = asyncio.run(client.judge_structured("p", Verdict))
+    assert verdict.label == "ok"
+    assert seen["schema"] is Verdict
+    assert seen["mapping"] is None
+
+
+def test_judge_client_local_key_null_uses_light_chain(monkeypatch):
+    """local 键语义=本地对照通道（现盘 null）：即便 default 已定档，local 仍走 light。"""
+    import asyncio
+
+    seen: dict = {}
+
+    def fake_build_light_model(mapping):
+        seen["mapping"] = mapping
+        return _FakeStructuredModel(seen)
+
+    def chat_must_not_be_used(alias):
+        raise AssertionError("local=None 应沿 light 兜底，不得走 chat 链")
+
+    monkeypatch.setattr("app.agent.nodes.fast_rewrite.build_light_model", fake_build_light_model)
+    monkeypatch.setattr("app.agent.llm.build_chat_model", chat_must_not_be_used)
+
+    client = JudgeClient(model_key="local")  # 读现盘：default=chat-speed / local=null
+    verdict = asyncio.run(client.judge_structured("p", Verdict))
+    assert verdict.label == "ok"
+    assert seen["schema"] is Verdict
 
 
 def test_judge_structured_first_try_valid():
