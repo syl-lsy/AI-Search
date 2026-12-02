@@ -79,9 +79,12 @@ from app.db.models import (
     TurnApproval,
     TurnEvent,
     TurnFeedback,
+    TurnImage,
 )
 from app.db.models.approval import APPROVAL_CHOICES, GATE_PAYLOAD_SCHEMA_VERSION
 from app.db.session import get_session_factory
+from app.services import vision_service
+from app.agent.vision_note import build_vision_note_block
 from app.services.decision_divergence import build_sample, enum_violations
 from app.services.eval_capture import current_capture_sink, current_tool_override, wrap_tools_registry
 from app.services.turn_diagnostics import aggregate_diagnostics, rebuild_errors
@@ -97,6 +100,7 @@ from app.schemas.common import SearchMode, TurnStatus
 from pydantic import ValidationError
 
 from app.schemas.turn import (
+    AttachedImage,
     CancelReason,
     DegradedReason,
     ImageBrief,
@@ -319,6 +323,47 @@ def _uuid_or_404(value: str, kind: str) -> uuid.UUID:
         raise NotFoundException(
             f"{kind} 不存在", detail=f"非法 {kind} id：{value!r}"
         ) from exc
+
+
+# M4 批次 3 vision 诊断码守卫（T12——非封闭枚举，合 `^[a-z0-9_]{1,64}$`；
+# schemas/turn.py TurnDiagnostic docstring 同口径，不合者不落）
+_VISION_DIAG_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+# 契约三码（api.md §2.5 v1.49 / §2.5 :301 逐字）
+_VISION_DIAG_CODES = ("vision_failed", "vision_disabled", "vision_note_blocked")
+# timing.vision / stage extra.vision 三键（api.md §2.5 v1.49 逐字——
+# failed_images/prompt_tokens/completion_tokens 不进此面，usage 走 Langfuse 通道）
+_VISION_TIMING_KEYS = ("image_count", "note_chars", "ms")
+
+
+def _record_vision_diagnostic(ctx: "_RunContext", code: str) -> None:
+    """runner 层 vision 诊断累积（contract 三码，stage=vision——合流给
+    aggregate_diagnostics 去重聚合；条目形态={stage, reason}（聚合实现形态一——
+    reason→code 映射），白名单两键投影在聚合面完成；不合码面守卫的值丢弃不落）。"""
+    if code not in _VISION_DIAG_CODES or not _VISION_DIAG_CODE_RE.fullmatch(code):
+        return
+    ctx.vision_diagnostics.append({"stage": "vision", "reason": code})
+
+
+def _merge_vision_stage_extra(ctx: "_RunContext", business: dict[str, Any]) -> None:
+    """stage(rewrite|plan, done) 帧 extra.vision 补写（M4 批次 3——
+    _merge_gate_hitl_extra :218 补写先例同构；观测载体=同帧 extra.vision 三键）。
+
+    - `ctx.vision_extra` 不在场（无图轮/失败/disabled/过滤命中/恢复轮）no-op——
+      G3 无图轮帧逐字节；
+    - 仅 rewrite（fast）/plan（deep）done 帧并（首 stage 图前 running 帧不并）；
+    - setdefault 浅合并（保留 rewrite 自身 extra.strategy/decision_shadow 与门轮
+      extra.hitl 等键；vision 在场即本函数写入，防覆盖既有键）。
+    """
+    vision = ctx.vision_extra
+    if not vision:
+        return
+    if str(business.get("stage_key")) not in ("rewrite", "plan"):
+        return
+    if str(business.get("status")) != "done":
+        return
+    extra = business.setdefault("extra", {})
+    if isinstance(extra, dict):
+        extra.setdefault("vision", dict(vision))
 
 # regenerate 可进状态（api.md §2.12 v1.19 决策 12）：failed 且有来源同可重生成——
 # 「degraded→running(regenerate)→进程崩溃→孤儿清理置 failed」使 failed-with-sources
@@ -822,6 +867,38 @@ async def get_turn_detail(
                 "status": row_status,
                 "verdict": approval_row.verdict,
             }
+    # M4 批次 3（REQ-025，api.md §2.5 v1.49 `attached_images` 四键投影）：按
+    # position 升序（前端按数组序渲染；四键无 position）。**无图轮键整体省略**
+    # （不置 null 不置空数组——响应逐字节不变）；T14 性能备注：每次详情多一次
+    # turn_images SELECT（键省略判定需要），量级可接受本批不做优化（left join
+    # 合并候选留档）。
+    turn_image_rows = (
+        await session.scalars(
+            select(TurnImage)
+            .where(TurnImage.turn_id == turn_uuid)
+            .order_by(TurnImage.position.asc())
+        )
+    ).all()
+    attached_images: list[AttachedImage] | None = None
+    if turn_image_rows:
+        attached_images = [
+            AttachedImage(
+                image_id=str(row.id),
+                url=f"/api/v1/turns/{turn_id}/images/{row.id}",
+                content_type=row.content_type,
+                size_bytes=int(row.size_bytes),
+            )
+            for row in turn_image_rows
+        ]
+    # §2.5 vision 可选键（v1.49——自 turns.timing.vision 落库重建；无图轮/转写失败
+    # 轮 timing 零键 → 本键省略；HITL 阶段 2 恢复/regenerate 读回轮同投影——源数据
+    # turns.vision_note + turn_images 持久保留）
+    turn_timing_raw = turn.timing if isinstance(turn.timing, dict) else {}
+    vision_projection: dict[str, Any] | None = (
+        dict(turn_timing_raw["vision"])
+        if isinstance(turn_timing_raw.get("vision"), dict)
+        else None
+    )
     status = cast(TurnStatus, turn.status)
     mode = cast(SearchMode, turn.mode)
     timing = turn.timing if isinstance(turn.timing, dict) else {}
@@ -900,6 +977,8 @@ async def get_turn_detail(
         awaiting_ms=awaiting_ms,
         approval=approval_projection,
         errors=errors_projection,
+        attached_images=attached_images,
+        vision=vision_projection,
     )
 
 
@@ -1034,6 +1113,21 @@ class _RunContext:
     rewrite_shadow_extra: dict[str, Any] | None = None
     rewrite_shadow_done_count: int = 0
     history: list[dict[str, str]] = field(default_factory=list)
+    # M4 批次 3（REQ-025）：附图转写观测与载体面——
+    # - `vision_extra`：stage(rewrite|plan, done) 帧 extra.vision 载体（三键
+    #   {image_count,note_chars,ms}——api.md §2.5 v1.49 逐字；存在才并入，恢复轮
+    #   不发 plan done 帧改走 F3 diagnostics 载体）；
+    # - `vision_timing`：turns.timing.vision 载体（同三键——awaiting 挂起快照与
+    #   终态落库共用；失败/disabled/过滤命中轮恒 None=零键）；
+    # - `vision_diagnostics`：runner 层 vision 诊断累积（契约三码 vision_failed/
+    #   vision_disabled/vision_note_blocked，stage=vision——done.diagnostics 载体
+    #   合流源，非封闭枚举）；
+    # - `vision_note`：regenerate 读回通道（_build_regenerate_context 自 turn 行
+    #   成品块读入 → 微图 state 注入；主路径不经本字段——前置步骤直注入 initial_state）。
+    vision_extra: dict[str, Any] | None = None
+    vision_timing: dict[str, Any] | None = None
+    vision_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    vision_note: str = ""
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -2159,6 +2253,11 @@ class ThreadScheduler:
         # restore_totals 回灌——跨阶段合计〕；timing=阶段 1 段〔含 rewrite done
         # extra.hitl 判定帧——阶段 2 终态 merge_stages 保留追加，回看时间线一致；
         # timing 为 turns 列物化副本，turn_events 仍为准源——data-model §2 口径〕
+        # M4 批次 3（F3）：附图轮并入 vision 键（三键载体）——阶段 2 恢复自
+        # turns.timing.vision 重建 vision_extra，REST §2.5 vision 键照常自本列重建
+        awaiting_timing: dict[str, Any] = {"stages": ctx.stages}
+        if ctx.vision_timing:
+            awaiting_timing["vision"] = dict(ctx.vision_timing)
         try:
             async with self._session_factory() as session:
                 await session.execute(
@@ -2166,7 +2265,7 @@ class ThreadScheduler:
                     .where(Turn.id == uuid.UUID(turn_id))
                     .values(
                         usage=ctx.usage_collector.total(),
-                        timing={"stages": ctx.stages},
+                        timing=awaiting_timing,
                     )
                 )
                 await session.commit()
@@ -2248,6 +2347,35 @@ class ThreadScheduler:
                 )
                 return {"turn_id": turn_id, "status": "failed"}
             choice = approval.choice or APPROVAL_TIMEOUT_CHOICE
+            # M4 批次 3（F3）：阶段 2 恢复跳过 planner、不发 stage(plan,done)——
+            # vision 观测载体自 turns.timing.vision / turn_images 行重建（阶段 1
+            # awaiting 收口快照已落 vision 键；兜底仅对 vision_note 已落库轮生效
+            # ——评审 F-A，disabled/失败/过滤命中轮零键=G3）
+            timing = row.timing if isinstance(row.timing, dict) else {}
+            vision_extra = (
+                dict(timing["vision"]) if isinstance(timing.get("vision"), dict) else None
+            )
+            if vision_extra is None:
+                # 评审 F-A：兜底仅对**真转写成功轮**（vision_note 已落库——与 F4
+                # 零重复调用守卫同源判据）重建三键；disabled/转写失败/过滤命中轮
+                # vision_note 恒空 → 零键（api.md:301「转写失败轮零键」+ 规格 §4.5）。
+                # 不得以 turn_images 行计数伪造 `{image_count:N, note_chars:0, ms:0}`
+                # 幻影载体（F18 缺省 enabled=false 的默认配置即可达）。
+                stored_note = str(getattr(row, "vision_note", None) or "")
+                if stored_note:
+                    image_count = (
+                        await session.scalar(
+                            select(func.count())
+                            .select_from(TurnImage)
+                            .where(TurnImage.turn_id == row.id)
+                        )
+                    )
+                    if image_count:
+                        vision_extra = {
+                            "image_count": int(image_count),
+                            "note_chars": len(stored_note),
+                            "ms": 0,
+                        }
         await self._execute_turn(
             row,
             resume={
@@ -2258,6 +2386,10 @@ class ThreadScheduler:
                 "awaiting_ms": awaiting_ms,
                 # 跨阶段 usage 回灌（评审 medium#3）：阶段 1 awaiting 收口预写快照
                 "usage_prior": dict(row.usage) if isinstance(row.usage, Mapping) else {},
+                # M4 批次 3（F3）：恢复轮 vision 观测载体重建（并入恢复后首个 done
+                # 帧的 diagnostics 载体面——api.md §7.2 v1.48 diagnostics 可选键形态；
+                # 恢复轮不发 plan done 帧，stage extra.vision 载体结构性缺席）
+                "vision_extra": vision_extra,
             },
         )
         return {"turn_id": turn_id, "status": "running"}
@@ -2541,6 +2673,9 @@ class ThreadScheduler:
                 "query_lang": ctx.query_lang,
                 "spec": dict(ctx.spec_payload),
                 "images": [],
+                # M4 批次 3（REQ-025）：附图转写成品块读回（零重复转写——F4）；
+                # 空串零键值语义=G3 无图历史轮逐字节
+                "vision_note": ctx.vision_note,
                 # ref_no 账本重建（[n]↔sources 映射稳定，§2.12 v1.28）；
                 # outline/subagent_reports 缺省空——state-only 不落库结构性不可重建
                 "collected_sources": list(ctx.collected_sources),
@@ -2563,6 +2698,8 @@ class ThreadScheduler:
                 "query_lang": ctx.query_lang,
                 "spec": dict(ctx.spec_payload),
                 "images": [],  # images 不重发（§2.12）
+                # M4 批次 3（REQ-025）：附图转写成品块读回（零重复转写——F4）
+                "vision_note": ctx.vision_note,
                 "fused": ctx.fused,
                 "search_strategy": ctx.search_strategy,
                 "answerable_from_knowledge": False,  # 保守缺省（决策 10）
@@ -2791,6 +2928,10 @@ class ThreadScheduler:
             for index, row in enumerate(source_rows, start=1)
         ]
         ctx.search_strategy = strategy
+        # M4 批次 3（F4 读回通道——regenerate 轮零重复转写）：turn 行 vision_note
+        # （成品块）读入 ctx → 微图 state 注入（synthesis/_user_content 与 deep
+        # writer/_user_section 消费面不变；无附图历史轮恒空串=零注入零波及）
+        ctx.vision_note = str(getattr(turn, "vision_note", None) or "")
         return ctx
 
     @staticmethod
@@ -2852,6 +2993,7 @@ class ThreadScheduler:
         clear_error: bool = False,
         duration_offset_ms: int = 0,
         usage: dict[str, Any] | None = None,
+        vision: dict[str, Any] | None = None,
     ) -> tuple[datetime, int] | None:
         """终态落 turns（条件收口：行锁 + 终态重查，终态绝不被覆写）。
 
@@ -2886,11 +3028,25 @@ class ThreadScheduler:
             row.status = status
             if answer_md is not None:
                 row.answer_md = answer_md
+            # M4 批次 3 vision 载体（api.md §2.5 v1.49 timing.vision 三键）：
+            # - 显式传 vision（附图且转写成功非空轮）→ 写入；
+            # - 未传且 merge/preserve（regenerate/resumed）→ 沿既有 timing.vision
+            #   保留（regenerate 不覆写沿 duration_ms 不覆写同口径；恢复轮保留阶段 1
+            #   awaiting 快照已落的 vision 键——F3）；
+            # - 其余（无图轮/失败/disabled/过滤命中）→ 零键（timing 形状与现状逐字节）。
+            prior_timing = row.timing if isinstance(row.timing, dict) else {}
             if merge_stages:
-                existing = row.timing.get("stages") if isinstance(row.timing, dict) else []
-                row.timing = {"stages": [*(existing or []), *(stages or [])]}
+                existing = prior_timing.get("stages") if isinstance(prior_timing, dict) else []
+                new_timing: dict[str, Any] = {"stages": [*(existing or []), *(stages or [])]}
             else:
-                row.timing = {"stages": stages or []}
+                new_timing = {"stages": stages or []}
+            if isinstance(vision, dict):
+                new_timing["vision"] = vision
+            elif (merge_stages or preserve_duration) and isinstance(
+                prior_timing.get("vision"), dict
+            ):
+                new_timing["vision"] = prior_timing["vision"]
+            row.timing = new_timing
             # usage（M2 批次 1 方案 A）：_finish_completed 与 _finish_synthesis_fallback
             # 传轮级 collector 累计值（兜底轮语义=仅计已消耗的失败尝试 token，成功侧零
             # ——digest 零 LLM）；未传（失败/取消路径）保持 {} 旧形态（UsageBrief 全可空）
@@ -3253,6 +3409,9 @@ class ThreadScheduler:
             # （阶段 2 恢复注入；阶段 1 轮恒 0=口径不变）
             duration_offset_ms=ctx.awaiting_ms,
             usage=usage,
+            # M4 批次 3：timing.vision 三键（附图且转写成功非空轮非 None；
+            # 恢复/regenerate 轮经 merge/preserve 分支沿既有 timing.vision 保留——F3）
+            vision=ctx.vision_timing,
         )
         if outcome is not None:
             # B22 落痕写侧（0015/§1.3 v1.24，评审修复轮 F1）：轮次题型终态落库——
@@ -3290,7 +3449,11 @@ class ThreadScheduler:
             "source_count": ctx.sources_count,
             "usage": usage,
         }
-        diagnostics = aggregate_diagnostics(final_state.get("errors"))
+        # M4 批次 3：runner 层 vision 诊断（契约三码）与图内 errors 合流同一聚合
+        # （aggregate_diagnostics 非 list 防御跳过——图侧畸形值不影响 vision 码）
+        raw_state_errors = final_state.get("errors")
+        raw_state_errors = raw_state_errors if isinstance(raw_state_errors, list) else []
+        diagnostics = aggregate_diagnostics([*raw_state_errors, *ctx.vision_diagnostics])
         if diagnostics:
             done_business["diagnostics"] = diagnostics
         await self._publish_and_persist(ctx, "done", done_business)
@@ -3654,6 +3817,128 @@ class ThreadScheduler:
                 row.query_lang = query_lang
                 await session.commit()
 
+    async def _load_turn_image_rows(self, turn_id: str) -> list[Any]:
+        """该轮附图行单查（M4 批次 3 前置步骤①——恒查一次，短事务一次往返；
+        唯一前缀索引在位，无行即零 vision 路径=G3 无图轮逐字节）。
+
+        走 execute+result.scalars 形态而非 session.scalars：TurnRunner 短事务的
+        最小假体会话（test_first_stage/test_review_fixes，规格存量测试零改动约束）
+        仅实现 execute 与 get——此形态两面兼容；查询全参数绑定（SQLAlchemy
+        表达式构造，零字符串拼接）。"""
+        async with self._session_factory() as session:
+            result = await session.execute(
+                select(TurnImage)
+                .where(TurnImage.turn_id == uuid.UUID(turn_id))
+                .order_by(TurnImage.position.asc())
+            )
+            return list(result.scalars().all())
+
+    async def _persist_vision_note(self, turn_id: str, block: str) -> None:
+        """vision_note 成品块落库（短事务 UPDATE——_persist_query_lang 先例同款）。
+
+        落库值=包裹后成品块（F8：注入链在前置步骤完成，读回路径零二次处理）；
+        本列即 F4 零重复调用守卫判据（已落库即跳过——resume/regenerate/队列晋升
+        重入一律读回不重转写）。"""
+        async with self._session_factory() as session:
+            row = await session.get(Turn, uuid.UUID(turn_id))
+            if row is None:
+                return
+            row.vision_note = block
+            await session.commit()
+
+    async def _run_vision_prestep(
+        self,
+        ctx: _RunContext,
+        turn: Any,
+        initial_state: dict[str, Any],
+        query_lang: str,
+    ) -> bool:
+        """附图轮图外前置步骤（M4 批次 3，REQ-025——F2 钉死位置：首 stage 发布后、
+        astream 前；转写服务内全吸收失败不抛出不置 degraded，按无图轮继续）。
+
+        判定序（规格 §4.5 伪码逐字）：
+        ① `spec.vision.enabled=false`（F18 缺省 False）→ errors[] vision_disabled
+           一次，按无图轮继续（图已落 MinIO/登记行不受影响）；
+        ② 视觉转写（单次多图调用）→ 注入链成品块（过滤→转义→包裹，F8）；
+        ③ **取消竞态守卫（F6）**：落库前再 pop 一次取消标志——命中直接
+           _finish_canceled（note 不落库、initial_state 不落键、不进图——零下游
+           白付；转写耗时已发生计入 wall）；
+        ④ 成功非空 → 短事务落成品块 + state 注入 + 三键载体；失败 → errors[]
+           vision_failed；过滤命中（block 空串）→ errors[] vision_note_blocked。
+
+        返回 False=轮已收尾（取消竞态），调用方直接 return；其余恒 True。
+        意外异常（非转写面）沿组装段异常收口 _fail_turn（调用方 try 面既有语义）。
+        """
+        turn_id = ctx.turn_id
+        thread_id = ctx.thread_id
+        vision_cfg = vision_service.load_vision_config(ctx.spec_payload)
+        if not vision_cfg.enabled:
+            _record_vision_diagnostic(ctx, "vision_disabled")
+            AgentLog(
+                message="vision 转写跳过：spec.vision.enabled=false（按无图轮继续，附图对象不受影响）",
+                graph="turn_runner",
+            ).info()
+            return True
+        outcome = await vision_service.transcribe_turn_images(
+            user_id=str(ctx.user_id or ""),
+            turn_id=turn_id,
+            spec=ctx.spec_payload,
+            mapping=ctx.mapping_payload,
+            query_lang=query_lang,
+        )
+        # F8：注入链（过滤→转义→包裹）由 runner 前置步骤消费 outcome 后执行——
+        # state.vision_note 注入并落库的都是包裹后的成品块
+        block = await build_vision_note_block(outcome.note, spec=ctx.spec_payload)
+        reason = self._cancel_flags.pop(turn_id, None)  # F6：落库前再 pop 一次
+        if reason is not None:
+            await self._finish_canceled(
+                turn_id,
+                thread_id,
+                reason=reason,
+                source_count=0,
+                stages=ctx.stages,
+                # 阶段 2 恢复轮（§4.5 F4 重转写窗口取消）同样扣除 awaiting 时段
+                # （api.md §2.5 扣除口径不限 completed；同口径 :4126/:4502/:4554）
+                duration_offset_ms=ctx.awaiting_ms,
+            )
+            self._nudge_thread(thread_id)
+            return False
+        if outcome.note and block:
+            await self._persist_vision_note(turn_id, block)
+            initial_state["vision_note"] = block
+            carrier = {
+                "image_count": outcome.images,
+                "note_chars": len(block),
+                "ms": outcome.ms,
+            }
+            ctx.vision_extra = dict(carrier)
+            ctx.vision_timing = dict(carrier)
+            AgentLog(
+                message=(
+                    f"vision 转写完成：images={outcome.images} "
+                    f"note_chars={len(block)} ms={outcome.ms} "
+                    f"failed_images={outcome.failed_images}"
+                ),
+                graph="turn_runner",
+            ).info()
+        elif outcome.failed:
+            _record_vision_diagnostic(ctx, "vision_failed")
+            AgentLog(
+                message=(
+                    "vision 转写失败（不置 degraded，按无图轮继续）："
+                    f"reason_code={outcome.reason_code} images={outcome.images}"
+                ),
+                graph="turn_runner",
+            ).warning()
+        elif not block:
+            # 转写成功但注入过滤命中 → 成品块空串=整体丢弃（T12 独立码）
+            _record_vision_diagnostic(ctx, "vision_note_blocked")
+            AgentLog(
+                message="vision note 注入拦截（injection 过滤命中，整体丢弃不注入）",
+                graph="turn_runner",
+            ).warning()
+        return True
+
     async def _load_history_rows(self, thread_id: str, turn_id: str) -> list[Any]:
         """历史行集单查（ARCH §6.5 双通道共享）：最近 N 轮 `(query, answer_md)`，时间正序。
 
@@ -3938,6 +4223,19 @@ class ThreadScheduler:
                 # 阶段 2：query_lang 阶段 1 已判定并持久化（turns 列）——直读不重判定
                 query_lang = str(turn.query_lang) if turn.query_lang else detect_query_lang(str(turn.query))
                 ctx.query_lang = query_lang
+                # M4 批次 3（F3）：恢复轮 vision 观测载体重建（resume 入口自
+                # turns.timing.vision / turn_images 行重建注入）——阶段 2 跳过
+                # planner 不发 stage(plan,done)，extra.vision 载体结构性缺席，载体
+                # 并入恢复后首个 done 帧面（timing.vision 同值重写；诊断面空集=no-op）。
+                # 键缺省 None=旧载荷形态回落（G3）。
+                rebuilt_vision = resume.get("vision_extra")
+                if isinstance(rebuilt_vision, Mapping) and rebuilt_vision:
+                    ctx.vision_extra = {
+                        "image_count": int(rebuilt_vision.get("image_count") or 0),
+                        "note_chars": int(rebuilt_vision.get("note_chars") or 0),
+                        "ms": int(rebuilt_vision.get("ms") or 0),
+                    }
+                    ctx.vision_timing = dict(ctx.vision_extra)
             else:
                 query_lang = detect_query_lang(str(turn.query))
                 ctx.query_lang = query_lang  # 图外钩子提示词的语言跟随源（与图内注入同值）
@@ -3991,6 +4289,15 @@ class ThreadScheduler:
             history_rows = self._sanitize_history_rows(
                 history_rows, load_safety_config(ctx.spec_payload)
             )
+            # M4 批次 3 前置步骤①（恒查一次，K——唯一前缀索引在位；无行即零 vision
+            # 路径=G3）：历史装配区同段短事务（_load_history_rows 同款，排在其后——
+            # 既有按序出列假体的出列序零扰动）；F4 守卫判据=`turn.vision_note` 已
+            # 落库即跳过（弃用 resume is None 判据）——resume/regenerate/队列晋升
+            # 重入一律读回不重转写。
+            image_rows = await self._load_turn_image_rows(turn_id)
+            vision_pending = bool(image_rows) and not (
+                getattr(turn, "vision_note", None) or ""
+            )
             is_fast_mode = str(turn.mode) != "deep"
             initial_state: dict[str, Any] = {
                 "turn_id": turn_id,
@@ -4002,8 +4309,13 @@ class ThreadScheduler:
                 "history": self._format_history(history_rows),
                 "query_lang": query_lang,
                 "spec": dict(ctx.spec_payload),  # MappingProxyType → 可序列化 dict 随 state 进图
-                "images": [],  # M4 视觉轮预留（REQ 视觉面），本批恒空
+                "images": [],  # M4 批次 3：附图走 vision_note 文字通道，本键恒空
             }
+            # M4 批次 3 前置步骤②（F4 读回通道）：turns.vision_note 已落库（成品块）
+            # → 直注入零二次处理（过滤/转义/包裹均不重跑；无图轮键不存在=G3 逐字节）
+            stored_vision_note = getattr(turn, "vision_note", None)
+            if stored_vision_note:
+                initial_state["vision_note"] = str(stored_vision_note)
             # decision 分歧采集的 history 快照（§1.21 / 方案 §3.1）：final_state 不含
             # history，故在装配处快照——与图内 decision `build_state_text` 输入同源
             # （{q, a_head} 形态），供采集器原样入库（回放同形；空历史 []）。
@@ -4100,6 +4412,14 @@ class ThreadScheduler:
                 }
                 await self._publish_and_persist(ctx, "stage", first_stage)
                 self._absorb_stage(ctx, first_stage)  # timing.stages 配对开档（done 帧到达时合档）
+            # M4 批次 3 前置步骤④（F2 钉死位置：首 stage 发布后、astream 前——首
+            # stage 图前同步发布的结构性保证〔ARCH §4.3「首个 stage ≤1s」〕不被转写
+            # 阻塞；**规格明写：附图轮首 stage→rewrite done（deep=plan done）间隔含
+            # vision 转写时长——观测注记非缺陷、不另设上限**）。转写面服务内全吸收；
+            # False=取消竞态已收尾（F6），调用方直接 return（note 不落库、不进图）。
+            if vision_pending:
+                if not await self._run_vision_prestep(ctx, turn, initial_state, query_lang):
+                    return
         except SearchChainUnavailable as exc:
             # 装载失败（连接指针缺失等）：与 astream 段同码（§7.2 全部搜索源不可用）
             await self._fail_turn(
@@ -4424,6 +4744,9 @@ class ThreadScheduler:
         ptype = payload.get("type")
         business = {k: v for k, v in payload.items() if k != "type"}
         if ptype == "stage":
+            # M4 批次 3：rewrite/plan done 帧 extra.vision 补写（观测载体三键——
+            # _merge_gate_hitl_extra 补写先例同构；ctx.vision_extra 缺席 no-op=G3）
+            _merge_vision_stage_extra(ctx, business)
             self._absorb_stage(ctx, business)
             await self._publish_and_persist(ctx, "stage", business)
         elif ptype == "sources":

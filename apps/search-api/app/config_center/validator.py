@@ -1341,6 +1341,38 @@ class HitlSpec(BaseModel):
         return value
 
 
+class VisionSpec(BaseModel):
+    """§3 vision 节（v1.55 M4 批次 3 附图转写，REQ-025——HitlNoiseFloorSpec :1265 形态先例）。
+
+    热更生效边界=轮次发起时快照（OQ-11 同源）；缺节=合法回落缺省（G3 灰度键缺省关
+    惯例，hitl/deep_enabled 先例——F18：enabled 缺省 False 与 SPEC_CONFIG 种子/代码
+    loader 缺省三方统一）。键名严禁含 key/secret/token/password 字面语义（§2 密钥
+    嗅探纪律——`max_tokens` 值为整数不触「敏感字段名携带非 env 名**字符串**值」规则，
+    HitlNoiseFloorSpec 同款判定面）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    # kill switch（F18 三方统一 False）：false=附图轮跳过转写按无图轮继续 +
+    # errors[] vision_disabled（MinIO 落对象/登记行不受影响）；翻键归用户随 Nacos
+    # 发布同一动作（先码后 Nacos 次序不变）
+    enabled: bool = False
+    # 单轮转写调用包络（T18：契约 v1.55 键名 timeout_s 逐字——代码惯例主流，
+    # fast.decision.timeout_ms 系孤例不随）
+    timeout_s: int = Field(default=30, ge=1)
+    # 裁决②：单次转写调用 max_tokens
+    max_tokens: int = Field(default=2048, ge=256)
+    # 裁决②：note 硬帽（截断）——超帽截至帽
+    note_max_chars: int = Field(default=6000, ge=200, le=8000)
+    # 枚举 on|low：on=批次 0 实证缺省（thinking 常开剥键不可关）；low 归 s0 探针
+    # 后的热更建议材料（extra_body reasoning_effort，键不在 B13 剥键清单）
+    thinking: Literal["on", "low"] = "on"
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+
 class HistorySpec(BaseModel):
     """§3 v1.1：弃用迁移期与 memory.short_term 并存（以新为准），校验保持宽容。"""
 
@@ -1386,9 +1418,10 @@ class MemorySpec(BaseModel):
 
 
 class SpecPayload(_Envelope):
-    """Agent Spec：fast/deep 必带；turn/followups/safety/routing/memory/kb/hitl/history 缺失时
+    """Agent Spec：fast/deep 必带；turn/followups/safety/routing/memory/kb/hitl/vision/history 缺失时
     组装层按契约回落内置默认并告警（§3 各节注），校验层不拒收缺节（safety 节缺失=
-    合法 fail-open 语义，B13；hitl 节缺失=合法回落 enabled=false 灰度安全，§3 v1.50）。"""
+    合法 fail-open 语义，B13；hitl 节缺失=合法回落 enabled=false 灰度安全，§3 v1.50；
+    vision 节缺失=合法回落 enabled=False 灰度安全，§3 v1.55 M4 批次 3 F19）。"""
 
     model_config = ConfigDict(extra="allow")
     fast: FastSpec
@@ -1399,6 +1432,7 @@ class SpecPayload(_Envelope):
     safety: SafetySpec | None = None  # §3 B13：节缺失=合法（fail-open，安全检查不挡检索）
     kb: KbSpec | None = None
     hitl: HitlSpec | None = None  # §3 v1.50 B22：节缺失=合法（回落 enabled=false 灰度）
+    vision: VisionSpec | None = None  # §3 v1.55 M4 批次 3：节缺失=合法（F18 缺省 False 灰度）
     history: HistorySpec | None = None
     memory: MemorySpec | None = None
 

@@ -55,6 +55,12 @@ class Turn(Base):
     query_type: Mapped[str | None] = mapped_column(String(16))
     rewritten_queries: Mapped[list[Any]] = mapped_column(JSONB, server_default=text("'[]'"))
     answer_md: Mapped[str | None] = mapped_column(Text)  # 流式增量 UPDATE，终态全量写一次
+    # 附图转写文字（0018_m4_turn_images / §1.3 v1.29，M4 批次 3 REQ-025）：TurnRunner
+    # 图外前置步骤经视觉模型全量保真转写的 vision_note **成品块**（注入链——注入过滤/
+    # 转义/<external_content> 包裹——在前置步骤完成，落库即包裹后成品）；仅附图且
+    # 转写成功非空落值、不回填旧轮、无索引。F4 零重复调用守卫判据=本列已落库即跳过
+    # （resume/regenerate/队列晋升重入一律读回不重转写）。
+    vision_note: Mapped[str | None] = mapped_column(Text)
     chat_model_key: Mapped[str] = mapped_column(String(16))  # qwen|glm|deepseek（M4 视觉轮 vision）
     model_name: Mapped[str] = mapped_column(String(64))  # Nacos 映射解析结果（trace 可证 A10）
     parent_turn_id: Mapped[uuid.UUID | None] = mapped_column(

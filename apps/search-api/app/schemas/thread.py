@@ -20,7 +20,7 @@ from app.schemas.common import OnConflict, PageRequest, SearchMode, TurnStatus
 
 _QUERY_MAX_CHARS = 2000  # api.md §2.1：query 1~2000 字符（超长 → 400001）
 _TITLE_MAX_CHARS = 50  # REQ-006：线程 title=首问前 50 字符（落位在 service 层）
-_IMAGES_MAX_COUNT = 3  # api.md §2.1：images ≤3 张（M4 预留，REQ-025）
+_IMAGES_MAX_COUNT = 3  # api.md §2.1：images ≤3 张（M4 批次 3 启用，REQ-025）
 _TITLE_PATCH_MAX_CHARS = 120  # api.md §2.10：重命名 1~120 字符（对齐 threads.title varchar(120)）
 _Q_MAX_CHARS = 200  # api.md §2.2：标题搜索 1~200 字符（超长 → 400001）
 
@@ -45,7 +45,10 @@ class ThreadCreate(BaseModel):
     images: list[str] | None = Field(
         default=None,
         max_length=_IMAGES_MAX_COUNT,
-        description="M4 预留：data URL，≤3 张；存在时路由视觉模型（REQ-025）",
+        description=(
+            "M4 批次 3 启用：data URL，≤3 张（REQ-025）；MIME 四值白名单+魔数一致性"
+            "与单张 ≤5MB 在服务层校验（415002/413002），非法 data URL 400001"
+        ),
     )
     incognito: StrictBool = Field(
         default=False,

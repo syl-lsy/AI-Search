@@ -8,7 +8,8 @@ eval_*），并在此处同步 import。
 §1.17 kb_import_jobs 已随 0013/m3_kb 落地——M3 KB 底座；§1.20 turn_approvals
 已随 0014/b22_hitl_gate 落地——B22 HITL 审批门；§1.21 decision_divergence_samples
 已随 0016 落地——decision 分歧样本留存表；§1.10 eval_runs、§1.11 eval_items
-已随 0017 落地——M4 评测底座镜像表。）
+已随 0017 落地——M4 评测底座镜像表；§1.22 turn_images 已随 0018 落地——M4 批次 3
+附图登记表（REQ-025）。）
 """
 from app.db.models.approval import TurnApproval
 from app.db.models.artifact import Artifact
@@ -21,6 +22,7 @@ from app.db.models.thread import Thread
 from app.db.models.turn import Turn
 from app.db.models.turn_event import TurnEvent
 from app.db.models.turn_feedback import TurnFeedback
+from app.db.models.turn_image import TurnImage
 from app.db.models.user import User
 
 __all__ = [
@@ -38,5 +40,6 @@ __all__ = [
     "TurnApproval",
     "TurnEvent",
     "TurnFeedback",
+    "TurnImage",
     "User",
 ]

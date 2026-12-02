@@ -386,6 +386,8 @@ _FAST_INPUT_KEYS = {
     "parent_turn_id",  # REQ-017：深度报告后的 fast 追问自动挂（§2.4）——synthesis 渲染条件扩容判定面
     "parent_sources",  # REQ-017：父轮 sources URL 表（引用映射供给面；仅 parented fast 轮注入）
     "images",
+    "vision_note",  # M4 批次 3（REQ-025）：附图转写成品块输入投影（注入链在 TurnRunner
+    #                 前置步骤完成，state 值即图侧所见；仅附图且转写成功非空注入）
     "spec",
     "query_lang",
 }
@@ -443,6 +445,23 @@ def test_main_state_projects_all_fast_inputs() -> None:
     """R14①：主图投影 ⊇ FastState 输入字段——TurnRunner 注入键零丢失直达子图。"""
     assert _FAST_INPUT_KEYS <= set(MainState.__annotations__)
     assert _FAST_INPUT_KEYS <= set(FastState.__annotations__)
+
+
+def test_vision_note_projected_on_all_three_states() -> None:
+    """M4 批次 3（T17 正向断言——投影锁是 ≤ 子集断言，防漏注解漂移）：`vision_note`
+    在 MainState/FastState/DeepState **三 state 同注解**（`str`——成品块直注入）。
+    键集归属已由 test_main_state_projects_all_fast_inputs 覆盖（_FAST_INPUT_KEYS
+    +1 键随批）；本条补三 state 注解面：一处漏注解 → TurnRunner 注入键在对应
+    子图被投影映射丢弃（vision_note 静默不达下游），回看 main_graph.channels
+    同步锁死。"""
+    annotations = {
+        "MainState": MainState.__annotations__["vision_note"],
+        "FastState": FastState.__annotations__["vision_note"],
+        "DeepState": DeepState.__annotations__["vision_note"],
+    }
+    assert len(set(annotations.values())) == 1, annotations
+    assert next(iter(annotations.values())) == str
+    assert "vision_note" in main_graph.channels
 
 
 def test_history_recall_projection_type_aligned_across_three_states() -> None:

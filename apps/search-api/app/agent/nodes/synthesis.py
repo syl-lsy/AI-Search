@@ -461,13 +461,22 @@ def _text_of(chunk: Any) -> str:
     return ""
 
 
-def _user_content(query: str, approval_note: Any) -> str:
+def _user_content(query: str, approval_note: Any, vision_note: Any = None) -> str:
     """B22 评审 F1/F4（api.md §2.13「服务端只作用户补充约束进 synthesis 用户角色」）：
-    审批补充指令（hitl.custom note，R35 sanitize 已在 decide_approval 前置）以空行
-    接在 query 后——同一条 HumanMessage（**用户角色**，非 system 角色、非提示词模板
-    键——零新 Nacos 提示词键）；空/缺省逐字节等于 query（非门轮 G3 零变化）。"""
+    审批补充指令（hitl.custom note，R35 sanitize 已在 decide_approval 前置）与附图
+    转写成品块（M4 批次 3 REQ-025，state.vision_note——注入链已在 TurnRunner 前置
+    步骤完成，此处**纯字符串拼接**：同步、零 async 零 IO、零过滤零转义零包裹）以
+    空行依次接在 query 后（拼接序 query→approval_note→vision 块，非空依次空行接）
+    ——同一条 HumanMessage（**用户角色**）；空 note+空 vision 逐字节等于 query
+    （非门轮无图轮 G3 零变化）。"""
     note = str(approval_note or "").strip()
-    return query if not note else f"{query}\n\n{note}"
+    block = str(vision_note or "")
+    sections = [query]
+    if note:
+        sections.append(note)
+    if block:
+        sections.append(block)
+    return "\n\n".join(sections)
 
 
 async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
@@ -538,7 +547,11 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
     )
     messages = [
         SystemMessage(content=prompt_text),
-        HumanMessage(content=_user_content(query, state.get("approval_note"))),
+        HumanMessage(
+            content=_user_content(
+                query, state.get("approval_note"), state.get("vision_note")
+            )
+        ),
     ]
 
     answer = ""

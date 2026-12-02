@@ -30,6 +30,14 @@ class ThreadObjectPurger(Protocol):
         """删除该线程前缀下的对象；实现方自兜异常（失败不向上抛，仅日志）。"""
         ...
 
+    async def purge_turn_images(
+        self, *, user_id: str, turn_ids: list[str]
+    ) -> None:
+        """M4 批次 3（REQ-025 用户裁决④）：逐轮删除附图前缀对象
+        `turns/{user_id}/{turn_id}/`（bucket_snapshot 桶）——删线程级联清附图；
+        实现方自兜异常（失败不向上抛，仅日志）。"""
+        ...
+
 
 def _default_client_factory() -> Any:
     """MinIO 客户端惰性构造（SDK 未安装 / 凭据缺失时抛错，由调用方 WARN 跳过）。
@@ -84,6 +92,39 @@ class MinioThreadObjectPurger:
                 action="线程对象清理",
                 entity="thread",
                 entity_id=thread_id,
+            ).warning()
+
+    async def purge_turn_images(self, *, user_id: str, turn_ids: list[str]) -> None:
+        """附图对象逐轮前缀删除（M4 批次 3，REQ-025——:90-118 机制复用，
+        bucket_snapshot 桶）：`turns/{user_id}/{turn_id}/` 逐前缀 list+remove；
+        best-effort 同口径（任何失败只 WARN 不阻断删除主流程）。"""
+        bucket = minio_settings.bucket_snapshot
+        try:
+            client = await asyncio.to_thread(self._client_factory)
+            for turn_id in turn_ids:
+                prefix = f"turns/{user_id}/{turn_id}/"
+                names = await asyncio.to_thread(self._list_keys, client, bucket, prefix)
+                if not names:
+                    continue
+                errors = await asyncio.to_thread(self._remove_keys, client, bucket, names)
+                for error in errors:
+                    BusinessLog(
+                        message=(
+                            "附图对象删除失败（best-effort，孤儿对象挂二期治理）："
+                            f"key={getattr(error, 'name', '?')} "
+                            f"code={getattr(error, 'code', '?')} "
+                            f"message={getattr(error, 'message', '?')}"
+                        ),
+                        action="线程对象清理",
+                        entity="thread",
+                        entity_id=turn_id,
+                    ).warning()
+        except Exception as exc:  # noqa: BLE001 —— best-effort：任何失败只 WARN 不阻断
+            BusinessLog(
+                message=f"附图对象清理失败（best-effort，孤儿对象挂二期治理）：{exc}",
+                action="线程对象清理",
+                entity="thread",
+                entity_id=turn_ids[0] if turn_ids else "-",
             ).warning()
 
     @staticmethod

@@ -22,6 +22,7 @@ import AnswerRenderer from '@/components/markdown/AnswerRenderer.vue'
 import ThinkingPanel from '@/components/markdown/ThinkingPanel.vue'
 import ImageCardRow from '@/components/answer/ImageCardRow.vue'
 import Timeline from '@/components/answer/Timeline.vue'
+import { API_BASE_URL } from '@/api/client'
 import { CONTENT_SAFETY_ERROR_CODE } from '@/constants/errors'
 import { QUESTION_CLAMP_THRESHOLD } from '@/constants/ui'
 import type { TurnState } from '@/stores/turn'
@@ -66,6 +67,21 @@ const isDegraded = computed(
 const qId = computed(() => `turn-${props.turn.turnId}-q`)
 const aId = computed(() => `turn-${props.turn.turnId}-a`)
 const headingPrefix = computed(() => props.turn.turnId.slice(0, 8))
+
+/**
+ * 回看附图缩略条数据（M4 批次 3 v1.49：2.5 attached_images 四键投影，reconcile 回填；
+ * 可选项形态——null/undefined/空数组均视为无附图整块不渲染）。
+ */
+const attachedImages = computed(() =>
+  props.turn.attachedImages !== null && props.turn.attachedImages !== undefined
+    ? props.turn.attachedImages
+    : [],
+)
+
+/** url 相对路径拼 API_BASE_URL 出口同源（api.md §2.14：直连形态 origin+完整路径；缺省同源相对路径） */
+function attachSrc(url: string): string {
+  return `${API_BASE_URL}${url}`
+}
 
 /* ---------- 长问题钳制（修复项⑤：每轮独立实例状态；锚点 qId 在外层 div，展开不影响定位） ---------- */
 const expanded = ref(false)
@@ -113,6 +129,20 @@ const qActionsVisible = ref(false)
           <UiIcon name="i-chev-d" size="sm" :class="{ flip: expanded }" />
         </button>
       </div>
+    </div>
+
+    <!-- 回看附图缩略条（M4 批次 3 REQ-025，api.md §2.5 attached_images 四键投影——本批上传
+         附图，与 ImageCardRow 的 images（A6 检索配图）语义互斥勿混淆；url 相对路径拼
+         API_BASE_URL 出口同源；img src 纯属性插值（禁 v-html 纪律），数组序=position 升序投影） -->
+    <div v-if="attachedImages.length > 0" class="attach-strip" data-testid="attached-images">
+      <img
+        v-for="img in attachedImages"
+        :key="img.image_id"
+        class="attach-strip-img"
+        :src="attachSrc(img.url)"
+        alt=""
+        loading="lazy"
+      />
     </div>
 
     <!-- 审批回看折叠条（B22 v1.40 批次 3 第三段，OQ-04：默认收起、不进导出；web 直达/shadow/
@@ -218,6 +248,20 @@ const qActionsVisible = ref(false)
   align-items: flex-start;
   gap: var(--space-2);
   margin-bottom: var(--space-6);
+}
+/* 回看附图缩略条（M4 批次 3）：tokens 面（§8.6 不自创样式）——问题气泡下方横排小图 */
+.attach-strip {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+.attach-strip-img {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  display: block;
 }
 .bubble-wrap {
   max-width: 72%;

@@ -62,7 +62,9 @@ export type ErrorCode =
   | '409007' // 已有进行中的知识库导入任务（api.md §0 v1.30，REQ-067——已批准（2026-11-22 确认点②）；pending/running 导入任务存在时重复触发 POST /kb/import/jobs；409004 记忆抽取同族语义）
   | '409008' // 轮次不在待审批态或审批裁决冲突（api.md §0 v1.37，REQ-069——B22 HITL 审批门：非 awaiting_approval 轮调用 POST /turns/{id}/approval；或同轮已按不同 choice 裁决后再提交/超时收口后的人为裁决；同 choice 重复提交为幂等 200 不产生本码；定号注：计划草案 409007 已被 kb_import_jobs 占用顺延）
   | '413001' // 文件超过大小上限
+  | '413002' // 附图超过大小上限（api.md §0 v1.49，REQ-025——附图提问单张图片解码后 > 5MB；413001 已被 KB 上传占用顺延）
   | '415001' // 不支持的文件类型
+  | '415002' // 不支持的附图类型（api.md §0 v1.49，REQ-025——data URL MIME 前缀不在 {image/png, image/jpeg, image/webp, image/gif} 白名单或与解码魔数不一致；415001 已被 KB 上传占用顺延）
   | '422001' // URL 非法
   | '500001' // 内部错误（兜底）
   | '503001' // 配置中心不可达且无缓存
@@ -257,6 +259,19 @@ export interface MemoryHitItem {
   score: number
 }
 
+/**
+ * §2.5 attached_images[] 条目（M4 批次 3 v1.49 逐字——本批上传附图的读取面投影，恰四键无
+ * position 键；服务端 get_turn_detail 按 position 升序投影，前端按数组序渲染）。
+ * url 为相对路径（api.md §2.14 GET /api/v1/turns/{turn_id}/images/{image_id}），渲染时拼
+ * API_BASE_URL 出口同源。注意与 TurnImageItem（§7.2 images 事件/A6 检索配图）区分——T15。
+ */
+export interface AttachedImage {
+  image_id: Uuid
+  url: string
+  content_type: string
+  size_bytes: number
+}
+
 /** §2.5 memory_hits（M6 起返回；无痕轮恒为空对象） */
 export interface MemoryHits {
   profile_used: boolean
@@ -267,14 +282,14 @@ export interface MemoryHits {
  * 2.1 POST /api/v1/threads —— 首问建线程并启动轮次
  * ----------------------------------------------------------- */
 
-/** §2.1/§2.4 提问请求体（v1.2 +incognito、v1.4 +on_conflict、M4 预留 images、v1.46 +hitl_scope_override/hitl_reselect_of） */
+/** §2.1/§2.4 提问请求体（v1.2 +incognito、v1.4 +on_conflict、v1.49 images 启用、v1.46 +hitl_scope_override/hitl_reselect_of） */
 export interface CreateThreadRequest {
   /** 1~2000 字符 */
   query: string
   mode: AskMode
   /** 缺省走服务端缺省（Nacos chat.default）；无用户选择时不携带（frontend-api.md §2） */
   model?: ChatModelKey
-  /** M4 预留：data URL，≤3 张（REQ-025） */
+  /** 已启用（M4 批次 3，REQ-025）：data URL（前端压缩 ≤1MB/张 后提交），≤3 张 */
   images?: string[]
   /** 无痕轮（默认 false）：该轮记忆注入/写入全停（REQ-036） */
   incognito?: boolean
@@ -441,8 +456,23 @@ export interface TurnDetail {
   /** 快速=综合回答 Markdown（≤3000 字上限、含 [n]）；深度=完整报告 Markdown */
   answer_md: string
   sources: Source[]
-  /** 自该轮 turn_events 的 images 事件 payload 重建（轮内至多一次；零行→空数组；键可省口径同 §7.2） */
+  /** 【A6 检索配图】自该轮 turn_events 的 images 事件 payload 重建（轮内至多一次；零行→空数组；键可省口径同 §7.2）——与 attached_images（本批上传附图）语义互斥勿混淆（T15） */
   images: TurnImageItem[]
+  /**
+   * 【M4 上传附图】该轮用户上传附图的读取面投影（M4 批次 3 v1.49：四键 AttachedImage[]，服务端
+   * 按 position 升序投影）——无图轮键整体省略（不置 null，沿 v1.12 images 先例）；与上方
+   * images（A6 检索配图，images 事件重建）语义互斥勿混淆（T15）。渲染：url 相对路径拼
+   * API_BASE_URL 出口同源。
+   */
+  attached_images?: AttachedImage[]
+  /**
+   * 【M4 批次 3 v1.49】图外前置转写留痕投影（自 turns.timing.vision 落库重建，api.md §2.5）：
+   * image_count=本轮转写图片数、note_chars=vision_note 字符数、ms=转写耗时。无图轮/转写失败轮
+   * 省略键（不置 null，沿 v1.12 images 先例）；转写失败经 errors[] 诊断码暴露
+   * （vision_failed/vision_disabled/vision_note_blocked，不置 degraded）；前端零渲染义务
+   * （frontend-api.md §8 v1.47 条④）。
+   */
+  vision?: { image_count: number; note_chars: number; ms: number }
   stages: StageRecord[]
   degraded: boolean
   degraded_reason: DegradedReason | null

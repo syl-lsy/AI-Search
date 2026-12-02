@@ -3162,3 +3162,54 @@ def test_main_loop_updates_branch_uses_merge_graph_update():
     assert source.count("_merge_graph_update(final_state, update)") >= 2, (
         "主循环与 regenerate 循环两处 updates 分支都应经 _merge_graph_update"
     )
+
+
+# ---- F6 前置步骤取消收尾 awaiting 扣除（复审 P1：duration_offset_ms 漏传）----
+
+
+async def test_vision_prestep_cancel_deducts_awaiting_ms(monkeypatch) -> None:
+    """F6 前置步骤取消收尾（_run_vision_prestep 取消竞态分支）_finish_canceled 必传
+    duration_offset_ms=ctx.awaiting_ms（api.md §2.5「带审批轮 duration_ms 扣除
+    awaiting 时长」，扣除口径不限 completed）：阶段 2 恢复轮（阶段 1 转写失败→
+    §4.5 F4 重转写语义 prestep 重跑）在转写窗口取消时，canceled 终态 duration
+    不得含阶段 1 等待段——同口径先例 :4126 启动前取消/:4502 流内取消/:4554 break 收尾。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    scheduler = _scheduler(bus, _FakeSessionFactory(session))
+    ctx = turn_service._RunContext(
+        turn_id=str(turn.id),
+        thread_id=str(turn.thread_id),
+        user_id=str(turn.user_id),
+        spec_payload={"vision": {"enabled": True}},  # 真装载 load_vision_config（免 mock loader）
+        awaiting_ms=120000,
+    )
+    scheduler._cancel_flags[str(turn.id)] = "user"  # F6：落库前再 pop 一次=命中
+
+    async def _spy_transcribe(**kwargs: Any) -> Any:
+        return turn_service.vision_service.VisionOutcome(
+            note="图 1：柱状图", failed=False, reason_code=None, ms=10, images=1,
+        )
+
+    async def _spy_block(note: Any, spec: Any = None) -> Any:
+        return "<external_content>转写成品块</external_content>"
+
+    captured: dict[str, Any] = {}
+
+    async def _spy_finish_canceled(turn_id: Any, thread_id: Any, **kwargs: Any) -> None:
+        captured["turn_id"] = turn_id
+        captured.update(kwargs)
+
+    monkeypatch.setattr(
+        turn_service.vision_service, "transcribe_turn_images", _spy_transcribe
+    )
+    monkeypatch.setattr(turn_service, "build_vision_note_block", _spy_block)
+    monkeypatch.setattr(scheduler, "_finish_canceled", _spy_finish_canceled)
+
+    result = await scheduler._run_vision_prestep(ctx, turn, {}, "zh")
+
+    assert result is False  # 轮已收尾（取消竞态），调用方直接 return
+    assert captured["turn_id"] == str(turn.id)
+    assert captured["reason"] == "user"
+    # 缺席=0 缺省 → 阶段 1 awaiting 等待段混入 canceled duration_ms（api.md §2.5 违约）
+    assert captured["duration_offset_ms"] == 120000

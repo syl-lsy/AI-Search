@@ -53,6 +53,7 @@ import { toast } from '@/composables/toast'
 import { useArtifactStore } from '@/stores/artifact'
 import { useThreadListStore } from '@/stores/threadList'
 import { isTerminalStatus, useTurnStore } from '@/stores/turn'
+import type { TurnState } from '@/stores/turn'
 import { isHttpUrl, isUuid } from '@/utils/guards'
 import { turnIdFromAnchor } from '@/utils/anchors'
 import type { AskMode, KbChunkDetail, KbDocument, SnapshotData, StartTurnData } from '@/types/api'
@@ -303,9 +304,14 @@ async function onLocateSources(): Promise<void> {
   panelHighlightSeq.value += 1
 }
 
-/* ---------- 编辑查询（REQ-055/A39）：预填追问框并聚焦——不提交、不改写历史轮次 ---------- */
-async function onEditQuestion(question: string): Promise<void> {
-  followQuery.value = question
+/* ---------- 编辑查询（REQ-055/A39）：预填追问框并聚焦——不提交、不改写历史轮次。
+ * M4 批次 3（规格 §5 F7/M）：预填带出既有 query 不回填原图——源轮带附图时 toast
+ * vision.reselectNoImages 提示（重发入口零附图属产品降级非缺陷） ---------- */
+async function onEditQuestion(turn: TurnState): Promise<void> {
+  if (turn.attachedImages !== null && turn.attachedImages !== undefined && turn.attachedImages.length > 0) {
+    toast(t('vision.reselectNoImages'))
+  }
+  followQuery.value = turn.question
   await nextTick()
   followCardEl.value?.focus()
 }
@@ -458,14 +464,18 @@ async function onReselectSubmitted(data: StartTurnData): Promise<void> {
 
 /* ---------- 追问（2.4；§1 AnswerView 行） ---------- */
 const followingUp = ref(false)
+/** 附图压缩 data URL（M4 批次 3 REQ-025：SearchCard v-model:images——父页面持有状态） */
+const followImages = ref<string[]>([])
 async function onFollowSubmit(): Promise<void> {
   const tid = threadId.value
   const q = followQuery.value.trim()
   if (!tid || !q || followingUp.value) return
   followingUp.value = true
   try {
-    const data = await store.followUp(tid, q, mode.value)
+    const data = await store.followUp(tid, q, mode.value, undefined, followImages.value)
     followQuery.value = ''
+    // 附图随提交清空（与 query 同语义：成功才清，失败保留可重试）
+    followImages.value = []
     turnIds.value.push(data.turn_id)
     // REQ-043 恢复途径③：发送新消息/新一轮开始 → 恢复自动跟随
     controller?.notifyNewTurn()
@@ -568,6 +578,8 @@ watch(threadId, async (tid, prev) => {
     //   notifyNewTurn 的 stickToBottom 之后执行——stick 于 DOM 尚未重挂帧读取旧
     //   scrollHeight 会落到 A 的底部，随后的 0 保证最终停在顶部）
     followQuery.value = ''
+    // 附图草稿不带入 B 线程（与追问草稿同口径；M4 批次 3）
+    followImages.value = []
     // 重选弹层随线程切换收口（A 轮的重选意图不带入 B 线程——v1.46 重选编排清理段）
     reselectTurnId.value = null
     controller?.notifyNewTurn()
@@ -616,7 +628,7 @@ onUnmounted(() => {
                 :turn="turn"
                 :compact-note="liveTurn?.turnId === turn.turnId && showCompacting"
                 @cite="onCite"
-                @edit-question="onEditQuestion"
+                @edit-question="() => onEditQuestion(turn)"
                 @rerun="() => onRerun(turn)"
                 @sources="onLocateSources"
                 @follow="onFollowChip"
@@ -665,6 +677,7 @@ onUnmounted(() => {
               ref="followCardEl"
               v-model="followQuery"
               v-model:mode="mode"
+              v-model:images="followImages"
               :streaming="canStop"
               :placeholder="canStop ? $t('answer.followDisabledHint') : $t('answer.followPlaceholder')"
               data-testid="follow-bar"
