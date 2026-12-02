@@ -433,7 +433,25 @@ SPEC_CONFIG = {
             "similar_top_k": 5,
             "answer_head_chars": 500,
         },
+        # v1.34 三子节 + v1.44 pii_gate 种子（2026-12-02 契约终检补齐——按
+        # nacos-config.md §3 memory 节 JSON 逐字，与 defaults.py SPEC_CONFIG
+        # parity；此前缺位=FORCE 重发将与契约 JSON 永久偏离）
+        "decay": {"enabled": True, "half_life_days": 30, "floor": 0.15, "archive_after_days": 180},
+        "conflict": {
+            "policy": "hybrid",
+            "ask_user_timeout_days": 7,
+            "gate_importance_min": 0.8,
+            "gate_categories": ["fact", "style"],
+        },
+        "recall": {
+            "hybrid_enabled": False,
+            "rrf_k": 60,
+            "bm25_weight": 0.5,
+            "rerank_enabled": False,
+            "over_fetch": 4,
+        },
         "ttl": {"stale_after_days_no_hit": 90, "sweep_interval_hours": 24},
+        "pii_gate": {"patterns": []},
     },
 }
 

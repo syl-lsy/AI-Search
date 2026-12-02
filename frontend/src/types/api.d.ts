@@ -1072,6 +1072,8 @@ export interface SseDoneEvent extends SseBase {
   cancel_reason?: CancelReason
   /** 仅 >0 时出现（M5；无痕轮恒不含） */
   memory_saved?: number
+  /** v1.48（M4 批次 2 D4，api.md §7.2）轮内非终态诊断聚合的 SSE 载体——形状与 §2.5 errors 同源 TurnDiagnosticItem[]（聚合计数 ≤50）；无诊断零键（不置 null，沿 v1.32 memory_pii_rejected 先例）；落 turn_events 可重放（§2.5 errors 自本载体重建）；前端零渲染义务（沿 TurnDetail.errors 同款判定） */
+  diagnostics?: TurnDiagnosticItem[]
 }
 
 /** §7.2 followups 事件（v1.7 实验默认关闭；必然晚于 done、至多一次、仅 fast+completed+answer 非空） */
