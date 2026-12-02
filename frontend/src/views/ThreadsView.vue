@@ -44,6 +44,8 @@ const turnStore = useTurnStore()
 
 const query = ref('')
 const mode = ref<AskMode>('fast')
+/** 附图压缩 data URL（M4 批次 3 REQ-025：SearchCard v-model:images——父页面持有状态） */
+const images = ref<string[]>([])
 const submitting = ref(false)
 
 const FILTERS: { key: string; value: ThreadModeSummary | null }[] = [
@@ -94,8 +96,10 @@ async function submit(q: string = query.value, m?: AskMode): Promise<void> {
   if (!text || submitting.value) return
   submitting.value = true
   try {
-    const data = await turnStore.ask(text, m ?? mode.value)
+    const data = await turnStore.ask(text, m ?? mode.value, images.value)
     query.value = ''
+    // 附图随提交清空（与 query 同语义：成功才清，失败保留可重试）
+    images.value = []
     await router.push(`/thread/${data.thread_id}`)
   } catch (e) {
     toast(normalizeError(e).message)
@@ -190,11 +194,13 @@ onBeforeUnmount(() => {
       <h1 class="page-title">{{ $t('threads.title') }}</h1>
       <p class="page-sub">{{ $t('threads.subtitle') }}</p>
 
-      <!-- 内嵌搜索框（与首页同款卡片语言，提问直达；§1：历史页内嵌搜索框不挂推荐面板） -->
+      <!-- 内嵌搜索框（与首页同款卡片语言，提问直达；§1：历史页内嵌搜索框不挂推荐面板；
+           v-model:images 附图通道 M4 批次 3 REQ-025） -->
       <div class="embed-search">
         <SearchCard
           v-model="query"
           v-model:mode="mode"
+          v-model:images="images"
           compact
           :placeholder="$t('threads.newQuestion')"
           data-testid="threads-search-card"

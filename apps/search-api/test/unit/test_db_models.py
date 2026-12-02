@@ -95,7 +95,8 @@ def test_metadata_contains_exactly_core_tables():
     """M1 五表 + M2 增量表（§1.16 turn_feedback，0010 / §1.6 snapshots、§1.9
     artifacts，0012 / §1.7 kb_documents、§1.8 kb_chunks、§1.17 kb_import_jobs，
     0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016 /
-    §1.10 eval_runs、§1.11 eval_items，0017)——不得有多余/漏登表。"""
+    §1.10 eval_runs、§1.11 eval_items，0017 / §1.22 turn_images，0018——M4 批次 3
+    附图登记表 REQ-025）——不得有多余/漏登表。"""
     assert set(Base.metadata.tables) == {
         "users",
         "threads",
@@ -112,6 +113,7 @@ def test_metadata_contains_exactly_core_tables():
         "decision_divergence_samples",
         "eval_runs",
         "eval_items",
+        "turn_images",
     }
 
 
@@ -220,6 +222,9 @@ def test_turns_columns():
         "query_type",
         "rewritten_queries",
         "answer_md",
+        # M4 批次 3（0018_m4_turn_images / §1.3 v1.29，REQ-025）：vision_note 列——
+        # 模型与迁移两侧同型（TurnRunner 前置步骤落成品块；F4 守卫判据列）
+        "vision_note",
         "chat_model_key",
         "model_name",
         "parent_turn_id",

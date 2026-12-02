@@ -47,6 +47,7 @@ import type {
   ApprovalChoice,
   ApprovalPreview,
   AskMode,
+  AttachedImage,
   CancelReason,
   CancelTurnData,
   CreateThreadRequest,
@@ -203,6 +204,14 @@ export interface TurnState {
    * 消费面 = ApprovalSheet「命中的子问题」行（query_index 对位，批次 3 第三段 AnswerView 装配）。
    */
   rewrittenQueries: string[] | null
+  /**
+   * 本轮上传附图投影（M4 批次 3 v1.49，api.md §2.5 attached_images——可省键：无图轮键整体省略
+   * 投影 null；服务端按 position 升序投影、前端按数组序渲染）。可选项形态：存量
+   * seedTurnState/makeTurn 字面量无此键时 undefined 与 null 同义（「无附图」）——消费面
+   * （TurnBlock 缩略条/reselect 提示）一律以 `?.length` 判定。唯一写入点=reconcile 对账
+   * （SSE 无对应事件）；与 images（A6 检索配图）语义互斥（T15）。
+   */
+  attachedImages?: AttachedImage[] | null
 }
 
 function seedTurnState(init: {
@@ -243,6 +252,7 @@ function seedTurnState(init: {
     approvalPreviews: null,
     awaitingMs: null,
     rewrittenQueries: null,
+    attachedImages: null,
   }
 }
 
@@ -609,8 +619,10 @@ export const useTurnStore = defineStore('turn', () => {
    * v1.46 增可选 override 参（HITL 手动重选）：显式传入才携带 hitl_scope_override/hitl_reselect_of
    * 两键——**缺省零注入（G3：不带 override 的提问/追问请求体逐字节现状）**；两键必须同携带
    * （api.md §2.4 v1.46——单独携带合法面仅 override+reselect_of 同体，服务端 400001 兜底）。
+   * M4 批次 3（v1.49 REQ-025）增可选 images 参：非空数组才携带 images 键（data URL ≤3 张，
+   * 前端已压缩 ≤1MB/张）——**缺省/空数组零注入（G3：无图轮请求体逐字节现状）**。
    */
-  function buildAskBody(query: string, mode: AskMode, override?: ReselectOverride): CreateThreadRequest {
+  function buildAskBody(query: string, mode: AskMode, override?: ReselectOverride, images?: string[]): CreateThreadRequest {
     const prefs = usePrefsStore()
     const body: CreateThreadRequest = { query, mode }
     if (prefs.model !== null) body.model = prefs.model
@@ -620,12 +632,13 @@ export const useTurnStore = defineStore('turn', () => {
       body.hitl_scope_override = override.scope
       body.hitl_reselect_of = override.reselectOf
     }
+    if (images !== undefined && images.length > 0) body.images = images
     return body
   }
 
-  async function ask(query: string, mode: AskMode): Promise<StartTurnData> {
+  async function ask(query: string, mode: AskMode, images?: string[]): Promise<StartTurnData> {
     const prefs = usePrefsStore()
-    const data = await apiPost<StartTurnData>('/api/v1/threads', buildAskBody(query, mode))
+    const data = await apiPost<StartTurnData>('/api/v1/threads', buildAskBody(query, mode, undefined, images))
     turns.value[data.turn_id] = seedTurnState({
       turnId: data.turn_id,
       threadId: data.thread_id,
@@ -639,9 +652,9 @@ export const useTurnStore = defineStore('turn', () => {
     return data
   }
 
-  async function followUp(threadId: string, query: string, mode: AskMode, override?: ReselectOverride): Promise<StartTurnData> {
+  async function followUp(threadId: string, query: string, mode: AskMode, override?: ReselectOverride, images?: string[]): Promise<StartTurnData> {
     const prefs = usePrefsStore()
-    const data = await apiPost<StartTurnData>(`/api/v1/threads/${threadId}/turns`, buildAskBody(query, mode, override))
+    const data = await apiPost<StartTurnData>(`/api/v1/threads/${threadId}/turns`, buildAskBody(query, mode, override, images))
     turns.value[data.turn_id] = seedTurnState({
       turnId: data.turn_id,
       threadId,
@@ -923,6 +936,9 @@ export const useTurnStore = defineStore('turn', () => {
     // SSE 面无对应键〔stage(rewrite,done) extra 仅 hitl 留痕〕，故唯一写入点=对账）。
     // 消费面 = ApprovalSheet「命中的子问题」行（query_index 对位）。
     turn.rewrittenQueries = detail.rewritten_queries
+    // M4 批次 3（v1.49）：attached_images 对账回填（2.5 为唯一权威源，SSE 无对应事件）——
+    // 无图轮键省略投影 null；带图轮四键数组按服务端 position 升序投影原样保留（数组序渲染）。
+    turn.attachedImages = detail.attached_images ?? null
     // lastSeq/compactSeq/thinking_md 为传输层/流式域：REST 无对应字段，一律保留
     markGenerating(turn.threadId, detail.status)
   }
@@ -1003,10 +1019,16 @@ export const useTurnStore = defineStore('turn', () => {
    *     提交）toast 服务端 message + 弹层内错误条，弹层保留可重试——本层零 toast（与 followUp
    *     既有编排分工一致：followUp 系列错误编排归调用面）。
    *   - 源轮缺位：防御性拒绝（入口只挂已渲染轮，正常流不可达——unit 锁死零 POST）。
+   *   - M4 批次 3（规格 §2-M F7 定案）：重选=独立新轮、请求结构无 images 通道携带——源轮带附图
+   *     时 toast vision.reselectNoImages 提示（重选轮零附图零 vision 路径，属产品降级非缺陷，
+   *     不回填原图不重转写）。
    */
   async function reselectWithScope(turnId: string, scope: HitlScopeOverride): Promise<StartTurnData> {
     const turn = turns.value[turnId]
     if (!turn) throw new Error(`reselectWithScope: turn ${turnId} not found`)
+    if (turn.attachedImages !== null && turn.attachedImages !== undefined && turn.attachedImages.length > 0) {
+      toast(i18n.global.t('vision.reselectNoImages'))
+    }
     return followUp(turn.threadId, turn.question, turn.mode, { scope, reselectOf: turnId })
   }
 

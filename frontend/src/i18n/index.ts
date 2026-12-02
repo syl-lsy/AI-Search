@@ -316,6 +316,15 @@ const zhCN = {
     system: '跟随系统',
     trigger: '外观设置',
   },
+  // 附图（M4 批次 3 REQ-025，frontend-api.md §5 v1.47：SearchCard 缩略条/回看渲染/重选提示六键）
+  vision: {
+    attach: '添加图片',
+    remove: '移除图片',
+    tooLarge: '图片超过 5MB 上限',
+    unsupportedType: '仅支持 PNG / JPEG / WebP / GIF 图片',
+    maxCount: '最多附带 3 张图片',
+    reselectNoImages: '重新发送的问题不携带原附图',
+  },
   common: {
     appName: 'AI Search',
     invalidThread: '线程不存在或链接无效',
@@ -649,6 +658,16 @@ const enUS: typeof zhCN = {
     dark: 'Dark',
     system: 'System',
     trigger: 'Appearance settings',
+  },
+  // Attached images (M4 batch 3 REQ-025, frontend-api.md §5 v1.47: six keys — SearchCard strip /
+  // review rendering / reselect hint)
+  vision: {
+    attach: 'Add image',
+    remove: 'Remove image',
+    tooLarge: 'Image exceeds the 5MB limit',
+    unsupportedType: 'Only PNG / JPEG / WebP / GIF images are supported',
+    maxCount: 'Up to 3 images per question',
+    reselectNoImages: 'Resent question does not carry the original attachments',
   },
   common: {
     appName: 'AI Search',

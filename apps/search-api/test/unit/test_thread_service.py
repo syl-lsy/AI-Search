@@ -539,14 +539,23 @@ async def test_get_thread_detail_unknown_thread_raises_not_found():
 
 
 class _FakePurger:
-    """对象清理假体（MinIO best-effort 前缀删除的注入缝）：记录调用面/按需抛错。"""
+    """对象清理假体（MinIO best-effort 前缀删除的注入缝）：记录调用面/按需抛错。
+
+    M4 批次 3（§2.1 清单④）：Protocol 增 `purge_turn_images` 后假体同步签名——
+    记录 (user_id, turn_ids) 调用面供删线程级联清附图对象的断言使用。"""
 
     def __init__(self, *, exc: Exception | None = None) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.turn_image_calls: list[tuple[str, list[str]]] = []
         self._exc = exc
 
     async def purge_thread_objects(self, *, user_id: str, thread_id: str) -> None:
         self.calls.append((user_id, thread_id))
+        if self._exc is not None:
+            raise self._exc
+
+    async def purge_turn_images(self, *, user_id: str, turn_ids: list[str]) -> None:
+        self.turn_image_calls.append((user_id, list(turn_ids)))
         if self._exc is not None:
             raise self._exc
 

@@ -46,6 +46,9 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     # safety_check = {query, query_lang} / safety_reply = {query_lang}）
     "common.safety_check": "common/safety_check.txt",
     "common.safety_reply": "common/safety_reply.txt",
+    # M4 批次 3（v1.55 §1，REQ-025）：附图全量保真转写（vision_service system 角色；
+    # 占位符集 {query_lang} 唯一；内容与 defaults.py PROMPTS_CONFIG 种子逐字节一致）
+    "common.vision_extract": "common/vision_extract.txt",
     "fast.followups": "fast/followups.txt",
     # deep 五键（M2 批次 1 四键骨架终稿 + 批次 4 degraded_writer 增量；占位符集按契约
     # 锁死，文案随批次 2~4 节点打磨）

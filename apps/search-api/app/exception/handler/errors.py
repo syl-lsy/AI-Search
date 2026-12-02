@@ -6,6 +6,10 @@
 """
 from fastapi.exceptions import RequestValidationError
 
+from app.exception.attachment import (
+    AttachmentTooLargeException,
+    AttachmentUnsupportedTypeException,
+)
 from app.exception.bad_request import BadRequestException
 from app.exception.config_center import ConfigCenterException
 from app.exception.conflict import (
@@ -68,6 +72,12 @@ ERROR_MAP: dict[type, tuple[str, int, str]] = {
     FileTooLargeException: ("413001", 413, "文件超过大小上限"),
     FileUnsupportedTypeException: ("415001", 415, "不支持的文件类型"),
     KbUrlInvalidException: ("422001", 422, "URL 非法"),
+    # 附图面（api.md §0 v1.49 两码，REQ-025 M4 批次 3——§2.1 :47/:49 逐字）：
+    # 413002 附图单张解码后 > 5MB / 415002 MIME 前缀越界或前缀与解码魔数不一致
+    # （413001/415001 已被 KB 上传占用不复用——定号注随码）；非法 data URL
+    # （解码失败/非字符串/超 3 张）走既有 400001 校验码域
+    AttachmentTooLargeException: ("413002", 413, "附图超过大小上限"),
+    AttachmentUnsupportedTypeException: ("415002", 415, "不支持的附图类型"),
     # KB 导入面（api.md §0 v1.30 增 / §4.7）：409007 已有进行中的知识库导入任务
     # （沿 409005 独立码先例）；500001 兜底含 FEISHU 凭据缺失（凭据只进 .env，
     # 裁决 #8——业务异常出口防裸 Exception traceback 噪音，铁律 8）

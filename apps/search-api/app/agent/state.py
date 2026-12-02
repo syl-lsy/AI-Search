@@ -68,6 +68,10 @@ class MainState(TypedDict, total=False):
     parent_sources: list[Candidate]  # REQ-017：父轮 sources URL 表（引用映射供给面——
     #                                synthesis 编入 [N+1..] 可引用来源、命中才复用）
     images: list[str]
+    # M4 批次 3（REQ-025）：附图转写**成品块**（注入链——过滤/转义/包裹——已在
+    # TurnRunner 前置步骤完成，state 值即图侧所见，节点零处理）；仅附图且转写成功
+    # 非空注入（无图轮键不存在=G3 逐字节）
+    vision_note: str
     query_lang: Literal["zh", "en"]
     # 子图产出回填（顶层 updates 同名键合并）
     answer_md: str
@@ -151,7 +155,10 @@ class FastState(TypedDict, total=False):
     parent_turn_id: str  # REQ-017：父轮上下文消费面判定键（synthesis {{history_block}}
     #                     渲染条件「recall ∨ parented」）；仅 parented fast 轮注入
     parent_sources: list[Candidate]  # REQ-017：父轮 sources URL 表（引用映射供给面）
-    images: list[str]  # M4 预留：data URL ≤3，触发 vision 模型（本批恒空）
+    images: list[str]  # M4 批次 3：附图走 vision_note 文字通道（REQ-025），本键恒空
+    # M4 批次 3（REQ-025）：附图转写**成品块**（注入链已在 TurnRunner 前置步骤完成，
+    # state 值即图侧所见，节点零处理）；仅附图且转写成功非空注入（无图轮键不存在=G3）
+    vision_note: str
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
     # rewrite 产出（light 模型结构化输出，S14/S15）
@@ -206,7 +213,10 @@ class DeepState(TypedDict, total=False):
     parent_turn_id: str  # REQ-017 声明保「输入字段同构」（parented 只挂 fast 轮——§2.4；
     #                     deep 轮结构性无父轮注入，deep 零消费）
     parent_sources: list[Candidate]  # REQ-017 声明保「输入字段同构」（deep 零消费，同上）
-    images: list[str]
+    images: list[str]  # M4 批次 3：附图走 vision_note 文字通道（REQ-025），本键恒空
+    # M4 批次 3（REQ-025）：附图转写**成品块**（deep=planner 占位符通道/writer 消息层
+    # 尾附消费——注入链已在 TurnRunner 前置步骤完成）；仅附图且转写成功非空注入
+    vision_note: str
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
     # planner 产出（强模型结构化输出，B4）

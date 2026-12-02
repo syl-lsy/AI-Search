@@ -84,9 +84,10 @@ describe('SearchCard（三处复用输入卡）', () => {
     expect(w.emitted('update:mode')?.at(-1)).toEqual(['fast'])
   })
 
-  it('附件按钮为 M4 留位（disabled 占位）', () => {
+  it('附件按钮 M4 批次 3 已启用（无 disabled 占位 + hidden file input 在位；行为面详见 search-card-attach.test.ts）', () => {
     const w = mountCard()
-    expect(w.find('.attach-btn').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-testid="attach-btn"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-testid="attach-input"]').exists()).toBe(true)
   })
 
   it('fluid prop：根元素带 fluid class（首页与推荐面板同宽 = --layout-searchcard-w，修复项④b）', () => {

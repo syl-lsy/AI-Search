@@ -58,7 +58,8 @@ class TurnCreate(ThreadCreate):
     """POST /threads/{thread_id}/turns 请求体（§2.4）：请求体同 §2.1，继承复用校验边界。
 
     追问轮同样支持 incognito（无痕态下继续追问即继续无痕，前端逐轮携带）与
-    on_conflict（并发提问天然发生在此端点）。
+    on_conflict（并发提问天然发生在此端点）；追问轮同样支持附图（images 继承，
+    api.md §2.4 v1.49「请求体同 2.1」——M4 批次 3 起 images 实装）。
     """
 
 
@@ -196,6 +197,22 @@ class TurnRegenerateResult(BaseModel):
     status: Literal["running"]
 
 
+class AttachedImage(BaseModel):
+    """附图元数据条目（api.md §2.5 v1.49 `attached_images[]`，REQ-025 M4 批次 3）。
+
+    **四键无 position**（image_id/url/content_type/size_bytes——api.md §2.5 :300 逐字）；
+    排序由 get_turn_detail 投影按 turn_images.position 升序承担，前端按数组序渲染；
+    url 为相对路径 `/api/v1/turns/{turn_id}/images/{image_id}`（§2.14，前端拼
+    baseURL 消费）。无图轮 `attached_images` 键整体省略（serializer 弹 None 键，
+    响应逐字节不变——沿 approval 键省略先例）。
+    """
+
+    image_id: str
+    url: str
+    content_type: str
+    size_bytes: int
+
+
 class TurnDetail(BaseModel):
     """轮次终态详情（§2.5）：进行中（running/queued）调用同样合法，返回已持久化部分。
 
@@ -259,12 +276,21 @@ class TurnDetail(BaseModel):
     # 同 awaiting_ms/approval）；载体=done 事件 payload 可选键 diagnostics（api.md
     # §7.2，沿 v1.32 先例）重建
     errors: list[TurnDiagnostic] | None = None
+    # §2.5 attached_images 可选数组（v1.49 增，M4 批次 3 REQ-025）：附图元数据四键
+    # 投影（无 position、按 position 升序）；无图轮键整体省略（serializer 弹 None）。
+    # 注意与 images（A6 检索配图，turn_events images 事件重建）是**两个字段**：
+    # images=答案引用的检索配图、attached_images=用户本轮上传的附图
+    attached_images: list[AttachedImage] | None = None
+    # §2.5 vision 可选键（v1.49 增——图外前置转写留痕投影）：{image_count, note_chars,
+    # ms} 三键，自 turns.timing.vision 落库重建；无图轮/转写失败轮零键（serializer
+    # 弹 None——failed_images/tokens 不进此面，usage 走 Langfuse 观测通道）
+    vision: dict[str, Any] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_awaiting_ms_optional(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if isinstance(data, dict):
-            for optional_key in ("awaiting_ms", "approval", "errors"):
+            for optional_key in ("awaiting_ms", "approval", "errors", "attached_images", "vision"):
                 if data.get(optional_key) is None:
                     data.pop(optional_key, None)
         return data

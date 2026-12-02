@@ -30,6 +30,8 @@ const listStore = useThreadListStore()
 
 const query = ref('')
 const mode = ref<AskMode>('fast')
+/** 附图压缩 data URL（M4 批次 3 REQ-025：SearchCard v-model:images——父页面持有状态） */
+const images = ref<string[]>([])
 const submitting = ref(false)
 
 /** 推荐问题 = i18n 键位 + 场景图标 + 提交模式（文案本体在 locales 词表，随语言切换） */
@@ -44,8 +46,10 @@ async function submit(q: string = query.value, m?: AskMode): Promise<void> {
   if (!text || submitting.value) return
   submitting.value = true
   try {
-    const data = await store.ask(text, m ?? mode.value)
+    const data = await store.ask(text, m ?? mode.value, images.value)
     query.value = ''
+    // 附图随提交清空（与 query 同语义：成功才清，失败保留可重试）
+    images.value = []
     // 新线程建线程成功 → 重拉线程列表（修复项①顺手修复：侧栏「最近」即时出现新线程；
     // refresh 内同时 best-effort 自愈侧栏 recent（P2-2）——fire-and-forget，失败静默——
     // 列表为辅助导航，错误不阻断提问主链路。
@@ -145,10 +149,12 @@ onUnmounted(() => {
     <div class="hero-mark"><UiIcon name="i-logo" size="lg" class="hero-logo" /></div>
     <h1 class="hero-title">{{ $t('home.title') }}</h1>
 
-    <!-- 提问输入卡（fluid = 与推荐面板同宽，修复项④b；HomeSuggestions 经 suggestions 插槽落位） -->
+    <!-- 提问输入卡（fluid = 与推荐面板同宽，修复项④b；HomeSuggestions 经 suggestions 插槽落位；
+         v-model:images 附图通道 M4 批次 3 REQ-025） -->
     <SearchCard
       v-model="query"
       v-model:mode="mode"
+      v-model:images="images"
       :placeholder="$t('home.placeholder')"
       fluid
       :suggest-open="suggestOpen"

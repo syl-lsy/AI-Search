@@ -23,7 +23,14 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.db.models import Source, Turn, TurnApproval, TurnEvent, TurnFeedback
+from app.db.models import (
+    Source,
+    Turn,
+    TurnApproval,
+    TurnEvent,
+    TurnFeedback,
+    TurnImage,
+)
 from app.dependencies import get_current_user, get_db
 from app.exception import NotFoundException, TurnNotRegenerableException, TurnTerminalException
 from app.main import app
@@ -65,6 +72,7 @@ class _FakeSession:
         images_events: list[Any] | None = None,
         feedback_rows: list[Any] | None = None,
         approval_rows: list[Any] | None = None,
+        turn_images: list[Any] | None = None,
         expect_user_id: uuid.UUID | None = None,
     ) -> None:
         self._turn = turn
@@ -72,6 +80,7 @@ class _FakeSession:
         self._images_events = images_events if images_events is not None else []
         self._feedback_rows = feedback_rows if feedback_rows is not None else []
         self._approval_rows = approval_rows if approval_rows is not None else []
+        self._turn_images = turn_images if turn_images is not None else []
         self._expect_user_id = expect_user_id
 
     async def scalars(self, stmt: Any) -> _FakeResult:
@@ -93,6 +102,11 @@ class _FakeSession:
             return _FakeResult(list(self._feedback_rows))
         if entity is TurnApproval:
             return _FakeResult(list(self._approval_rows))
+        if entity is TurnImage:
+            # M4 批次 3（§2.1 清单②——errors.py 新增 413002/415002 后 get_turn_detail
+            # 新增 turn_images 投影查询，未知实体断言面随批同步）：默认无行（无图轮
+            # attached_images 键省略）。
+            return _FakeResult(list(self._turn_images))
         raise AssertionError(f"未预期的查询实体：{entity}")
 
 

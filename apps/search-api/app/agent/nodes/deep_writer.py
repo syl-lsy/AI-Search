@@ -253,18 +253,27 @@ def _fallback_answer(query_lang: Any, sources: Any, partial: str) -> str:
     return "\n".join(lines)
 
 
-def _user_section(prompt_text: str, approval_note: Any) -> str:
+def _user_section(prompt_text: str, approval_note: Any, vision_note: Any = None) -> str:
     """B22 审批补充指令→writer 用户角色段（api.md §2.13 分期注 v1.39「deep=writer
     用户角色段」——批次 5 接线 mandate；DeepState.approval_note 注入面已在位
     turn_service :3663）。approval_note 为 R35 sanitize 后文本、note_max_chars
-    截断在 decide_approval 前置（既有面，本节点零重复校验）——以空行接在用户
-    消息尾部：现实现 prompt_text 整段即 writer 的用户角色消息
-    （chain.astream(str) 单消息形态），拼接即用户角色段注入——**零新 Nacos
-    提示词键**（deep.report_writer 模板占位符面零变更=运行态键零发布；fast
-    synthesis._user_content 同款消息层形态，synthesis.py:460 先例）。空/缺省/
-    纯空白逐字节等于 prompt_text（G3——非门轮零变化）。"""
+    截断在 decide_approval 前置（既有面，本节点零重复校验）；vision_note（M4 批次 3
+    REQ-025，state.vision_note）为 TurnRunner 前置步骤产出的**成品块**——本函数
+    只做纯字符串拼接（同步、零 async 零 IO、零过滤零转义零包裹，F8）：两者以空行
+    依次接在用户消息尾部（拼接序 prompt_text→approval_note→vision 块）。现实现
+    prompt_text 整段即 writer 的用户角色消息（chain.astream(str) 单消息形态），
+    拼接即用户角色段注入——**零新 Nacos 提示词键**（deep.report_writer 模板占位符
+    面零变更=运行态键零发布；fast synthesis._user_content 同款消息层形态，
+    synthesis.py:460 先例）。空/缺省/纯空白逐字节等于 prompt_text（G3——非门轮
+    无图轮零变化）。"""
     note = str(approval_note or "").strip()
-    return prompt_text if not note else f"{prompt_text}\n\n{note}"
+    block = str(vision_note or "")
+    out = prompt_text
+    if note:
+        out = f"{out}\n\n{note}"
+    if block:
+        out = f"{out}\n\n{block}"
+    return out
 
 
 async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
@@ -301,6 +310,8 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
             },
         ),
         state.get("approval_note") if isinstance(state, dict) else None,
+        # M4 批次 3（REQ-025）：附图转写成品块尾附（F8——纯拼接，注入链已在前置步骤）
+        state.get("vision_note") if isinstance(state, dict) else None,
     )
 
     alias = resolve_chat_alias(state, config)

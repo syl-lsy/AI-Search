@@ -173,6 +173,10 @@ def _render_prompt(state: Mapping[str, Any], max_subagents: int) -> str:
             "memory_hints": "",  # M5 记忆→规划通道；启用前恒空（memory-api.md §2）
             "history": _format_history(state.get("history")),
             "query": str(state.get("query") or ""),
+            # M4 批次 3（REQ-025）：附图转写成品块——注入链已在 TurnRunner 前置步骤
+            # 完成，state.vision_note 即成品块，此处恒传键纯取值拼接（旧模板忽略=G3
+            # 先例 deep_writer code_exec_block；空串零字节=G3 无图轮逐字节）
+            "vision_note": state.get("vision_note") or "",
         },
     )
 

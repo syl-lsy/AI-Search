@@ -40,6 +40,7 @@ from app.schemas.thread import (
 from app.schemas.turn import TurnCreate
 from app.services.base import BaseService
 from app.services.object_cleanup import MinioThreadObjectPurger, ThreadObjectPurger
+from app.services.turn_image_service import bind_turn_images
 from app.services.turn_service import ACTIVE_STATUSES, QUEUED_STATUS
 
 _TITLE_MAX_CHARS = 50  # REQ-006：title=首问前 50 字符
@@ -166,6 +167,12 @@ class ThreadService(BaseService):
         )
         self.db.add_all([thread, turn])
         await self.db.flush()
+        # M4 批次 3（REQ-025）附图消费贯通：flush 后、返回前绑定（对象先于记录；
+        # bind 只 flush 不 commit——事务边界归 get_db；payload.images 非空才调=G3）
+        if payload.images:
+            await bind_turn_images(
+                self.db, user_id=user_id, turn_id=str(turn.id), images=payload.images
+            )
         return ThreadCreateResult(
             thread_id=str(thread.id), turn_id=str(turn.id), status="pending"
         )
@@ -211,6 +218,15 @@ class ThreadService(BaseService):
         self.db.add(turn)
         await self._apply_thread_aggregates(thread, new_mode=payload.mode)
         await self.db.flush()
+        # M4 批次 3（REQ-025）附图消费贯通（create_thread_with_turn 同款——
+        # flush 后、返回前绑定；images 非空才调=G3）
+        if payload.images:
+            await bind_turn_images(
+                self.db,
+                user_id=str(thread.user_id),
+                turn_id=str(turn.id),
+                images=payload.images,
+            )
         return ThreadCreateResult(
             thread_id=str(thread.id), turn_id=str(turn.id), status="pending"
         )
@@ -353,6 +369,15 @@ class ThreadService(BaseService):
             )
 
         user_uuid = str(thread.user_id)
+        # M4 批次 3（REQ-025 用户裁决④「图片随线程保留、删线程级联清 MinIO」）：
+        # 显式级联删 turns **前** SELECT 该线程全部 turn_id（删行后 FK CASCADE 清
+        # turn_images 行、轮前缀无从拼装——id 先取）；删行后 purger 逐轮前缀
+        # `turns/{user_id}/{turn_id}/` 删除（best-effort WARN，:334 时序取舍沿既有
+        # 口径）。语句全参数绑定（select 表达式，_get_owned_thread 同款纪律）。
+        turn_id_rows = (
+            await self.db.scalars(select(Turn.id).where(Turn.thread_id == thread.id))
+        ).all()
+        turn_ids = [str(row) for row in turn_id_rows]
         await self.db.execute(delete(Turn).where(Turn.thread_id == thread.id))
         await self.db.execute(delete(Thread).where(Thread.id == thread.id))
         await self.db.flush()
@@ -362,6 +387,12 @@ class ThreadService(BaseService):
             await self._object_purger.purge_thread_objects(
                 user_id=user_uuid, thread_id=str(thread.id)
             )
+            # M4 批次 3（REQ-025）：附图对象逐轮前缀清理（非空才调；与快照清理同一
+            # best-effort WARN 边界——purge 失败删除主流程不受影响）
+            if turn_ids:
+                await self._object_purger.purge_turn_images(
+                    user_id=user_uuid, turn_ids=turn_ids
+                )
         except Exception as exc:  # noqa: BLE001 —— best-effort 边界：吞异常落 WARN
             BusinessLog(
                 message=f"线程对象清理失败（best-effort，孤儿对象挂二期治理）：{exc}",

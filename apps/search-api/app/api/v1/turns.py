@@ -36,6 +36,10 @@ from app.services.event_bus import (
     SseEvent,
 )
 from app.services.turn_feedback_service import TurnFeedbackService
+from app.services.turn_image_service import (
+    get_turn_image_owned,
+    load_object_bytes,
+)
 from app.services.turn_service import (
     ThreadScheduler,
     ensure_turn_owner,
@@ -150,6 +154,37 @@ async def approve_turn(
     response.status_code = 200 if result["idempotent"] else 202
     return ApprovalDecisionData(
         turn_id=result["turn_id"], status="running", choice=result["choice"]
+    )
+
+
+@router.get("/turns/{turn_id}/images/{image_id}")
+async def read_turn_image(
+    turn_id: str,
+    image_id: str,
+    request: Request,
+    user_id: Annotated[str, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> Response:
+    """附图原图取回（api.md §2.14 v1.49，REQ-025 M4 批次 3）。
+
+    路由层零业务逻辑：归属双校验（turn 归属 + turn_images.user_id 二次核对，
+    404001 一体不泄漏存在性）在 `turn_image_service.get_turn_image_owned`；字节
+    读取（bucket_snapshot 桶 to_thread 下放）在 `load_object_bytes`。Content-Type
+    回源存储值（写入时经魔数判定，非请求声明值）；`Cache-Control: private`
+    （用户私有内容不进共享缓存）。
+
+    **信封逃逸钉死（T1[P0] 硬性前置）**：处理器首行必须
+    `request.state.is_stream = True`（core/middleware/response.py 跳过通道；
+    api/v1/artifacts.py:55 字节端点同款先例）——否则 `/api/` 成功信封中间件对
+    字节响应体 `json.loads` 必炸 500。
+    """
+    request.state.is_stream = True
+    row = await get_turn_image_owned(db, turn_id=turn_id, image_id=image_id, user_id=user_id)
+    data = await load_object_bytes(row.object_key)
+    return Response(
+        content=data,
+        media_type=row.content_type,
+        headers={"Cache-Control": "private"},
     )
 
 

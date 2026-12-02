@@ -1,9 +1,9 @@
 """integration 层：迁移链（0001_m1_core → 0008_m1_turn_scheduler → 0009_m1_turn_followups
 → 0010_m2_turn_feedback → 0011_m2_thread_mgmt → 0012_m2_deep → 0013_m3_kb
 → 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
-→ 0017_m4_eval）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0017_m4_eval → 0018_m4_turn_images）真库验证（requires_db；跑在 .env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0017) + vector 扩展；downgrade
+链路：upgrade head → 断言核心表 + alembic_version=head(0018) + vector 扩展；downgrade
 base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
@@ -87,7 +87,7 @@ CORE_TABLES = (
 #: ——契约逻辑名占位沿 0002/0003 先例：0004_m4_eval_sandbox 为 §4 迁移表逻辑名
 #: 占位，0017 为其实建（M4 批次 2 s0 落地补链；用户裁决① model_alias
 #: varchar(64) 首建即放宽 / ② benchmark 七值枚举零 DDL））
-CHAIN_HEAD = "0017"
+CHAIN_HEAD = "0018"
 
 
 def _connect(info):
@@ -1192,4 +1192,91 @@ def test_0017_m4_eval_upgrade_downgrade_upgrade(alembic, test_db, db_truncate) -
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _table_columns(cursor, "eval_runs")[0] == ("id", "uuid", None, "NO", None)
         assert _table_columns(cursor, "eval_items")[1] == ("eval_run_id", "uuid", None, "NO", None)
+    alembic(["check"])
+
+
+# ---- 0018（M4 批次 3 附图，0018_m4_turn_images——§1.22 v1.29 REQ-025）----
+
+
+def test_0018_turn_images_upgrade_downgrade_upgrade(alembic, test_db, db_truncate) -> None:
+    """0018（data-model.md §1.22 v1.29 + §4 迁移表；规格 T3 专段）三段真库验证。
+
+    段 1：upgrade 建 turn_images 八列（id uuid4 ORM 客户端承接——DDL 无 db 端
+    DEFAULT / turn_id FK CASCADE / user_id 裸列无 FK / position smallint 零 CHECK /
+    content_type varchar(16) / ext varchar(8) / object_key text / size_bytes integer /
+    sha256 char(64)）+ uq_turn_images_turn_position UNIQUE(turn_id,position) +
+    idx_turn_images_user 普通索引 + turns.vision_note TEXT NULL 增列；
+    段 2：downgrade 0018→0017 全量可逆（drop 列 + 索引 + 表）；
+    段 3：再 upgrade head 可重复 + `alembic check` 零漂移（ORM metadata 对齐）。
+    """
+    alembic(["upgrade", "head"])
+    alembic(["downgrade", "0017"])
+
+    # ── 段 1：upgrade 0017→0018（表 + 两索引 + vision_note 增列）──
+    alembic(["upgrade", "0018"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0018",)]
+        assert "turn_images" in _public_tables(cursor)
+
+        # turn_images（§1.22 契约 SQL 原文逐列，DDL 顺序八列）
+        assert _table_columns(cursor, "turn_images") == [
+            ("id", "uuid", None, "NO", None),
+            ("turn_id", "uuid", None, "NO", None),
+            ("user_id", "uuid", None, "NO", None),
+            ("position", "smallint", None, "NO", None),
+            ("content_type", "character varying", 16, "NO", None),
+            ("ext", "character varying", 8, "NO", None),
+            ("object_key", "text", None, "NO", None),
+            ("size_bytes", "integer", None, "NO", None),
+            ("sha256", "character", 64, "NO", None),
+        ]
+
+        # 索引面恰二：UNIQUE(turn_id, position) + user 普通索引（F12：sha256 零索引）
+        ix = _indexdef(cursor, "uq_turn_images_turn_position")
+        assert "UNIQUE" in ix.upper() and "turn_id" in ix and "position" in ix
+        user_ix = _indexdef(cursor, "idx_turn_images_user")
+        assert "UNIQUE" not in user_ix.upper() and "(user_id)" in user_ix
+        cursor.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'turn_images'"
+        )
+        assert {row[0] for row in cursor.fetchall()} == {
+            "turn_images_pkey",
+            "uq_turn_images_turn_position",
+            "idx_turn_images_user",
+        }
+
+        # FK：turn_id → turns.id ON DELETE CASCADE；user_id 裸列无 FK
+        assert _fk_delete_types(cursor, "turn_images") == [("turns", "c")]
+
+        # 零 CHECK（position 0~2 应用层校验承担，0017 同规则）
+        cursor.execute(
+            "SELECT conname FROM pg_constraint "
+            "WHERE conrelid = %s::regclass AND contype = 'c'",
+            ("turn_images",),
+        )
+        assert cursor.fetchall() == []
+
+        # turns.vision_note 增列：text 可空、零默认（§1.3 v1.29）
+        vision_col = [c for c in _table_columns(cursor, "turns") if c[0] == "vision_note"]
+        assert vision_col == [("vision_note", "text", None, "YES", None)]
+
+    # ── 段 2：downgrade 0018→0017 全量可逆 ──
+    alembic(["downgrade", "0017"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0017",)]
+        assert "turn_images" not in _public_tables(cursor)
+        assert all(c[0] != "vision_note" for c in _table_columns(cursor, "turns"))
+        cursor.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND indexname IN ('uq_turn_images_turn_position', 'idx_turn_images_user')"
+        )
+        assert cursor.fetchall() == []
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移（ORM metadata 对齐）──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert _table_columns(cursor, "turn_images")[0] == ("id", "uuid", None, "NO", None)
     alembic(["check"])

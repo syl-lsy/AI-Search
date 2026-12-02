@@ -29,6 +29,7 @@ from app.schemas.thread import (
 from app.schemas.turn import (
     ApprovalDecisionData,
     ApprovalDecisionRequest,
+    AttachedImage,
     ImageBrief,
     MemoryHits,
     SourceBrief,
@@ -43,6 +44,7 @@ from app.schemas.turn import (
 
 __all__ = [
     "ApprovalDecisionData",
+    "AttachedImage",
     "ApprovalDecisionRequest",
     "FeedbackRequest",
     "FeedbackResponse",
