@@ -96,7 +96,8 @@ def test_metadata_contains_exactly_core_tables():
     artifacts，0012 / §1.7 kb_documents、§1.8 kb_chunks、§1.17 kb_import_jobs，
     0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016 /
     §1.10 eval_runs、§1.11 eval_items，0017 / §1.22 turn_images，0018——M4 批次 3
-    附图登记表 REQ-025）——不得有多余/漏登表。"""
+    附图登记表 REQ-025 / memory-data-model.md §4.1~4.4 记忆辅助四表，0019——M5
+    批次 1 MB1）——不得有多余/漏登表。"""
     assert set(Base.metadata.tables) == {
         "users",
         "threads",
@@ -114,6 +115,10 @@ def test_metadata_contains_exactly_core_tables():
         "eval_runs",
         "eval_items",
         "turn_images",
+        "user_memory_settings",
+        "memory_extraction_jobs",
+        "memory_events",
+        "memory_archive",
     }
 
 
@@ -235,6 +240,8 @@ def test_turns_columns():
         "degraded_reason",
         "cancel_reason",
         "followups",
+        # M5 批次 1（0019_m5_memory / §5 v1.2，REQ-036）：incognito 列——无痕轮标志
+        "incognito",
         "started_at",
         "finished_at",
         "duration_ms",
@@ -330,10 +337,11 @@ def test_turns_columns():
 
 
 def test_turns_excludes_later_migration_columns():
-    """0005/0006 的增列不得提前出现（防 autogenerate 过度生成）；cancel_reason 已随
-    0008（REQ-042）、followups 已随 0009（REQ-046）落地，不再属护栏清单。"""
+    """0006 的增列不得提前出现（防 autogenerate 过度生成）；cancel_reason 已随
+    0008（REQ-042）、followups 已随 0009（REQ-046）、incognito 已随 0019（M5/MB1
+    REQ-036）落地，不再属护栏清单（memory_hits 留 0020 族）。"""
     turns = _table("turns")
-    for name in ("incognito", "memory_hits"):
+    for name in ("memory_hits",):
         assert name not in turns.columns, f"{name} 属后续迁移增列，不应提前包含"
 
     # 0009（REQ-046）：followups jsonb nullable 无默认无索引（§1.3 followups 行）
@@ -343,6 +351,13 @@ def test_turns_excludes_later_migration_columns():
     assert not any(
         "followups" in [str(c) for c in index.columns] for index in turns.indexes
     )
+
+    # 0019（M5/MB1）：incognito boolean NOT NULL DEFAULT false（§5 v1.2，REQ-036）
+    incognito = _col(turns, "incognito")
+    assert isinstance(incognito.type, Boolean)
+    assert incognito.nullable is False
+    assert incognito.server_default is not None
+    assert "false" in str(incognito.server_default.arg)
 
 
 def test_turns_indexes():
@@ -1243,3 +1258,128 @@ def test_eval_uuid_pk_client_default_is_v4():
     """评测两表主键亦为应用侧 uuid4（「无列默认：ORM 客户端 uuid4」§1.10 注）。"""
     for table_name in ("eval_runs", "eval_items"):
         _assert_uuid_pk(_table(table_name).columns["id"], client_default_uuid4=True)
+
+
+# ---- memory-data-model.md §4.1~§4.4 记忆辅助四表（0019_m5_memory，M5 批次 1 MB1）----
+
+
+def test_memory_settings_columns():
+    """user_memory_settings（§4.1）：users 1:1 + 三开关缺省值（含 profile_enabled）。"""
+    settings = _table("user_memory_settings")
+    pk = list(settings.primary_key.columns)
+    assert [c.name for c in pk] == ["user_id"]
+    fk = _fk(settings, "user_id")
+    assert fk.target_fullname == "users.id"
+    for name, default in (
+        ("memory_enabled", "true"),
+        ("implicit_learning_enabled", "true"),
+        ("profile_enabled", "false"),
+    ):
+        col = _col(settings, name)
+        assert isinstance(col.type, Boolean)
+        assert col.nullable is False
+        assert col.server_default is not None and default in str(col.server_default.arg)
+    _assert_tz_now(_col(settings, "updated_at"))
+    assert len(settings.indexes) == 0
+
+
+def test_memory_extraction_jobs_columns_and_indexes():
+    """memory_extraction_jobs（§4.2）：P0 建表 P0 无写入；candidates jsonb（落库=
+    过 PII 门后形态，原文不落库）；三索引含部分唯一索引。"""
+    jobs = _table("memory_extraction_jobs")
+    _assert_uuid_pk(jobs.columns["id"], client_default_uuid4=True)
+    fk = _fk(jobs, "thread_id")
+    assert fk.target_fullname == "threads.id"
+    trigger = _col(jobs, "trigger_type")
+    assert isinstance(trigger.type, String) and trigger.type.length == 16
+    status = _col(jobs, "status")
+    assert isinstance(status.type, String) and status.type.length == 12
+    assert status.server_default is not None and "pending" in str(status.server_default.arg)
+    for name, default in (("input_turn_ids", "'[]'"), ("applied", "'[]'"), ("usage", "'{}'")):
+        col = _col(jobs, name)
+        assert isinstance(col.type, JSONB) and col.nullable is False
+        _assert_server_default(col, default)
+    candidates = _col(jobs, "candidates")
+    assert isinstance(candidates.type, JSONB) and candidates.nullable is True
+    assert _col(jobs, "error").nullable is True
+    for name in ("started_at", "finished_at"):
+        col = _col(jobs, name)
+        assert isinstance(col.type, DateTime) and col.type.timezone is True
+        assert col.nullable is True and col.server_default is None
+    _assert_tz_now(_col(jobs, "created_at"))
+
+    idx_user_created = _index(jobs, "idx_mem_jobs_user_created")
+    assert idx_user_created.unique is False
+    idx_thread = _index(jobs, "idx_mem_jobs_thread")
+    assert idx_thread.unique is False
+    uq_active = _index(jobs, "uq_mem_jobs_thread_active")
+    assert uq_active.unique is True
+    assert len(jobs.indexes) == 3
+
+
+def test_memory_events_columns_and_indexes():
+    """memory_events（§4.3）：identity PK + before/after jsonb + 三索引（零 CHECK）。"""
+    events = _table("memory_events")
+    id_col = events.columns["id"]
+    assert isinstance(id_col.type, BigInteger)
+    assert id_col.identity is not None and id_col.identity.always is True
+    for name in ("user_id", "memory_key", "op", "actor"):
+        assert events.columns[name].nullable is False
+    assert isinstance(events.columns["op"].type, String)
+    assert events.columns["op"].type.length == 12
+    assert events.columns["actor"].type.length == 12
+    for name in ("before", "after"):  # 非保留关键字（ORM 加引号兜底，取契约原名）
+        assert isinstance(events.columns[name].type, JSONB)
+        assert events.columns[name].nullable is True
+    assert isinstance(events.columns["reason"].type, Text)
+    fk = _fk(events, "job_id")
+    assert fk.target_fullname == "memory_extraction_jobs.id"
+    assert fk.ondelete == "SET NULL"
+    for name in ("thread_id", "turn_id"):
+        assert events.columns[name].nullable is True
+    _assert_tz_now(_col(events, "created_at"))
+    for name in ("idx_mem_events_user_time", "idx_mem_events_key", "idx_mem_events_job"):
+        _index(events, name)
+    assert len(events.indexes) == 3
+
+
+def test_memory_archive_columns_and_indexes():
+    """memory_archive（§4.4）：memory_key PK（原 store key）+ 无向量列 + 一索引。"""
+    archive = _table("memory_archive")
+    assert [c.name for c in archive.primary_key.columns] == ["memory_key"]
+    assert isinstance(_col(archive, "value").type, JSONB)
+    assert _col(archive, "value").nullable is False
+    for name in ("created_at", "updated_at"):  # 原 store item 时间列快照（无服务端默认）
+        col = _col(archive, name)
+        assert isinstance(col.type, DateTime) and col.type.timezone is True
+        assert col.nullable is False and col.server_default is None
+    assert _col(archive, "last_accessed_at").nullable is True
+    _assert_tz_now(_col(archive, "archived_at"))
+    ix = _index(archive, "idx_mem_arch_user")
+    assert ix.unique is False
+    assert len(archive.indexes) == 1
+    # 无向量列（归档条目不参与语义检索，§4.4 逐字）
+    vector_columns = [
+        c.name for c in archive.columns if "Vector" in type(c.type).__name__
+    ]
+    assert vector_columns == []
+
+
+def test_memory_tables_have_no_check_constraints():
+    """记忆四表零 CHECK（§4 迁移规则：enum 一律 varchar，校验在 schema/service 层）。"""
+    for name in (
+        "user_memory_settings",
+        "memory_extraction_jobs",
+        "memory_events",
+        "memory_archive",
+    ):
+        checks = [
+            c for c in _table(name).constraints if isinstance(c, CheckConstraint)
+        ]
+        assert checks == [], f"{name} 不应有 CHECK 约束（enum 一律 varchar）"
+
+
+def test_memory_store_entries_have_no_orm():
+    """store 记忆条目不建 ORM（ADR-M2）：Base.metadata 无 LangGraph 域表。"""
+    for name in ("memories", "store", "store_vectors", "checkpoints"):
+        assert name not in Base.metadata.tables, f"{name} 属 LangGraph 域，不得建 ORM"

@@ -31,6 +31,22 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _include_public_only(
+    name: str | None, type_: str, parent_names: dict[str, str | None]
+) -> bool:
+    """autogenerate/check 对象过滤：只纳管默认 schema 与 public（ADR-M1 规则 1）。
+
+    langgraph schema 的库自建表（checkpoints/store/store_vectors，应用启动钩子经
+    AsyncPostgresStore.setup() 幂等创建）不归 Alembic 管——不过滤则 autogenerate
+    会误捕获 langgraph schema 的库表产生噪音迁移。schema 级条目按名字过滤（恒真
+    分支 None=默认 schema）；表/列/索引等对象按其所属 schema 过滤。契约锚点：
+    memory-data-model.md §1 ADR-M1 规则 1（include_name 显式限定只纳管 public）。
+    """
+    if type_ == "schema":
+        return name in (None, "public")
+    return parent_names.get("schema_name") in (None, "public")
+
+
 def _database_url() -> URL:
     """与 db/session.py 同口径组装连接串（改池化/驱动时两处一起动）。
 
@@ -60,6 +76,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        include_name=_include_public_only,
     )
 
     with context.begin_transaction():
@@ -67,7 +84,11 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_name=_include_public_only,
+    )
 
     with context.begin_transaction():
         context.run_migrations()

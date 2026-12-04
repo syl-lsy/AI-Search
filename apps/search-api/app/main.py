@@ -10,7 +10,7 @@ from starlette.exceptions import HTTPException
 
 from app.agent.tools.registry import get_tools_registry, start_tools_registry
 from app.api import webhooks
-from app.api.v1 import artifacts, kb, models, sources, threads, turns
+from app.api.v1 import artifacts, kb, memory, models, sources, threads, turns
 from app.api.v1.health import router as health_router
 from app.config_center import start_asset_center
 from app.core.config import common_settings, nacos_settings
@@ -18,6 +18,7 @@ from app.core.logger import CronLog, setup_logging
 from app.core.middleware import register_middleware
 from app.core.openapi import setup_openapi
 from app.crons import CRON_TASKS, CronTask
+from app.db.langgraph_store import close_checkpointer, get_memory_store_runtime
 from app.db.models import KbDocument, KbImportJob, Turn
 from app.db.session import get_session_factory
 from app.exception import BusinessException
@@ -178,6 +179,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
       scheduler，四策略调度 + TurnRunner；无常驻任务、停机零收口）；
     - seq 种入（seed_seq_from_db）：按 turn_events 库内 max(seq) per thread 种入
       EventBus 计数器——不种入则新轮 seq 与持久化历史撞 uq(thread_id, seq)；
+    - langgraph store setup（M5/MB1，memory-data-model.md §8 v1.6 钉注）：psycopg
+      建连（装配四参数钉版——autocommit/prepare_threshold=0/dict_row/options 双值
+      search_path=langgraph,public）+ AsyncPostgresStore 构造（index={dims:1024
+      同源 KB_EMBEDDING_DIM, embed=LiteLLM text-embedding-v4, fields:["text"]}）+
+      `await store.setup()` 幂等 provisioning（无 asetup——3.2.1 真实 API 形态）。
+      失败不静默：原样上抛拒启动（schema provisioning 失败=部署级失败，与 alembic
+      同级；幂等可重入，重启即补做）。checkpointer 装配在 dependencies（懒加载
+      单例）——挂图=批次 2a（G3：TurnRunner/图节点零触碰）；
     - 孤儿轮清理：running/queued 置 failed（error=进程重启），见 _cleanup_orphan_turns；
       失败记日志不阻塞启动（恢复型 best-effort，幂等可重入、下次重启补做）；
     - KB 队列重入队 + 入库 worker 接线（M3/B16 seam + B17 消费端，data-model.md
@@ -210,6 +219,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             start_tools_registry()  # 进程级工具注册表（熔断状态/连接缓存，B3 web_search）
             start_thread_scheduler()
             await seed_seq_from_db()
+
+            # langgraph store setup（M5/MB1，契约 §8：幂等 provisioning，失败上抛
+            # 拒启动——见 docstring 启动序段；store 实例经 dependencies.get_store 出口）
+            await get_memory_store_runtime().start()
 
             try:
                 cleaned = await _cleanup_orphan_turns()
@@ -279,6 +292,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 await asyncio.gather(*cron_handles, return_exceptions=True)
                 await get_kb_pipeline().stop()
                 await get_import_worker().stop()
+                await get_memory_store_runtime().stop()  # store psycopg 连接收口
+                await close_checkpointer()  # 本批未挂图时为幂等 no-op
         finally:
             await bus.close()
     finally:
@@ -337,6 +352,9 @@ app.include_router(models.router)
 app.include_router(artifacts.router)
 app.include_router(sources.router)
 app.include_router(kb.router)
+
+# 记忆域（memory-api.md §4，M5/MB1 起）：settings 双端点先行（P0 其余随 MB3）
+app.include_router(memory.router)
 
 # Langfuse webhooks（langfuse-webhooks.md v1.0，M4 批次 2 s4 实装）：非 /api/v1
 # 前缀（/api/webhooks/* 命中 /api/ 成功信封包装前缀，core/middleware/response.py

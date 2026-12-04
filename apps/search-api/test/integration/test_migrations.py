@@ -63,7 +63,8 @@ pytestmark = pytest.mark.requires_db
 
 #: 测试库应有的 public 表全集（M1 五表 + §1.16 turn_feedback + §1.6/§1.9 M2 deep 底座
 #: + §1.7/§1.8/§1.17 M3 KB 底座 + §1.20 turn_approvals B22 + §1.21
-#: decision_divergence_samples + §1.10/§1.11 eval_runs/eval_items M4 评测底座）
+#: decision_divergence_samples + §1.10/§1.11 eval_runs/eval_items M4 评测底座
+#: + §4.1~4.4 记忆辅助四表 memory-data-model.md v1.6，0019_m5_memory 落地）
 CORE_TABLES = (
     "users",
     "threads",
@@ -80,25 +81,19 @@ CORE_TABLES = (
     "decision_divergence_samples",
     "eval_runs",
     "eval_items",
+    "user_memory_settings",
+    "memory_extraction_jobs",
+    "memory_events",
+    "memory_archive",
 )
 
-<<<<<<< HEAD
-#: 链尾 revision（data-model.md §4 迁移表：0014 b22_hitl_gate → 0015 b22_turn_query_type
-#: ——B22 前置③向量腿落痕批落地，v1.24；契约逻辑名占位沿 0002/0003 先例）
-CHAIN_HEAD = "0015"
-=======
 #: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate →
-<<<<<<< HEAD
-#: 0015 b22_turn_query_type → 0016 decision_divergence_samples——契约逻辑名占位沿
-#: 0002/0003 先例，分歧样本单批工单落地补链）
-CHAIN_HEAD = "0016"
->>>>>>> feature/sandbox
-=======
 #: 0015 b22_turn_query_type → 0016 decision_divergence_samples → 0017 m4_eval
-#: ——契约逻辑名占位沿 0002/0003 先例：0004_m4_eval_sandbox 为 §4 迁移表逻辑名
-#: 占位，0017 为其实建（M4 批次 2 s0 落地补链；用户裁决① model_alias
-#: varchar(64) 首建即放宽 / ② benchmark 七值枚举零 DDL））
-CHAIN_HEAD = "0018"
+#: → 0018 m4_turn_images → 0019 m5_memory——契约逻辑名占位沿 0002/0003 先例：
+#: 0005_m5_memory 为 memory-data-model.md §8 迁移表逻辑名占位，0019 为其实建
+#: （M5 批次 1 MB1 落地补链；实施前 make db-current 核实链头，契约 §8 注；
+#: 0004_m4_eval_sandbox 为 §4 迁移表逻辑名占位，0017 为其实建——M4 批次 2 s0））
+CHAIN_HEAD = "0019"
 
 
 def _connect(info):

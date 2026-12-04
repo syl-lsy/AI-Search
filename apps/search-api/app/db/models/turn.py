@@ -1,15 +1,18 @@
-"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009/0015 增补）。
+"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009/0015/0019 增补）。
 
-0005/0006 的增列（incognito/memory_hits）随对应迁移落地，本文件不得提前包含（护栏
-见 test_db_models.py）；cancel_reason 已随 0008（REQ-042）、followups 已随 0009
-（REQ-046）、query_type 已随 0015（B22 落痕，v1.24）落地。status/枚举列一律 varchar
-无 CHECK（§4 规则：避开 PG enum 变更痛苦；取值校验在 schema 层与 service 层）。
+0019 的增列 incognito（REQ-036 无痕轮标志，memory-data-model.md §5 v1.2 并入
+0019_m5_memory 落地）；0006 的增列 memory_hits 随对应迁移（0020 族）落地，本文件
+不得提前包含（护栏见 test_db_models.py）；cancel_reason 已随 0008（REQ-042）、
+followups 已随 0009（REQ-046）、query_type 已随 0015（B22 落痕，v1.24）落地。
+status/枚举列一律 varchar 无 CHECK（§4 规则：避开 PG enum 变更痛苦；取值校验在
+schema 层与 service 层）。
 """
 import uuid
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -77,6 +80,10 @@ class Turn(Base):
     # 后续提问建议 string[]（0009（REQ-046）/§1.3）：TurnRunner 图外钩子在 done 后异步
     # 回填（ADR-011）；nullable 无默认无索引——未生成/失败/超时放弃轮恒 null
     followups: Mapped[list[Any] | None] = mapped_column(JSONB)
+    # 无痕轮标志（0019_m5_memory / memory-data-model.md §5 v1.2，REQ-036）：轮次创建
+    # 时随请求持久化——记忆注入/显式写入全停、抽取输入排除的唯一门控依据（ADR-M4，
+    # 门控矩阵 memory-api.md §0a）。消费面：TurnRunner 门控（MB2）、抽取输入过滤（MB4）。
+    incognito: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_ms: Mapped[int | None] = mapped_column(Integer)  # 提交→done

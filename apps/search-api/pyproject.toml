@@ -76,6 +76,22 @@ dependencies = [
     #    lock 后核对未被抬版）。
     "elasticsearch[async]==8.4.1",
     "opensandbox==1.1.1",
+    # ── M5 批次 1（MB1 记忆基建）：langgraph schema 自建表域（ADR-M1）——
+    #    AsyncPostgresStore（长期记忆 store + pgvector 语义检索）与 AsyncPostgresSaver
+    #    （checkpointer 短期记忆，批次 2a 挂图）的唯一依赖。== 锁定（批次 0 探针
+    #    dwfrun-8d40457f 钉版建议采纳：3.2.1 真实 API 形态 = await setup() 无 asetup /
+    #    构造参数 index={dims,embed,fields} / conninfo options 双值 search_path /
+    #    checkpoint_ns 必含 / setup 两遍幂等——memory-data-model.md §8 v1.6 钉注）；
+    #    升级前先跑批次 0 探针脚本复验（库自管 checkpoint_migrations 版本迁移，
+    #    ADR-M1 规则 2）。传递依赖 psycopg>=3.2.0 / psycopg-pool>=3.2.0 / orjson /
+    #    langgraph-checkpoint>=4.3.0（现解析 4.3.1 满足零抬版）。
+    "langgraph-checkpoint-postgres==3.2.1",
+    # psycopg 3（langgraph-checkpoint-postgres 官方文档要求形态 psycopg[binary,pool]）：
+    # 应用侧显式建连（dependencies 双单例装配四参数——autocommit=True /
+    # prepare_threshold=0 / row_factory=dict_row / options="-c search_path=langgraph,
+    # public" 双值），== 锁定（值 = 2026-12-04 uv.lock 解析定版；与 dev 组
+    # psycopg2-binary 管理面驱动并存不冲突——库名不同、用途分离）。
+    "psycopg[binary,pool]==3.3.9",
 ]
 
 [build-system]

@@ -252,13 +252,15 @@ def _patch_lifespan_infra(
     asset_exc: Exception | None = None,
     bus_exc: Exception | None = None,
     pipeline_exc: Exception | None = None,
+    memory_store_exc: Exception | None = None,
 ) -> list[str]:
     """patch main 命名空间的 B2 接线与 KB 入库 worker 缝并按调用序记录（启动/关停
     顺序断言的数据面）。
 
     返回 events 记录：asset_center:start / event_bus:start / thread_scheduler:start /
-    seed_seq / kb_pipeline:start / bus:close / center:close；关停逆序（cron 取消 →
-    kb_pipeline:stop → bus:close → center:close）由 cron 假体向同一列表追加
+    seed_seq / memory_store:start / kb_pipeline:start / bus:close / center:close；关停
+    逆序（cron 取消 → kb_pipeline:stop → import_worker:stop → memory_store:stop →
+    checkpointer:close → bus:close → center:close）由 cron 假体向同一列表追加
     "cron:cancelled" 佐证。pipeline_exc 模拟 KB worker 启动失败（best-effort 口径）。
     """
     log = events if events is not None else []
@@ -270,6 +272,23 @@ def _patch_lifespan_infra(
     class _FakeBus:
         async def close(self) -> None:
             log.append("bus:close")
+
+    class _FakeMemoryRuntime:
+        """langgraph store 运行时假体（M5/MB1 启动钩子缝——失败语义专用参数）。"""
+
+        async def start(self) -> None:
+            if memory_store_exc is not None:
+                raise memory_store_exc
+            log.append("memory_store:start")
+
+        async def stop(self) -> None:
+            log.append("memory_store:stop")
+
+    def _get_memory_runtime() -> _FakeMemoryRuntime:
+        return _FakeMemoryRuntime()
+
+    async def _close_checkpointer() -> None:
+        log.append("checkpointer:close")
 
     class _FakePipeline:
         """KB 入库 worker 缝假体（start/stop 记录；worker_count 语义由专用测试自建）。"""
@@ -332,6 +351,8 @@ def _patch_lifespan_infra(
     monkeypatch.setattr(main, "start_event_bus", _start_event_bus)
     monkeypatch.setattr(main, "start_thread_scheduler", _start_thread_scheduler)
     monkeypatch.setattr(main, "seed_seq_from_db", _seed_seq_from_db)
+    monkeypatch.setattr(main, "get_memory_store_runtime", _get_memory_runtime)
+    monkeypatch.setattr(main, "close_checkpointer", _close_checkpointer)
     monkeypatch.setattr(main, "get_kb_pipeline", _get_kb_pipeline)
     monkeypatch.setattr(main, "get_import_worker", _get_import_worker)
     return log
@@ -368,6 +389,7 @@ async def test_lifespan_runs_orphan_cleanup_before_yield_and_silences_uvicorn(
             "event_bus:start",
             "thread_scheduler:start",
             "seed_seq",
+            "memory_store:start",
             "cleanup",
             "kb_requeue",
             "kb_pipeline:start",
@@ -405,12 +427,16 @@ async def test_lifespan_survives_orphan_cleanup_failure(
         "event_bus:start",
         "thread_scheduler:start",
         "seed_seq",
+        "memory_store:start",
         "kb_requeue",  # 后续钩子不被前面失败级联跳过
         "kb_pipeline:start",
         "import_worker:start",
-        # 上下文退出后的关停逆序（cron 空 → 双 worker.stop → bus/center close）
+        # 上下文退出后的关停逆序（cron 空 → 双 worker.stop → store/checkpointer 收口
+        # → bus/center close）
         "kb_pipeline:stop",
         "import_worker:stop",
+        "memory_store:stop",
+        "checkpointer:close",
         "bus:close",
         "center:close",
     ]
@@ -431,6 +457,24 @@ async def test_lifespan_survives_kb_requeue_failure(monkeypatch: pytest.MonkeyPa
     async with asyncio.timeout(5):
         async with main.app.router.lifespan_context(main.app):
             pass  # 能进上下文即启动未被钩子失败阻断
+
+
+async def test_lifespan_memory_store_setup_failure_rejects_startup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """langgraph store setup 失败=拒启动（M5/MB1：schema provisioning 失败属部署级
+    失败，与 alembic 同级——失败不静默，原样上抛；幂等可重入，重启即补做）。"""
+
+    monkeypatch.setattr(main, "_cleanup_orphan_turns", _noop_cleanup)
+    monkeypatch.setattr(main, "_requeue_kb_work", _noop_kb_requeue)
+    monkeypatch.setattr(main, "CRON_TASKS", [])
+    _patch_lifespan_infra(
+        monkeypatch, memory_store_exc=RuntimeError("provisioning failed")
+    )
+
+    with pytest.raises(RuntimeError, match="provisioning failed"):
+        async with main.app.router.lifespan_context(main.app):
+            pass  # 未进入上下文即被拒启动
 
 
 async def test_lifespan_starts_kb_pipeline_workers_and_stops_on_shutdown(
@@ -497,15 +541,19 @@ async def test_lifespan_survives_kb_pipeline_start_failure(
         async with main.app.router.lifespan_context(main.app):
             assert "kb_pipeline:start" not in events  # start 失败零记录
     # 停机段对半建实例安全收口（stop 先于 bus/center close）——导入 worker 独立
-    # try 块，不受 KB 入库 worker 失败级联（各自 best-effort）
+    # try 块，不受 KB 入库 worker 失败级联（各自 best-effort）；store/checkpointer
+    # 收口随后（M5/MB1 关停序）
     assert events == [
         "asset_center:start",
         "event_bus:start",
         "thread_scheduler:start",
         "seed_seq",
+        "memory_store:start",
         "import_worker:start",
         "kb_pipeline:stop",
         "import_worker:stop",
+        "memory_store:stop",
+        "checkpointer:close",
         "bus:close",
         "center:close",
     ]
@@ -517,9 +565,11 @@ async def test_lifespan_survives_kb_pipeline_start_failure(
 async def test_lifespan_wires_infra_in_order_and_teardown_reverses(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """启动序：资产中心 → EventBus → ThreadScheduler → seed_seq → 孤儿轮清理 →
-    KB 重入队 → KB 入库 worker 启动（yield 前）；关停逆序：KB worker.stop →
-    EventBus.close → 资产中心.close（ThreadScheduler 无常驻任务零收口）。"""
+    """启动序：资产中心 → EventBus → ThreadScheduler → seed_seq → langgraph store
+    setup（M5/MB1）→ 孤儿轮清理 → KB 重入队 → KB 入库 worker 启动（yield 前）；
+    关停逆序：KB worker.stop → import_worker.stop → memory_store.stop →
+    checkpointer.close → EventBus.close → 资产中心.close（ThreadScheduler 无常驻
+    任务零收口）。"""
     events: list[str] = []
     _patch_lifespan_infra(monkeypatch, events=events)
     monkeypatch.setattr(main, "_cleanup_orphan_turns", _noop_cleanup)
@@ -538,6 +588,7 @@ async def test_lifespan_wires_infra_in_order_and_teardown_reverses(
                 "event_bus:start",
                 "thread_scheduler:start",
                 "seed_seq",
+                "memory_store:start",
                 "kb_requeue",
                 "kb_pipeline:start",
                 "import_worker:start",
@@ -547,11 +598,14 @@ async def test_lifespan_wires_infra_in_order_and_teardown_reverses(
         "event_bus:start",
         "thread_scheduler:start",
         "seed_seq",
+        "memory_store:start",
         "kb_requeue",
         "kb_pipeline:start",
         "import_worker:start",
         "kb_pipeline:stop",
         "import_worker:stop",
+        "memory_store:stop",
+        "checkpointer:close",
         "bus:close",
         "center:close",
     ]
@@ -588,10 +642,12 @@ async def test_lifespan_shutdown_order_cron_before_bus_before_center(
     async with asyncio.timeout(5):
         async with main.app.router.lifespan_context(main.app):
             await asyncio.wait_for(started.wait(), timeout=2)
-    assert events[-5:] == [
+    assert events[-7:] == [
         "cron:cancelled",
         "kb_pipeline:stop",
         "import_worker:stop",
+        "memory_store:stop",
+        "checkpointer:close",
         "bus:close",
         "center:close",
     ]

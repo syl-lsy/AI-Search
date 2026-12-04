@@ -3320,7 +3320,9 @@ class ThreadScheduler:
                 graph="turn_runner",
             ).warning()
 
-    async def _finish_completed(self, ctx: _RunContext, final_state: dict[str, Any]) -> None:
+    async def _finish_completed(
+        self, ctx: _RunContext, final_state: dict[str, Any], query_type: str | None = None
+    ) -> None:
         answer_md = final_state.get("answer_md")
         # deep 熔断降级分流（M2 批次 1，api.md §7.2 degraded_reason 枚举）：deep 成功
         # 收束读 DeepState.degraded_reason——guards 触发（timeout|budget）→

@@ -29,6 +29,7 @@ from app.exception.kb import (
     KbImportJobActiveException,
     KbUrlInvalidException,
 )
+from app.exception.memory import MemoryDisabledException
 from app.exception.not_found import NotFoundException
 from app.exception.snapshot import SnapshotNotFoundException
 from app.exception.webhook import BenchmarkRunConflictException, WebhookUnauthorizedException
@@ -82,6 +83,10 @@ ERROR_MAP: dict[type, tuple[str, int, str]] = {
     # （沿 409005 独立码先例）；500001 兜底含 FEISHU 凭据缺失（凭据只进 .env，
     # 裁决 #8——业务异常出口防裸 Exception traceback 噪音，铁律 8）
     KbImportJobActiveException: ("409007", 409, "已有进行中的知识库导入任务"),
+    # 记忆域（memory-api.md §5.3 错误码增量，M5 批次 1 MB1 注册）：403001=
+    # memory_enabled=false 的写入面确定性拒绝；v1.6 起同码覆盖「画像功能未开启」
+    # （profile_enabled=false，api.md v1.32）——409004（抽取任务冲突）随 MB4 注册
+    MemoryDisabledException: ("403001", 403, "记忆功能已关闭"),
     FeishuNotConfiguredException: ("500001", 500, "内部错误"),
     Exception: ("500001", 500, "服务器内部错误"),
 }

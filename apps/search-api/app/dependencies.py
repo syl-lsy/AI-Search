@@ -16,23 +16,34 @@
   GET /models 切换器共用同源快照）。
 - get_current_user：MVP 默认用户（REQ-011：user_id 隐式——服务端从请求上下文取，
   请求体不含 user_id；与启动幂等 seed 同源，api.md「user_id」行）。
+- get_store：langgraph store 单例出口（M5/MB1，ADR-M2——长期记忆唯一存储的依赖
+  出口；lifespan 钩子 start 后可用，未启动 fail-fast RuntimeError）；store 本体
+  装配见 app/db/langgraph_store.py（ADR-M1 schema 域）。
+- get_checkpointer：checkpointer 懒加载单例出口（M5/MB1 只装配不挂图——两图编译
+  注入=批次 2a，G3 红线；AsyncPostgresSaver.setup() 亦随 2a 挂图时执行）。
 """
 from collections.abc import Mapping
 from typing import Any
 
+from langgraph.store.postgres.aio import AsyncPostgresStore
+
 from app.config_center import AssetSnapshot, get_asset_center
 from app.core.config import common_settings
+from app.db.langgraph_store import close_checkpointer, get_checkpointer, get_memory_store_runtime
 from app.db.session import get_db
 from app.exception import ConfigCenterException
 from app.services.event_bus import get_event_bus
 
 __all__ = [
+    "close_checkpointer",
     "get_asset_center",
     "get_asset_snapshot",
+    "get_checkpointer",
     "get_current_user",
     "get_db",
     "get_event_bus",
     "get_model_mapping",
+    "get_store",
 ]
 
 # model.mapping dataId（nacos-config.md §5：五 dataId 之一；与 turn_service 的
@@ -80,3 +91,16 @@ def get_current_user() -> str:
     函数实现——返回类型（user_id 字符串）与表结构不动。
     """
     return common_settings.default_user_id
+
+
+def get_store() -> AsyncPostgresStore:
+    """langgraph store 单例（ADR-M2 长期记忆唯一存储的依赖出口）。
+
+    供给方 = lifespan 启动钩子（main.py → MemoryStoreRuntime.start()：psycopg
+    装配四参数钉版建连 + index={dims,embed,fields} 构造 + await store.setup() 幂等
+    provisioning，memory-data-model.md §8 v1.6 API 形态钉注）；未启动 fail-fast
+    RuntimeError（get_asset_center 同款纪律——记忆域故障在消费面按 REQ-035 降级
+    语义收口，不在装配出口静默）。全部记忆读写经 services/memory_service.py
+    （唯一 store 入口，ADR-M2），api/ 层与图内消费不直捣本出口。
+    """
+    return get_memory_store_runtime().store

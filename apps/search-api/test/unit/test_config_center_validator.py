@@ -2144,3 +2144,85 @@ class TestHitlSpecRules:
         else:
             with pytest.raises(AssetValidationError):
                 validate_asset(SPEC_DATA_ID, payload)
+
+
+class TestMemoryPiiGateSpecRules:
+    """§3 v1.44 memory.pii_gate 子节（REQ-068，双评审 P2 顺手清）：发布口
+    check_regex_rule 同族校验——compile + ReDoS 灾难性回溯形态静态拒收（运行面
+    扫描走线程+超时包络，坏正则不得进发布）；非空与去重为本门专属判据
+    （nacos-config.md v1.44 校验判据差异条）；patterns ≤50 条、单条 ≤120 字符；
+    子节缺失=合法回落代码种子（memory-data-model.md §7.1「部署即启用」）。"""
+
+    def test_defaults_seed_pii_gate_legal(self):
+        """L4 种子自合法：pii_gate = {"patterns": []}（默认空数组）。"""
+        pii = BUILTIN_DEFAULTS[SPEC_DATA_ID]["memory"]["pii_gate"]
+        assert pii == {"patterns": []}
+        assert validate_asset(SPEC_DATA_ID, BUILTIN_DEFAULTS[SPEC_DATA_ID]) == (
+            BUILTIN_DEFAULTS[SPEC_DATA_ID]
+        )
+
+    def test_pii_gate_missing_allowed(self):
+        """子节缺失=合法（回落代码种子——§7.1「部署即启用」）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["memory"].pop("pii_gate"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_pii_gate_valid_pattern_accepted(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": ["员工编号[A-Z]{2}\\d{4}"]}),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_pii_gate_catastrophic_form_rejected(self):
+        """ReDoS 灾难性回溯形态静态拒收（check_regex_rule 同族——运行面扫描在
+        线程内执行仍耗 CPU，坏正则必须在发布口拦截）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": ["(x+x+)+y"]}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_pii_gate_uncompilable_rejected(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": ["[非法（"]}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_pii_gate_empty_entry_rejected(self):
+        """非空=本门专属判据（空串条目拒收）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": [""]}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_pii_gate_duplicates_rejected(self):
+        """去重=本门专属判据（重复条目拒收）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": ["[A-Z]{2}", "[A-Z]{2}"]}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_pii_gate_over_50_patterns_rejected(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update(
+                {"patterns": [f"[A-Z]{{2}}{i}x" for i in range(51)]}
+            ),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_pii_gate_entry_over_120_chars_rejected(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["memory"]["pii_gate"].update({"patterns": ["[A-Z]" + "x" * 120]}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)

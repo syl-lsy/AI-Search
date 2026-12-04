@@ -28,6 +28,7 @@ from app.exception.kb import (
     KbImportJobActiveException,
     KbUrlInvalidException,
 )
+from app.exception.memory import MemoryDisabledException
 from app.exception.not_found import NotFoundException
 from app.exception.snapshot import SnapshotNotFoundException
 from app.exception.webhook import (
@@ -52,6 +53,7 @@ __all__ = [
     "FileUnsupportedTypeException",
     "KbImportJobActiveException",
     "KbUrlInvalidException",
+    "MemoryDisabledException",
     "NotFoundException",
     "SnapshotNotFoundException",
     "ThreadBusyException",

@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 __all__ = [
+    "PII_PLACEHOLDERS",
     "PiiFinding",
     "PiiKind",
     "detect_pii",
@@ -104,6 +105,11 @@ _PLACEHOLDERS: dict[str, str] = {
     "bank_card": "[卡号]",
     "email": "[邮箱]",
 }
+
+#: 占位词元组（M5 记忆 PII 门「占位词视同命中」通则的消费出口——ADR-M6 ⑨：B13 已在
+#: rewrite 前把 PII 覆写为占位词，显式指令文本天然以占位词形态到达，门若只扫原文则
+#: 默认不可达；种子修订随 IV-8 代码工单时本元组自动跟随，记忆门零漂移）
+PII_PLACEHOLDERS: tuple[str, ...] = tuple(_PLACEHOLDERS.values())
 
 #: 检测器优先级（小者先保留；仅 id_card 与 bank_card 可能重叠——18 位纯数字双合法）
 _PRIORITY_ORDER: tuple[PiiKind, ...] = ("id_card", "bank_card", "mobile", "email")

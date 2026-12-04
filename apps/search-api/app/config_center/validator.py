@@ -1404,8 +1404,36 @@ class TtlSpec(BaseModel):
     sweep_interval_hours: int = Field(ge=1)
 
 
+class PiiGateSpec(BaseModel):
+    """§3 v1.44 memory.pii_gate 子节（REQ-068）：PII 门扩展并集 patterns——检测
+    种子在代码，Nacos 只能加强不能削弱（ADR-M6 ③）。校验=check_regex_rule 同族
+    （≤50 条、单条 ≤120 字符、compile + ReDoS 灾难性回溯形态静态拒收——运行面
+    扫描走线程+超时包络，坏正则必须在发布口拦截，双评审 P2）+ 非空/去重（本门
+    专属判据，nacos-config.md v1.44 校验判据差异条）。子节缺失=合法回落代码种子
+    （部署即启用——memory-data-model.md §7.1）。"""
+
+    model_config = ConfigDict(extra="allow")
+    patterns: list[str] = Field(default_factory=list, max_length=50)
+
+    @field_validator("patterns")
+    @classmethod
+    def _check_patterns(cls, value: list[str]) -> list[str]:
+        for rule in value:
+            if not rule.strip():
+                raise ValueError(
+                    "memory.pii_gate.patterns 条目不得为空（非空=本门专属判据）"
+                )
+            check_regex_rule(rule, label="memory.pii_gate.patterns", max_len=120)
+        if len(set(value)) != len(value):
+            raise ValueError(
+                "memory.pii_gate.patterns 存在重复条目（去重=本门专属判据）"
+            )
+        return value
+
+
 class MemorySpec(BaseModel):
-    """§3 v1.1 memory 节（M5 生效）：注入/短期/抽取/TTL 参数，范围越界拒收。"""
+    """§3 v1.1 memory 节（M5 生效）：注入/短期/抽取/TTL 参数，范围越界拒收；
+    pii_gate 子节（v1.44，REQ-068）缺失=合法回落代码种子（§7.1 部署即启用）。"""
 
     model_config = ConfigDict(extra="allow")
     inject_top_k: int = Field(gt=0, le=20)  # §3：0 < inject_top_k ≤ 20
@@ -1415,6 +1443,7 @@ class MemorySpec(BaseModel):
     short_term: ShortTermSpec
     extraction: ExtractionSpec
     ttl: TtlSpec
+    pii_gate: PiiGateSpec | None = None
 
 
 class SpecPayload(_Envelope):
