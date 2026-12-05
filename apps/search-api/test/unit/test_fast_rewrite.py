@@ -189,7 +189,9 @@ async def test_rewrite_dedupes_before_clamp(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 async def test_rewrite_passthrough_fields(monkeypatch: pytest.MonkeyPatch) -> None:
-    """answerable/time_range 透传；memory_directive（M5 通道）不写 state。"""
+    """answerable/time_range 透传；memory_directive（M5 批次 2b 显式记忆通道，已启用）
+    写 state（TurnRunner 捕获 → save_explicit——memory-api.md §3.1；字符串形态旧提示词
+    兼容 coerce）。"""
     chain = _FakeChain([
         {
             **_OK_OUTPUT,
@@ -205,16 +207,107 @@ async def test_rewrite_passthrough_fields(monkeypatch: pytest.MonkeyPatch) -> No
     # 最小检索语义：answerable=true 由 synthesis 分支消费，本节点锁 state 产出
     assert update["answerable_from_knowledge"] is True
     assert update["time_range"] == "month"
-    assert "memory_directive" not in update  # FastState 无该字段——state 写入与声明一致
+    # 批次 2b：指令对象化进 state（字符串旧形态 coerce 成 {action,text,category}）
+    assert update["memory_directive"] == {
+        "action": "save",
+        "text": "记住：偏好官方文档源",
+        "category": "fact",
+    }
     assert update["degraded"] is False
     assert "errors" not in update
+
+
+async def test_rewrite_no_directive_key_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """零指令轮 updates 面零键（G3 现状逐字节——常态绝大多数轮次零产出）。"""
+    chain = _FakeChain([_OK_OUTPUT])
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert "memory_directive" not in update
+
+
+class TestMemoryHintsRender:
+    """M5 批次 2b（memory-api.md §2 rewrite 通道）：{{memory_hints}} 渲染值取
+    state.memory_hints（TurnRunner 图前 pack_injection 注入成品）——空=现状逐字节，
+    非空=逐条一行。"""
+
+    async def test_empty_state_renders_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        chain = _FakeChain([_OK_OUTPUT])
+        _install(monkeypatch, chain)
+        await rewrite({**_STATE}, _config())
+        prompt = chain.prompts[0]
+        # 空表/缺键渲染空串（G3——与启用前逐字节一致：占位符位零字节）
+        assert "偏好官方文档" not in prompt
+
+    async def test_hints_rendered_line_per_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        chain = _FakeChain([_OK_OUTPUT])
+        _install(monkeypatch, chain)
+        state = {
+            **_STATE,
+            "memory_hints": ["偏好官方文档站点", "中文源优先"],
+        }
+        await rewrite(state, _config())
+        prompt = chain.prompts[0]
+        assert "偏好官方文档站点" in prompt
+        assert "中文源优先" in prompt
+        assert prompt.index("偏好官方文档站点") < prompt.index("历史：")
+
+
+async def test_rewrite_directive_object_form_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """对象形态直通（§3.1 契约形态）：action/text/category 原样落 state。"""
+    chain = _FakeChain([
+        {
+            **_OK_OUTPUT,
+            "memory_directive": {
+                "action": "save",
+                "text": "回答使用中文，代码注释用英文",
+                "category": "style",
+            },
+        },
+    ])
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert update["memory_directive"] == {
+        "action": "save",
+        "text": "回答使用中文，代码注释用英文",
+        "category": "style",
+    }
+
+
+async def test_rewrite_over_500_directive_not_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1①（双评审修复轮，红先行）：text>500 超长指令不得拖垮结构化输出主路径——
+    schema 面无长度上限，指令原样落 state（作废归 service 层 skipped_long 长度门，
+    memory-api.md §3.1「不影响 query 改写主输出」）；queries 主输出不受牵连。"""
+    long_text = "记" * 600
+    chain = _FakeChain([
+        {
+            **_OK_OUTPUT,
+            "memory_directive": {"action": "save", "text": long_text, "category": "fact"},
+        },
+    ])
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    # 主输出健在（未落机制兜底）+ 超长指令原样透传（作废归 service 长度门）
+    assert update["rewritten_queries"] == _OK_OUTPUT["queries"]
+    assert update["memory_directive"] == {
+        "action": "save",
+        "text": long_text,
+        "category": "fact",
+    }
 
 
 async def test_rewrite_stage_events_and_extra_for_memory_directive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """stage(rewrite, running→done) 夹住节点全部动作（api.md §7.2）；memory_directive
-    非空时经 done.extra 留档（M5 审计入口），null 时 extra 零携带。"""
+    """stage(rewrite, running→done) 夹住节点全部动作（api.md §7.2）；批次 2b：指令
+    改走 state（extra 不携带——契约未钉键，deep_planner 批次 2 修复轮同口径先例）。"""
     chain = _FakeChain([_OK_OUTPUT])
     _, emitted = _install(monkeypatch, chain)
 
@@ -224,15 +317,13 @@ async def test_rewrite_stage_events_and_extra_for_memory_directive(
         ("rewrite", "done"),
     ]  # running 已由 TurnRunner 图前发布（§4.3）——节点只发 done
     # v1.20：strategy 恒随 done.extra 留痕（direct 形态为 api.md §7.4 钉死形态，
-    # verify/web 轮为观测增量）；memory_directive 为 null 时不携带
+    # verify/web 轮为观测增量）；零指令轮 extra 零 memory 键
     assert emitted[-1][2] == {"extra": {"strategy": "web"}}
 
     chain2 = _FakeChain([{**_OK_OUTPUT, "memory_directive": "记住：偏好官方文档源"}])
     _, emitted2 = _install(monkeypatch, chain2)
     await rewrite({**_STATE}, _config())
-    assert emitted2[-1][2] == {
-        "extra": {"strategy": "web", "memory_directive": "记住：偏好官方文档源"}
-    }
+    assert emitted2[-1][2] == {"extra": {"strategy": "web"}}
 
 
 async def test_rewrite_prompt_renders_contract_variables(

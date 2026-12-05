@@ -447,7 +447,8 @@ async def test_decision_verify_uses_slim_light_call(
 async def test_decision_web_round_merges_slim_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """web 轮：decision 回填 + light 瘦身字段合并；memory_directive 经 done.extra 留档。"""
+    """web 轮：decision 回填 + light 瘦身字段合并；memory_directive（批次 2b）经
+    state 承载（extra 不携带——契约未钉键，与全职责路径同口径）。"""
     chain = _FakeChain([
         {**_SLIM_OK, "time_range": "month", "memory_directive": "记住：偏好官方文档源"}
     ])
@@ -464,10 +465,14 @@ async def test_decision_web_round_merges_slim_fields(
     assert update["answerable_from_knowledge"] is False  # web 保留 decision 原值
     assert update["time_range"] == "month"
     assert update["rewritten_queries"] == _SLIM_OK["queries"][:2]  # comparison 夹取
+    assert update["memory_directive"] == {
+        "action": "save",
+        "text": "记住：偏好官方文档源",
+        "category": "fact",
+    }
     assert emitted[-1][2]["extra"] == {
         "strategy": "web",
         "decision_source": "decision",
-        "memory_directive": "记住：偏好官方文档源",
     }
 
 

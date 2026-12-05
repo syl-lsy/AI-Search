@@ -330,3 +330,188 @@ async def _run_turn_ok(scheduler: Any, turn: _TurnRow) -> None:
     """执行单轮并断言正常终态（failed 收尾即测试失败——ADR-M3 主链路回归前置）。"""
     await scheduler._execute_turn(turn)
     assert turn.status == "completed", f"轮非 completed：status={turn.status} error={turn.error!r}"
+
+
+class TestP24SummarizeRealTrigger:
+    """P2-4（批次 2b §11 清偿）：summarize 真触发路径 integration 用例——4000 线
+    （真实 checkpointer 真库）+ 尾部当前轮 HumanMessage 存活（评审 P0 修复的
+    真库锁死；unit 层 TestProductionTopologyTrigger 为 MemorySaver 同构面）。"""
+
+    def _spec(self) -> dict:
+        return {
+            **_R14_SPEC,
+            "memory": {
+                "short_term": {
+                    "window_turns": 6,
+                    "max_tokens_before_summary": 4000,
+                    "max_summary_tokens": 400,
+                }
+            },
+        }
+
+    async def test_real_db_trigger_preserves_current_turn_human(
+        self, real_saver, monkeypatch
+    ) -> None:
+        """种子 >4000 估算 + 本轮 HumanMessage → 真 checkpointer 触发压缩：summary
+        落盘、当前轮 HumanMessage 在真库终态存活、窗口内历史对保留。"""
+        from langgraph.checkpoint.memory import MemorySaver  # noqa: F401 —— 形态对齐自证
+
+        class _ScriptedRewriteChain:
+            async def ainvoke(self, prompt, config=None):
+                return {
+                    "queries": ["回顾轮"],
+                    "query_type": "other",
+                    "answerable_from_knowledge": False,
+                    "search_strategy": "recall",
+                    "time_range": None,
+                    "memory_directive": None,
+                }
+
+        class _StreamFake(BaseChatModel):
+            pieces: list = []
+            prompts: list = []
+
+            @property
+            def _llm_type(self) -> str:
+                return "p24-fake"
+
+            async def _astream(self, messages, stop=None, **kwargs):
+                self.prompts.append(messages)
+                for text in self.pieces:
+                    yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+
+            def _generate(self, messages, stop=None, *args, **kwargs):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="".join(self.pieces)))])
+
+            async def _agenerate(self, messages, stop=None, *args, **kwargs):
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="".join(self.pieces)))])
+
+        monkeypatch.setattr(
+            rewrite_module,
+            "build_light_model",
+            lambda mapping: type(
+                "M",
+                (),
+                {"with_structured_output": lambda self, schema, *, method=None, **kw: _ScriptedRewriteChain()},
+            )(),
+        )
+        synth_model = _StreamFake(pieces=["触发轮回答正文。"], prompts=[])
+        monkeypatch.setattr(synthesis_module, "build_chat_model", lambda alias, **kw: synth_model)
+
+        from app.agent.nodes import summarize as summarize_module
+
+        summarize_model = _StreamFake(pieces=["历史摘要正文。"], prompts=[])
+        monkeypatch.setattr(summarize_module, "build_summarize_model", lambda: summarize_model)
+
+        bus = _bus()
+        thread_id = _unique_thread("p24-trigger")
+        # 种子 6 大对（每答案 ~700 字 → 估算 >4000 触发线）
+        seed_pairs = [
+            (HumanMessage(f"历史问题{i}", id=f"h{i}"), AIMessage("历史答案" * 350, id=f"a{i}"))
+            for i in range(6)
+        ]
+        await main_graph.aupdate_state(
+            {
+                "configurable": {
+                    "thread_id": thread_id,
+                    "checkpoint_ns": "",
+                    CONFIG_KEY_CHECKPOINTER: real_saver,
+                }
+            },
+            {"messages": [m for pair in seed_pairs for m in pair]},
+        )
+        turn = _TurnRow(status="running", query="触发轮问题", thread_id=thread_id)
+        scheduler = _scheduler(bus, turn, real_saver, self._spec())
+        await _run_turn_ok(scheduler, turn)
+
+        messages = await _checkpoint_messages(real_saver, thread_id)
+        contents = [m.content for m in messages]
+        assert "触发轮问题" in contents, f"当前轮 HumanMessage 被删除（P0）：终态={contents!r}"
+        snap_values = await _snapshot_values(real_saver, thread_id)
+        assert snap_values.get("summary"), "summarize 未触发（种子不足）"
+
+
+class TestP23CanceledWithAnswerSettle:
+    """P2-3（批次 2b §11 清偿，2026-12-05 用户裁定）：canceled-with-answer 打断轮
+    恢复纳入短期记忆沉淀（旧 history 口径含 canceled 有答案轮）；regenerate 取消
+    （merge_stages=True）不重复沉淀。"""
+
+    async def test_canceled_with_answer_settles(self, real_saver) -> None:
+        from app.services.turn_service import ThreadScheduler
+
+        async def _provider() -> Any:
+            return real_saver
+
+        thread_id = _unique_thread("p23-settle")
+        bus = _bus()
+        # 行状态 running（假会话直返该行——_persist_terminal FINAL_STATUSES 门以
+        # 运行态进、出参写 canceled；真实取消轮收尾前必为 running）
+        turn = _TurnRow(status="running", query="被打断的问题", thread_id=thread_id)
+        turn.answer_md = "被打断前已产出的答案正文。"
+        scheduler = ThreadScheduler(
+            bus=bus,
+            session_factory=_FakeSessionFactory(_FakeSession(turn=turn)),
+            graph=main_graph,
+            spec_snapshot=_snapshot({**_R14_SPEC}),
+            mapping_snapshot=_snapshot(_MAPPING_PAYLOAD),
+            tools_registry=_R14FakeRegistry(),
+            checkpointer_provider=_provider,
+        )
+
+        await scheduler._finish_canceled(
+            str(turn.id), thread_id, reason="user", merge_stages=False
+        )
+
+        messages = await _checkpoint_messages(real_saver, thread_id)
+        # 种子空线程：本轮入口 HumanMessage 未注入（取消发生在图前）——沉淀的
+        # AIMessage 直接落通道（旧口径恢复：canceled-with-answer 进历史）
+        assert any(
+            isinstance(m, AIMessage) and "被打断前已产出" in str(m.content)
+            for m in messages
+        ), f"canceled-with-answer 未沉淀：终态消息={[type(m).__name__ for m in messages]}"
+
+    async def test_regenerate_cancel_does_not_settle_again(self, real_saver) -> None:
+        """merge_stages=True（regenerate 取消）：原答案已在原 completed 轮沉淀——
+        不追加（防历史窗重复条目）。"""
+        from app.services.turn_service import ThreadScheduler
+
+        async def _provider() -> Any:
+            return real_saver
+
+        thread_id = _unique_thread("p23-regen-cancel")
+        turn = _TurnRow(status="running", query="重生成后被取消", thread_id=thread_id)
+        turn.answer_md = "重生成前的旧答案。"
+        scheduler = ThreadScheduler(
+            bus=_bus(),
+            session_factory=_FakeSessionFactory(_FakeSession(turn=turn)),
+            graph=main_graph,
+            spec_snapshot=_snapshot({**_R14_SPEC}),
+            mapping_snapshot=_snapshot(_MAPPING_PAYLOAD),
+            tools_registry=_R14FakeRegistry(),
+            checkpointer_provider=_provider,
+        )
+
+        await scheduler._finish_canceled(
+            str(turn.id), thread_id, reason="user", merge_stages=True
+        )
+
+        messages = await _checkpoint_messages(real_saver, thread_id)
+        assert not any(
+            isinstance(m, AIMessage) and "重生成前的旧答案" in str(m.content)
+            for m in messages
+        )
+
+
+async def _snapshot_values(saver: Any, thread_id: str) -> dict[str, Any]:
+    """checkpoint values 读回（summary 面——_checkpoint_messages 的姊妹缝）。"""
+    snap = await main_graph.aget_state(
+        {
+            "configurable": {
+                "thread_id": thread_id,
+                "checkpoint_ns": "",
+                CONFIG_KEY_CHECKPOINTER: saver,
+            }
+        }
+    )
+    values = getattr(snap, "values", None)
+    return values if isinstance(values, dict) else {}

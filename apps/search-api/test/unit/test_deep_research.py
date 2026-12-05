@@ -345,7 +345,7 @@ async def test_subagent_spec_carries_readonly_fs_middleware_and_response_format(
     assert middleware[0].name == "FilesystemMiddleware"
     fs_tools = {t.name for t in middleware[0].tools}
     assert fs_tools == {"ls", "read_file", "glob", "grep"}  # 只读白名单（read_file 必含）
-    from app.agent.tool_placeholder import ToolResultPlaceholderMiddleware
+    from app.agent.memory.tool_placeholder import ToolResultPlaceholderMiddleware
 
     assert isinstance(middleware[1], ToolResultPlaceholderMiddleware)  # OQ-45 尾插
     assert spec["response_format"] is SummarySchema

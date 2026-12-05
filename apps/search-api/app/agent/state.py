@@ -9,7 +9,7 @@
 （`add_messages` reducer——checkpointer 短期记忆通道，thread_id=threads.id 跨轮持久）
 与 `summary`（running summary，summarize 节点产出）；`history`/`history_recall`
 两键**删除**（MQ-2 硬约束：TurnRunner 手工 history 注入下线，不得并存两套短期记忆
-机制；消费面迁移见 nodes/summarize.py + agent/short_memory.py）。MainState.errors/
+机制；消费面迁移见 nodes/summarize.py + agent/memory/short_memory.py）。MainState.errors/
 degraded 改普通类型（原 Annotated[add]/or_）：checkpointer 挂根图后 MainState 全通道
 跨轮持久，add/or_ 通道无法经输入重置、会把前轮 errors/degraded 带入后轮（merge_dedupe
 `_has_real_source_failure(errors)` 等图内判据会被陈旧条目误触发）——普通 LastValue
@@ -27,6 +27,7 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field, field_validator
 
 #: rewrite/planner 顺带分类的 7+1 枚举（other 兜底；nacos-config.md §3 common.type_rules
 #: v1.27 +navigational——**必须与 `nodes/fast_rewrite.QueryType` 逐字一致**，
@@ -57,6 +58,67 @@ HistoryItem = dict[str, str]
 
 #: 检索候选条目（web_search/kb_search 产出：{url,title,snippet,score,origin,kb_doc_id?,chunk_id?}）
 Candidate = dict[str, Any]
+
+#: 显式「记住…」指令 category 枚举（memory-api.md §3.1：缺省 fact——与
+#: schemas.memory.MemoryCategory 同域；本地声明防 agent→schemas 依赖边，双源由
+#: test_memory_directive 锁定一致性）
+MemoryDirectiveCategory = Literal["style", "source", "language", "region", "interest", "fact", "other"]
+
+
+class MemoryDirective(BaseModel):
+    """显式「记住…」指令（memory-api.md §3.1 P0 热路径——rewrite/planner 结构化输出
+    增量字段的载体形态）。
+
+    - `action` P0 只有 "save"（缺省 save——旧提示词省略 action 仍合法，灰度安全）；
+    - `category` 缺省 `fact`；
+    - `text` **schema 面不设长度上限**（仅非空白约束）——500 字符长度门全权归
+      memory_service.save_explicit（skipped_long：作废并 WARN、不影响 query 改写
+      主输出，memory-api.md §3.1 逐字）。P1① 双评审修复轮：原 schema 侧 max_length
+      =500 会使超长指令拖垮整个结构化输出（修复回喂多一轮 LLM/机制兜底伤及 queries
+      主输出），与「不影响主输出」契约直接冲突，故长度门单点收口 service 层；
+    - **字符串兼容（mode="before" 校验器）**：旧提示词（v1.1~v1.57 期字符串形态
+      `memory_directive: "记住：…"`）+ 新代码 = 指令仍被承接（coerce 成
+      `{"action":"save","text":<原串>}`，category 缺省 fact）——Nacos 运行态旧值
+      不强制重发即兼容（灰度安全，沿 search_strategy v1.20 先例）。
+
+    写入纪律（契约 §3.1/§7 来源白名单）：该字段只承载**用户 query/线程消息**内的显式
+    记忆指令——rewrite/planner 输入物理不含网页/KB 内容（白名单红线），service 层
+    save_explicit 落 PII 门与精确去重。
+    """
+
+    action: Literal["save"] = "save"
+    text: str = Field(min_length=1)  # 长度门归 service skipped_long（P1①——schema 不设上限）
+    category: MemoryDirectiveCategory = "fact"
+
+    @field_validator("text", mode="after")
+    @classmethod
+    def _strip_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("memory_directive.text 不得为空白")
+        return stripped
+
+    @field_validator("action", "category", mode="before")
+    @classmethod
+    def _normalize_enum_strings(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+def coerce_memory_directive(raw: Any) -> Any:
+    """memory_directive 字段归一（RewriteOutput/PlannerOutput 的 before 校验入口）。
+
+    - None → None（常态——绝大多数轮次零产出）；
+    - dict/Mapping → 原样（交 MemoryDirective 校验）；
+    - **str → {"action": "save", "text": <strip 后原串>}**（旧提示词字符串形态兼容；
+      空白串→ None 视同无指令）；
+    - 其余类型原样（交 pydantic 拒收进修复回喂）。
+    """
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        return {"action": "save", "text": stripped}
+    return raw
 
 
 class MainState(TypedDict, total=False):
@@ -96,6 +158,20 @@ class MainState(TypedDict, total=False):
     # TurnRunner 前置步骤完成，state 值即图侧所见，节点零处理）；仅附图且转写成功
     # 非空注入（无图轮键不存在=G3 逐字节）
     vision_note: str
+    # M5 批次 2b（memory-api.md §2 注入路径——TurnRunner 图启动前 pack_injection，
+    # R14② 三 state 同名投影）：memory_hints=rewrite/planner 通道（source/language/
+    # region 类→查询改写语境）；memory_block=synthesis/writer 通道（style/interest/
+    # fact 类→prompt 注入，<memory_context> 半信任包裹由 pack_injection 成品承载）。
+    # 门控（§0a/§2）：incognito=true 整段跳过（不 embed 不检索）、memory_enabled=false
+    # 跳过、store 空/无命中=空值注入（提示词渲染空串=现状逐字节）。逐轮重置归
+    # TurnRunner initial_state（MainState 跨轮持久通道——防前轮记忆块泄漏进后轮）。
+    memory_hints: list[str]
+    memory_block: str
+    # M5 批次 2b（memory-api.md §3.1 显式「记住…」通道——rewrite/planner 产出，
+    # TurnRunner 消费调 save_explicit）：节点仅 LLM 成功路径且模型产出指令时写键
+    # （None=常态零产出）；TurnRunner 每 initial_state 重置 None（防跨轮残留）。
+    # P0 热路径：毫秒级同步写、不占 SSE 时序（无新事件，反馈走 done.memory_saved）。
+    memory_directive: dict[str, Any] | None
     query_lang: Literal["zh", "en"]
     # 子图产出回填（顶层 updates 同名键合并）
     answer_md: str
@@ -188,6 +264,10 @@ class FastState(TypedDict, total=False):
     # M4 批次 3（REQ-025）：附图转写**成品块**（注入链已在 TurnRunner 前置步骤完成，
     # state 值即图侧所见，节点零处理）；仅附图且转写成功非空注入（无图轮键不存在=G3）
     vision_note: str
+    # M5 批次 2b：与 MainState 同名投影（R14②——语义见 MainState 注）
+    memory_hints: list[str]
+    memory_block: str
+    memory_directive: dict[str, Any] | None  # rewrite 产出（save_explicit 消费面）
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
     # rewrite 产出（light 模型结构化输出，S14/S15）
@@ -250,6 +330,10 @@ class DeepState(TypedDict, total=False):
     # M4 批次 3（REQ-025）：附图转写**成品块**（deep=planner 占位符通道/writer 消息层
     # 尾附消费——注入链已在 TurnRunner 前置步骤完成）；仅附图且转写成功非空注入
     vision_note: str
+    # M5 批次 2b：与 MainState 同名投影（R14②——语义见 MainState 注）
+    memory_hints: list[str]
+    memory_block: str
+    memory_directive: dict[str, Any] | None  # planner 产出（save_explicit 消费面）
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
     # planner 产出（强模型结构化输出，B4）

@@ -213,18 +213,35 @@ async def test_planner_stage_events_done_only_with_subtopics_count(
     assert emitted[-1][2] == {"extra": {"subtopics": 2}}
 
 
-async def test_planner_memory_directive_parsed_but_not_emitted(
+async def test_planner_memory_directive_to_state_not_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """memory_directive（M5 通道）解析但不写 state（DeepState 无该字段）、**不入事件面**
-    （契约未钉键，批次 2 修复轮移除 done.extra 留档——M5 落地随契约增量一并启用）。"""
+    """memory_directive（M5 批次 2b 显式记忆通道，已启用——memory-api.md §3.1）：写
+    state.memory_directive（TurnRunner 捕获 → save_explicit；字符串旧形态 coerce）、
+    **仍不入事件面**（extra 仅契约钉键 subtopics——批次 2 修复轮口径维持）。"""
     chain = _FakeChain([{**_OK_OUTPUT, "memory_directive": "记住：偏好官方文档源"}])
     _, emitted = _install(monkeypatch, chain)
 
     update = await planner({**_STATE}, _config())
 
-    assert "memory_directive" not in update
+    assert update["memory_directive"] == {
+        "action": "save",
+        "text": "记住：偏好官方文档源",
+        "category": "fact",
+    }
     assert emitted[-1][2] == {"extra": {"subtopics": 2}}  # extra 仅契约钉键
+
+
+async def test_planner_no_directive_key_when_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """零指令轮 updates 面零键（G3 现状逐字节）。"""
+    chain = _FakeChain([dict(_OK_OUTPUT)])
+    _install(monkeypatch, chain)
+
+    update = await planner({**_STATE}, _config())
+
+    assert "memory_directive" not in update
 
 
 async def test_planner_prompt_renders_query_history_and_type_rules(

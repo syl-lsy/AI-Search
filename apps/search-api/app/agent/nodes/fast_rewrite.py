@@ -56,11 +56,14 @@ query 前置覆盖；decision 的 safety_shadow 仅观测记录、不参与拦�
 纯函数边界：节点无 DB/EventBus；提示词经 AssetCenter 内存快照解析（未启动回落内置
 默认）；LLM 工厂（`build_light_model`）与 decision 调用（`run_decision`）可注入可
 mock——单测全 mock 零网络。
-memory_directive 为 M5 记忆通道：解析但**不写 state**（FastState 无该字段），仅经
-stage done.extra 留档。`strategy` 恒随 stage(rewrite,done).extra 留痕（api.md §7.4
-v1.14 direct 形态钉死 `extra.strategy=direct`；verify/web 轮为观测增量，M4 按策略
-分桶）；decision 启用轮 `extra.decision_source` 留痕（api.md v1.26：
-decision | light_fallback | shadow 三值，键可省略——kill switch 轮与存量轮不携带）。
+memory_directive 为 M5 批次 2b 显式记忆通道（memory-api.md §3.1，已启用）：LLM 成功
+路径解析后写 state.memory_directive（TurnRunner updates 捕获 → save_explicit，§7
+来源白名单：本节点输入只有 query+线程消息）；零指令轮零键（G3）；不入 stage done
+.extra（契约未钉键，反馈载体=done.memory_saved §5.1）。`strategy` 恒随
+stage(rewrite,done).extra 留痕（api.md §7.4 v1.14 direct 形态钉死
+`extra.strategy=direct`；verify/web 轮为观测增量，M4 按策略分桶）；decision 启用轮
+`extra.decision_source` 留痕（api.md v1.26：decision | light_fallback | shadow 三值，
+键可省略——kill switch 轮与存量轮不携带）。
 """
 
 import asyncio
@@ -72,7 +75,7 @@ from typing import Any, Literal
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import RunnableConfig
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.agent.decision_client import (
     align_answerable,
@@ -93,12 +96,13 @@ from app.agent.guards import (
 )
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
     format_history_block,
     history_window_from_messages,
     summary_context_block,
     window_turns_from_spec,
 )
+from app.agent.state import MemoryDirective, coerce_memory_directive
 from app.config_center.defaults import MODEL_MAPPING_CONFIG
 from app.core.config import litellm_settings
 from app.core.logger import AgentLog
@@ -187,7 +191,15 @@ class RewriteOutput(BaseModel):
     kb_route: KbRoute = "hybrid"
     safety: SafetyFlag = "none"
     time_range: Literal["day", "week", "month", "year"] | None = None
-    memory_directive: str | None = None
+    # M5 批次 2b（memory-api.md §3.1 载体形态）：结构化对象 {action,text,category}——
+    # 缺省 None=绝大多数轮次零产出；字符串形态（旧提示词）经 coerce 兼容承接。
+    # 消费面：节点写 state.memory_directive → TurnRunner 调 save_explicit（毫秒级）。
+    memory_directive: MemoryDirective | None = None
+
+    @field_validator("memory_directive", mode="before")
+    @classmethod
+    def _coerce_directive(cls, value: Any) -> Any:
+        return coerce_memory_directive(value)
 
 
 class RewriteSlimOutput(BaseModel):
@@ -207,7 +219,13 @@ class RewriteSlimOutput(BaseModel):
     kb_route: KbRoute = "hybrid"
     safety: SafetyFlag = "none"
     time_range: Literal["day", "week", "month", "year"] | None = None
-    memory_directive: str | None = None
+    # M5 批次 2b：与 RewriteOutput.memory_directive 同构（§3.1 载体对象形态）
+    memory_directive: MemoryDirective | None = None
+
+    @field_validator("memory_directive", mode="before")
+    @classmethod
+    def _coerce_directive(cls, value: Any) -> Any:
+        return coerce_memory_directive(value)
 
 
 class _LightPhaseFailure(Exception):
@@ -280,6 +298,20 @@ def _format_history(state: Mapping[str, Any]) -> str:
     return "\n\n".join(blocks)
 
 
+def _memory_hints_block(state: Mapping[str, Any]) -> str:
+    """`{{memory_hints}}` 渲染值（M5 批次 2b——memory-api.md §2 rewrite 通道成品）。
+
+    state.memory_hints = TurnRunner 图前 pack_injection 产出（source/language/region
+    类记忆条目，已过 score_eff 过滤与 token 帽）——逐条一行渲染；空表/缺键渲染空串
+    （=启用前现状逐字节，G3）。纯取值拼接：包裹/过滤/裁剪链在 TurnRunner 前置完成。
+    """
+    hints = state.get("memory_hints")
+    if not isinstance(hints, list):
+        return ""
+    lines = [str(hint).strip() for hint in hints if isinstance(hint, str) and hint.strip()]
+    return "\n".join(lines)
+
+
 def _render_prompt(state: Mapping[str, Any], query_lang: str) -> str:
     """fast.rewrite 模板渲染（v1.33 减面版四占位符——decision 生效 verify/web 轮的
     light 瘦身调用专用）。
@@ -296,7 +328,9 @@ def _render_prompt(state: Mapping[str, Any], query_lang: str) -> str:
         {
             "type_rules": resolve_prompt("common.type_rules"),
             "query_lang": query_lang,
-            "memory_hints": "",  # M5 记忆→查询改写通道；启用前恒空（memory-api.md §2）
+            # M5 批次 2b：记忆→查询改写通道成品（TurnRunner 图前 pack_injection 注入
+            # state.memory_hints；空=渲染空串，现状逐字节 G3）
+            "memory_hints": _memory_hints_block(state),
             "history": _format_history(state),
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：附图转写成品块——注入链（过滤/转义/包裹）已在
@@ -339,7 +373,8 @@ def _render_full_prompt(state: Mapping[str, Any], query_lang: str) -> str:
         {
             "type_rules": resolve_prompt("common.type_rules"),
             "query_lang": query_lang,
-            "memory_hints": "",  # M5 记忆→查询改写通道；启用前恒空（memory-api.md §2）
+            # M5 批次 2b：同 _render_prompt——记忆→查询改写通道成品纯取值拼接
+            "memory_hints": _memory_hints_block(state),
             "history": _format_history(state),
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：同 _render_prompt——成品块恒传键纯拼接
@@ -382,7 +417,7 @@ def _decision_slim_update(outcome: Any, slim: RewriteSlimOutput, spec: Mapping[s
     瘦身字段合并；queries 经 type_query_map 夹取（夹取键 = decision 的 query_type，
     下游读取点零变化）。"""
     strategy = outcome.search_strategy
-    return {
+    update: dict[str, Any] = {
         "query_type": outcome.query_type,
         "answerable_from_knowledge": _aligned_answerable(strategy, outcome.answerable),
         "search_strategy": strategy,
@@ -391,6 +426,12 @@ def _decision_slim_update(outcome: Any, slim: RewriteSlimOutput, spec: Mapping[s
         "rewritten_queries": _clamp_queries(slim.queries, spec, outcome.query_type),
         "degraded": False,
     }
+    if slim.memory_directive is not None:
+        # M5 批次 2b（memory-api.md §3.1）：显式指令进 state——TurnRunner updates
+        # 帧捕获后调 save_explicit（§7 来源白名单：本节点输入只有 query+线程消息）；
+        # 键仅在指令在场时写入（None 轮 updates 面零键=现状逐字节 G3）。
+        update["memory_directive"] = slim.memory_directive.model_dump()
+    return update
 
 
 def _dedupe_queries(queries: list[str]) -> list[str]:
@@ -530,7 +571,7 @@ def _aligned_answerable(strategy: str, answerable: bool) -> bool:
 
 def _success_update(parsed: RewriteOutput, spec: Mapping[str, Any]) -> dict[str, Any]:
     """合法输出 → state 增量（strategy 透传 + answerable 对齐 + query 夹取）。"""
-    return {
+    update: dict[str, Any] = {
         "query_type": parsed.query_type,
         "answerable_from_knowledge": _aligned_answerable(
             parsed.search_strategy, parsed.answerable_from_knowledge
@@ -541,6 +582,11 @@ def _success_update(parsed: RewriteOutput, spec: Mapping[str, Any]) -> dict[str,
         "rewritten_queries": _clamp_queries(parsed.queries, spec, parsed.query_type),
         "degraded": False,
     }
+    if parsed.memory_directive is not None:
+        # M5 批次 2b（§3.1）：显式指令进 state（save_explicit 消费面——同
+        # _decision_slim_update 注；零指令轮零键=G3）
+        update["memory_directive"] = parsed.memory_directive.model_dump()
+    return update
 
 
 async def _safety_gate(
@@ -833,10 +879,10 @@ async def _light_slim_phase(
         raise _LightPhaseFailure("slim transport failed") from exc
 
     update = _decision_slim_update(outcome, slim, spec)
-    extra_parts: dict[str, Any] = {}
-    if slim.memory_directive:
-        extra_parts = {"memory_directive": slim.memory_directive}
-    return update, slim, extra_parts
+    # M5 批次 2b：显式指令改走 state.memory_directive（TurnRunner 消费 save_explicit）
+    # ——不再入 stage done.extra（契约未钉键；deep_planner 批次 2 修复轮同口径先例，
+    # 反馈载体=done.memory_saved，§5.1）。
+    return update, slim, {}
 
 
 async def _light_full_phase(
@@ -879,8 +925,7 @@ async def _light_full_phase(
         )
         parsed = _extract(raw)
         update = _success_update(parsed, spec)
-        if parsed.memory_directive:
-            parts = {**parts, "memory_directive": parsed.memory_directive}
+        # M5 批次 2b：指令随 _success_update 进 state（extra 留档通道废止——同上注）
         return update, parsed, parts
     except (OutputParserException, ValidationError) as exc:
         # 修复回喂 1 次（§6.2 P1）：校验错误文本回喂 LLM 修复 → 仍失败走机制兜底
@@ -916,8 +961,7 @@ async def _light_full_phase(
             ).warning()
         if repaired is not None:
             update = _success_update(repaired, spec)
-            if repaired.memory_directive:
-                parts = {**parts, "memory_directive": repaired.memory_directive}
+            # M5 批次 2b：修复回喂成功路径同样经 _success_update 进 state（同上注）
             return update, repaired, parts
         # 机制兜底：factoid 档 / 3 query 固定（显式常量，不经夹取，不终止）
         update = _fallback_update(

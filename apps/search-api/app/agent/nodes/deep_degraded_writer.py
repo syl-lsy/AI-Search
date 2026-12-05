@@ -35,7 +35,7 @@ emit_fallback_token 整块单事件（publish-only 不落库——turn_service.p
 **提示词（nacos-config.md §1 deep.degraded_writer 行，批次 4 增量键）**：六占位符
 {reason_note, query_lang, cite_rules, memory_block, subagent_reports_block,
 sources_block}——cite_rules 承载 common.citation_rules（fast.synthesis 同款先例）；
-memory_block M5 前恒空串（synthesis.py:451 先例）；材料面复用 writer 装配器单一
+memory_block 批次 2b 起消费 state.memory_block（synthesis 先例）；材料面复用 writer 装配器单一
 事实源（_subagent_reports_block/_sources_block——外部内容包裹铁律同构），
 fuse_top_n 截断同款；不读 outline（降级报告按材料组织非按大纲成文）。
 
@@ -149,8 +149,9 @@ async def degraded_writer(state: Any, config: RunnableConfig | None = None) -> d
             "reason_note": label,
             "query_lang": str(state_map.get("query_lang") or "en"),
             "cite_rules": resolve_prompt("common.citation_rules"),
-            # M5 记忆→prompt 通道；启用前恒空（memory-api.md §2——synthesis 先例）
-            "memory_block": "",
+            # M5 批次 2b（memory-api.md §2 prompt 通道）：state.memory_block=成品块
+            # （包裹链在 TurnRunner 前置完成；空=渲染空串，现状逐字节——synthesis 先例）
+            "memory_block": str(state_map.get("memory_block") or ""),
             "subagent_reports_block": _subagent_reports_block(state_map.get("subagent_reports")),
             "sources_block": _sources_block(sources, _sources_top_n(spec)),
         },

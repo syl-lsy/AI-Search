@@ -7,7 +7,7 @@ max_tokens_before_summary=4000 触发 summarize）。
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
     ADR_M3_ANSWER_HEAD_CHARS,
     DEFAULT_MAX_SUMMARY_TOKENS,
     DEFAULT_MAX_TOKENS_BEFORE_SUMMARY,
@@ -25,6 +25,16 @@ from app.agent.short_memory import (
 
 def _pair(question: str, answer: str) -> list:
     return [HumanMessage(question), AIMessage(answer)]
+
+
+def test_config_key_checkpointer_literal_guard() -> None:
+    """P3-b（批次 2b §11 清偿，R8/R16 同口径字面护栏）：CONFIG_KEY_CHECKPOINTER
+    私有常量字面值护栏——langgraph 借出通道常量 `__pregel_checkpointer`（上游私有
+    演进面：常量更名/搬迁即显式红，防静默漂移使 configurable 借出失效=跨轮记忆
+    静默丢失）。"""
+    from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+
+    assert CONFIG_KEY_CHECKPOINTER == "__pregel_checkpointer"
 
 
 class TestHistoryWindowFromMessages:

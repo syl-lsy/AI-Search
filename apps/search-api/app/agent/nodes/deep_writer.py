@@ -30,7 +30,7 @@ finalize）。目录列表行不误触发（仅标题行匹配）。
   兜底之外的材料面显式常量，_MATERIAL_LIST_CAP 先例同构——reflect 侧同步同值）；
 - 六占位符模板消费（deep.report_writer）：sections_hint（outline 逐节标题+intent）/
   query_lang / cite_rules（=resolve_prompt("common.citation_rules")，fast.synthesis
-  同款先例）/ memory_block（M5 前恒空串，synthesis.py:451 先例）/
+  同款先例）/ memory_block（批次 2b 起消费 state.memory_block——synthesis 先例）/
   subagent_reports_block / sources_block。
 
 **失败语义（沿 reflect 兜底先例——盘点钉：单调用面无重试循环、兜底不终止）**：
@@ -293,8 +293,9 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
                 "sections_hint": _sections_hint(outline),
                 "query_lang": str(state.get("query_lang") or "en") if isinstance(state, dict) else "en",
                 "cite_rules": resolve_prompt("common.citation_rules"),
-                # M5 记忆→prompt 通道；启用前恒空（memory-api.md §2——synthesis 先例）
-                "memory_block": "",
+                # M5 批次 2b（memory-api.md §2 prompt 通道）：state.memory_block=成品块
+                # （包裹链在 TurnRunner 前置完成；空=渲染空串，现状逐字节——synthesis 先例）
+                "memory_block": str(state.get("memory_block") or "") if isinstance(state, dict) else "",
                 "subagent_reports_block": _subagent_reports_block(
                     state.get("subagent_reports") if isinstance(state, dict) else None
                 ),

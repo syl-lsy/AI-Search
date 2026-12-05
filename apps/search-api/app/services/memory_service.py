@@ -1,15 +1,16 @@
 """记忆域业务服务（ADR-M2：AsyncPostgresStore 唯一入口；memory-api.md §0a/§2/§3 +
-memory-data-model.md §3/§4.3/§6/§7.1；M5 批次 1 MB1）。
+memory-data-model.md §3/§4.3/§6/§7.1；M5 批次 1 MB1 落位、批次 2b 接线消费）。
 
-交付面（本批=MB1 记忆基建；**pack_injection 不接线 TurnRunner——挂接归 MB2 批次
-2b，G3 红线**）：
+交付面（批次 2b 起 pack_injection/save_explicit 已由 TurnRunner 接线消费——§2 图
+启动前注入钩子 / §3.1 rewrite·planner 产出后同步写入）：
 - CRUD：save_explicit（P0 显式「记住…」热路径）/ save_manual（P1 控制面手工添加）/
   list_items（§3.4 内存排序分页）/ get_item / delete_item / clear_memories
   （scope all|auto；scope=all 联动清空 profile 文档——v1.6）；
 - 语义检索：semantic_search（asearch query + filter={"validity": "current"}——只注入
   current，§6）；
-- 注入打包骨架：pack_injection（三通道分流 rewrite/prompt/profile + score_eff 四因子
-  复合分；门控顺序 incognito → memory_enabled → 检索，§0a/§2）；
+- 注入打包：pack_injection（三通道分流 rewrite/prompt/profile + score_eff 四因子
+  复合分；门控顺序 incognito → memory_enabled → 检索，§0a/§2；消费面=TurnRunner
+  `_apply_memory_injection`——SSE memory 事件归 MB4）；
 - 审计：memory_events 写（仅「已生效」变更；零 PII 原文——审计快照全部取自过门后
   终值；无痕拒绝/噪音丢弃/PII 拦截不落本表，§4.3 三注）；
 - 无痕门控入口：incognito=true 丢弃写指令路径（save_explicit 第 0 道门，先于
@@ -24,6 +25,7 @@ memory-data-model.md §3/§4.3/§6/§7.1；M5 批次 1 MB1）。
 规则 3 补偿语义），记忆写入失败则不落审计。主链路永不为记忆让路。
 """
 import asyncio
+import html
 import math
 import re
 import uuid as uuid_module
@@ -230,7 +232,7 @@ def estimate_tokens(text: str) -> int:
     """注入 token 预算估算（确定性启发式：CJK≈1 字符/token、其余≈4 字符/token）。
 
     骨架级判据（MB1）：预算裁剪的正确性依赖量级而非逐 token 精度；精确 tokenizer
-    口径归 MB2 批次 2b 消费面定稿。纯函数。
+    口径归批次 2b 接线时点定稿（已接线）。纯函数。
     """
     if not text:
         return 0
@@ -241,8 +243,8 @@ def estimate_tokens(text: str) -> int:
 
 @dataclass(frozen=True)
 class ExplicitSaveOutcome:
-    """save_explicit 结果（MB2 批次 2b 消费面据此决定 done.memory_saved /
-    memory_pii_rejected 投影——本批不接线）。
+    """save_explicit 结果（批次 2b TurnRunner 消费面据此决定 done.memory_saved /
+    memory_pii_rejected 投影——已接线，§5.1）。
 
     - saved：已写入（memory_id=store key）；
     - discarded_incognito：无痕轮丢弃（第 0 道门——不写不计数不审计不扫 PII，§0a）；
@@ -468,7 +470,7 @@ class MemoryService(BaseService):
         memory_enabled → PII 门 → 长度/去重 → 写入）。
 
         MB2 批次 2b 消费：TurnRunner 在 rewrite/planner 产出 memory_directive 后
-        同步调用（毫秒级、不占 SSE 时序）；本批不接线（G3）。
+        同步调用（毫秒级、不占 SSE 时序）；批次 2b 起由 TurnRunner 接线消费。
         """
         # 第 0 道门：无痕轮丢弃（§0a——指令丢弃不写不计数不审计不扫 PII；无痕拒绝
         # 不落 memory_events〔§7 辅助防线 5〕；连 settings 查询都可跳过）
@@ -749,7 +751,7 @@ class MemoryService(BaseService):
                 ).info()
         return deleted
 
-    # ---- 语义检索与注入打包（§2；pack_injection 本批为骨架，不接线 TurnRunner） ----
+    # ---- 语义检索与注入打包（§2；批次 2b 起 pack_injection 由 TurnRunner 接线消费） ----
 
     async def semantic_search(
         self,
@@ -779,8 +781,8 @@ class MemoryService(BaseService):
         incognito: bool,
         spec_payload: dict[str, Any] | None = None,
     ) -> InjectionPack:
-        """注入打包骨架（§2 时序：TurnRunner 图启动前调用；**本批不接线 TurnRunner**
-        ——MB2 批次 2b 消费本方法产出，G3 红线）。
+        """注入打包（§2 时序：TurnRunner 图启动前调用；批次 2b 起接线消费——
+        `_apply_memory_injection`；SSE memory 事件归 MB4）。
 
         门控顺序（§0a/§2 定稿）：incognito=true 整段跳过（不 embed 不检索不读
         profile、连 settings 查询都跳过）→ memory_enabled=false 跳过 → 注入。
@@ -872,7 +874,14 @@ class MemoryService(BaseService):
             if channel == "rewrite":
                 hints.append(item.text)
             else:
-                prompt_lines.append(f"- {item.text}")
+                # P1②（双评审修复轮）：prompt 通道进 <memory_context> 包裹前
+                # html.escape(quote=True) 硬边界——条目含字面 </memory_context> 会
+                # 提前闭合包裹、payload 抬升为提示词正文（接线后 live 面=间接注入
+                # 放大持久化）。与 synthesis._sources_block 同款硬边界（契约
+                # memory-data-model §7.3 辅助防线 3「与 ARCHITECTURE §6.4.3 外部
+                # 内容隔离同构」）。hints 通道（rewrite 模板裸行注入）无包裹可
+                # 击穿、维持原样。
+                prompt_lines.append(f"- {html.escape(item.text, quote=True)}")
             hits.append(
                 {
                     "memory_id": item.memory_id,
@@ -913,8 +922,9 @@ class MemoryService(BaseService):
                             cut += 1
                         markdown = markdown[:cut]
                         truncated = True
+                    # P1②（同上）：画像段进包裹前同款转义（markdown 含击穿序列同面同判）
                     profile_section = (
-                        f"\n\n### 用户画像\n\n{markdown}"
+                        f"\n\n### 用户画像\n\n{html.escape(markdown, quote=True)}"
                     )
                     profile_used = True
 

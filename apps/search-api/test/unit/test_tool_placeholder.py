@@ -12,7 +12,7 @@ import json
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.agent.tool_placeholder import (
+from app.agent.memory.tool_placeholder import (
     DEFAULT_KEEP_RECENT,
     ToolResultPlaceholderMiddleware,
     placeholderize_tool_results,
@@ -183,3 +183,75 @@ def test_args_summary_json_serialized() -> None:
     content = out[-1].content
     assert "知识库检索词" in content
     assert json.dumps  # noqa: B018 —— 形态自证（占位符经 json 序列化入参）
+
+
+class TestErrorStatusAwareness:
+    """P2-2（批次 2b §11 清偿，红先行）：占位符判定与构造纳入 ToolMessage.status=error
+    ——失败结果不得沿用「已省略（非空非失败）」失实标注；占位符透传原 status
+    （模型侧结构化失败通道不因占位符化丢失）。"""
+
+    @staticmethod
+    def _error_loop(results: list[tuple[str, str | None]]) -> list:
+        """(content, status) 对的最小子代理消息环。"""
+        messages: list = [HumanMessage("研究子课题")]
+        for i, (content, status) in enumerate(results):
+            messages.append(
+                AIMessage(
+                    "",
+                    tool_calls=[
+                        {"name": "web_search", "args": {"query": f"q{i}"}, "id": f"call-{i}", "type": "tool_call"}
+                    ],
+                    id=f"ai-{i}",
+                )
+            )
+            kw = {"status": status} if status is not None else {}
+            messages.append(
+                ToolMessage(content=content, tool_call_id=f"call-{i}", name="web_search", **kw)
+            )
+        messages.append(AIMessage("研究完成"))
+        return messages
+
+    def test_older_error_result_honest_failure_placeholder(self) -> None:
+        """旧失败结果占位符：失败诚实标注（「已省略（失败）」）、不再谎报「非空非失败」，
+        摘要段仍保留失败首行（原因摘要）。"""
+        messages = self._error_loop([("超时失败：上游无响应\n详情…", "error"), ("ok 结果", None), ("r3", None)])
+        out = placeholderize_tool_results(messages, keep_recent=2)
+        tools = [m for m in out if isinstance(m, ToolMessage)]
+        old = tools[0].content
+        assert "已省略（失败）" in old
+        assert "非空非失败" not in old
+        assert "超时失败" in old  # 失败原因摘要保留
+
+    def test_error_status_passthrough_on_placeholder(self) -> None:
+        """占位符 ToolMessage 透传原 status=error（结构化失败通道保真）。"""
+        messages = self._error_loop([("失败结果", "error"), ("ok", None), ("r3", None)])
+        out = placeholderize_tool_results(messages, keep_recent=2)
+        tools = [m for m in out if isinstance(m, ToolMessage)]
+        assert tools[0].status == "error"
+        assert tools[1].status is None or tools[1].status == "success"
+
+    def test_recent_error_result_keeps_full_text(self) -> None:
+        """recency 窗口内的失败结果保全文（占位符化只作用于窗口外——判定面不变）。"""
+        messages = self._error_loop([("a", None), ("b", None), ("失败详情全文", "error")])
+        out = placeholderize_tool_results(messages, keep_recent=1)
+        tools = [m for m in out if isinstance(m, ToolMessage)]
+        assert tools[-1].content == "失败详情全文"
+        assert tools[-1].status == "error"
+
+    def test_empty_error_result_never_placeholderized(self) -> None:
+        """空内容失败结果原样（空结果不伪装——判定面「非空」前提维持）。"""
+        messages = self._error_loop([("", "error"), ("b", None), ("c", None)])
+        out = placeholderize_tool_results(messages, keep_recent=1)
+        tools = [m for m in out if isinstance(m, ToolMessage)]
+        assert tools[0].content == ""
+
+    def test_placeholder_summary_segment_wrapped(self) -> None:
+        """P3-c（批次 2b §11 清偿）：占位符 summary 段补
+        `<external_content type="tool_placeholder">` 包裹——外部内容包裹纪律对
+        摘要派生段照常适用（剥标签后重包，防同名嵌套）。"""
+        messages = _loop(["结果正文\nURL: https://example.com", "r2", "r3"])
+        out = placeholderize_tool_results(messages, keep_recent=2)
+        old = [m for m in out if isinstance(m, ToolMessage)][0].content
+        assert '<external_content type="tool_placeholder">' in old
+        assert "</external_content>" in old
+        assert "结果正文" in old

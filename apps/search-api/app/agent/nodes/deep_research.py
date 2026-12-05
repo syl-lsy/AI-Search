@@ -136,7 +136,7 @@ from app.agent.tools.registry import (
     SearchChainUnavailable,
     ToolRegistry,
 )
-from app.agent.tool_placeholder import (
+from app.agent.memory.tool_placeholder import (
     ToolResultPlaceholderMiddleware,
     resolve_tool_placeholder_config,
 )

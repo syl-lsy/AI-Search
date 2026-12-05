@@ -46,8 +46,9 @@ ContentRejectedError（TurnRunner 走安全拒绝轮收束，api.md §7.4 v1.23�
 
 事件：stage(plan, done, extra.subtopics=N)（api.md §7.4 钉死形态）——running 由
 TurnRunner 图前发布（M2 批次 1，§4.3 无重复 seq），节点只发 done。memory_directive
-为 M5 记忆通道：解析但不写 state（DeepState 无该字段）、**不入事件面**（契约未钉键，
-批次 2 修复轮移除 done.extra 留档——M5 落地时随契约增量一并启用）。
+为 M5 批次 2b 显式记忆通道（memory-api.md §3.1，本批启用）：LLM 成功路径解析后写
+state.memory_directive（TurnRunner updates 捕获 → save_explicit）；零指令轮零键
+（G3）、恒不入事件面（批次 2 修复轮口径维持——反馈载体=done.memory_saved §5.1）。
 
 纯函数边界：节点无 DB/EventBus；提示词经 AssetCenter 内存快照解析（未启动回落内置
 默认）；LLM 工厂（build_chat_model）可注入可 mock——单测全 mock 零网络。
@@ -59,7 +60,7 @@ from typing import Any, Literal
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import RunnableConfig
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.agent.graphs.signals import emit_stage, emit_thinking
 from app.agent.nodes.hitl_override import emit_override_trace, override_fallback_errors
@@ -73,12 +74,13 @@ from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
 from app.agent.structured_reasoning import unwrap_structured
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
     format_history_block,
     history_window_from_messages,
     summary_context_block,
     window_turns_from_spec,
 )
+from app.agent.state import MemoryDirective, coerce_memory_directive
 from app.core.logger import AgentLog
 
 __all__ = [
@@ -139,7 +141,15 @@ class PlannerOutput(BaseModel):
     query_type: PlannerQueryType
     safety: SafetyFlag = "none"
     time_range: Literal["day", "week", "month", "year"] | None = None
-    memory_directive: str | None = None
+    # M5 批次 2b（memory-api.md §3.1 载体对象形态，本批启用）：缺省 None=常态零产出；
+    # 字符串形态（旧提示词）经 coerce 兼容；消费面=state.memory_directive → TurnRunner
+    # save_explicit（§7 来源白名单：planner 输入只有 query+线程消息）。
+    memory_directive: MemoryDirective | None = None
+
+    @field_validator("memory_directive", mode="before")
+    @classmethod
+    def _coerce_directive(cls, value: Any) -> Any:
+        return coerce_memory_directive(value)
     # M4 批次 1 段 2（REQ-023，nacos-config §1 v1.51 第七字段）：代码执行信号——
     # 布尔缺省 False（旧模板无本字段→模型不产出→pydantic 兜底，G3 零行为）；仅信号
     # 非决策，消费=guards 出口条件边（deep.code_exec_enabled ∧ 本字段，api.md §7.4
@@ -178,13 +188,21 @@ def _max_subagents(deep_section: Any) -> int:
 
 def _render_prompt(state: Mapping[str, Any], max_subagents: int) -> str:
     """deep.planner 模板渲染（占位符契约集 {type_rules, max_subagents, memory_hints,
-    query, history}；memory_hints 为 M5 通道、启用前恒空串）。"""
+    query, history}；memory_hints 为 M5 批次 2b 通道成品——TurnRunner 图前
+    pack_injection 注入 state.memory_hints，空表渲染空串=现状逐字节 G3）。"""
+    hints = state.get("memory_hints")
+    hints_lines = (
+        [str(hint).strip() for hint in hints if isinstance(hint, str) and hint.strip()]
+        if isinstance(hints, list)
+        else []
+    )
     return render_prompt(
         resolve_prompt("deep.planner"),
         {
             "type_rules": resolve_prompt("common.type_rules"),
             "max_subagents": str(max_subagents),
-            "memory_hints": "",  # M5 记忆→规划通道；启用前恒空（memory-api.md §2）
+            # M5 批次 2b：记忆→规划通道成品纯取值拼接（memory-api.md §2）
+            "memory_hints": "\n".join(hints_lines),
             "history": _format_history(state),
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：附图转写成品块——注入链已在 TurnRunner 前置步骤
@@ -242,13 +260,19 @@ async def _invoke(chain: Any, prompt: str, *, timeout_s: float, config: Any = No
 
 def _success_update(parsed: PlannerOutput, max_subagents: int) -> dict[str, Any]:
     """合法输出 → state 增量（五键；outline 落普通字典结构供 writer/research 消费）。"""
-    return {
+    update: dict[str, Any] = {
         "subtopics": _clamp_subtopics(parsed.subtopics, max_subagents),
         "outline": [section.model_dump() for section in parsed.outline],
         "query_type": parsed.query_type,
         "time_range": parsed.time_range,
         "needs_code_exec": bool(parsed.needs_code_exec),
     }
+    if parsed.memory_directive is not None:
+        # M5 批次 2b（memory-api.md §3.1，本批启用）：显式指令进 state.memory_directive
+        # ——TurnRunner updates 捕获后调 save_explicit（§7 来源白名单：planner 输入
+        # 只有 query+线程消息，网页/KB 内容零进入）；零指令轮零键（G3 逐字节）。
+        update["memory_directive"] = parsed.memory_directive.model_dump()
+    return update
 
 
 def _fallback_update(query: str, *, reason: str) -> dict[str, Any]:

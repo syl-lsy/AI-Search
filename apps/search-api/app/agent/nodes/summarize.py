@@ -32,7 +32,8 @@ from langchain_core.runnables import RunnableConfig
 from app.agent.guards import ensure_not_canceled
 from app.agent.llm import build_chat_model
 from app.agent.graphs.signals import emit_stage  # noqa: F401 —— 契约锚（本节点零发射）
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
+    max_summary_tokens,
     max_tokens_before_summary,
     plan_summarize_removals,
     should_summarize_messages,
@@ -80,7 +81,10 @@ async def summarize(state: Any, config: RunnableConfig | None = None) -> dict[st
 
     window_turns = window_turns_from_spec(spec)
     prior_summary = str(state.get("summary") or "").strip()
-    prompt = _SUMMARY_PROMPT.format(max_tokens=400)
+    # P2-1（批次 2b §11 清偿）：摘要长度预算读 spec.memory.short_term.max_summary_tokens
+    # （缺省 400，OQ-11 轮内快照——原硬编码 400 使该 spec 键成死键；spec 覆盖生效
+    # 测试见 test_summarize_node）
+    prompt = _SUMMARY_PROMPT.format(max_tokens=max_summary_tokens(spec))
     convo: list[Any] = [SystemMessage(content=prompt)]
     if prior_summary:
         convo.append(SystemMessage(content=summary_context_block(prior_summary)))

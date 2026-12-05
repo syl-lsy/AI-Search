@@ -21,7 +21,7 @@ synthesis 节点放行，§6.1/R14③），节点只累积 text → answer_md。
   场景同 direct（越界剔除全量清空 [n]）；模板缺该段时回落 direct 形态（灰度安全）；
 - **外部内容包裹**（§6.4.3 铁律）：来源逐条 `<external_content source="{url}" type="web">`
   包裹（声明行在提示词内）；历史块/memory_block 为**声明行软防线**（模型转述产物，
-  低风险层级——P2 裁决）；memory_block M5 前恒空串；
+  低风险层级——P2 裁决）；memory_block 批次 2b 起消费 state（TurnRunner pack_injection 成品，空=现状逐字节）；
 - **失败语义（v1.59 增量 A 重写收束面）**：全源失败防御性短路（主短路在 merge_dedupe）；
   LLM 失败按**错误三档分级**重试（B11 P1a / ARCH §6.2 v1.49）——连接类（httpx transport /
   单调用包络超时 / openai 连接形态）走 `spec.fast.retry.connection` 长窗指数退避
@@ -66,7 +66,7 @@ from app.agent.graphs.signals import emit_fallback_token, emit_stage, emit_think
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.tools.registry import SearchChainUnavailable
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
     recall_block_from_messages,
     window_turns_from_spec,
 )
@@ -559,7 +559,10 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
             "query_lang": str(state.get("query_lang") or "en"),
             "cite_rules": resolve_prompt("common.citation_rules"),
             "history_block": history_block,
-            "memory_block": "",  # M5 记忆→prompt 通道；启用前恒空（memory-api.md §2）
+            # M5 批次 2b（memory-api.md §2 prompt 通道）：state.memory_block=成品块
+            # （<memory_context> 半信任包裹由 pack_injection 承载；空=渲染空串，现状
+            # 逐字节 G3）
+            "memory_block": str(state.get("memory_block") or ""),
             "sources_block": _sources_block(fused_for_prompt),
             "query": query,
         },

@@ -283,6 +283,10 @@ async def test_post_threads_success_and_turn_events_reconciliation(
         assert stage["duration_ms"] is not None
         assert _assert_utc_iso(stage["started_at"])
     assert detail["stages"][2]["label"] == "综合中"  # write 节点 label 透传
+    # B23 v1.52 label 省略口径（反向断言，与上方 write 透传成对）：缺 label 的阶段帧
+    # 键省略、不写空串——rewrite/search done 帧恒无该键（REST 序列化不得把缺 label
+    # 写死空串，api.md §2.5 v1.52 label 空串语义钉注）
+    assert all("label" not in s for s in detail["stages"][:2])
     # B23 v1.52 口径：stub 假图轮无 reasoning delta → 各阶段段无思考链，thinking 键省略
     # （可选键白名单不掩盖该语义——逐条显式断言）
     assert all("thinking" not in stage for stage in detail["stages"])

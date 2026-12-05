@@ -56,6 +56,11 @@ _ARGS_SUMMARY_MAX = 120
 _HEADLINE_MAX = 80
 #: 诚实省略标记（契约模板逐字成分——防模型误读为失败）
 PLACEHOLDER_OMITTED_MARK = "已省略（非空非失败）"
+#: 失败结果诚实省略标记（批次 2b P2-2：status=error 甄别——失败不谎报「非空非失败」）
+PLACEHOLDER_FAILED_MARK = "已省略（失败）"
+#: 占位符摘要段包裹类型（批次 2b P3-c：外部内容包裹纪律——摘要段自外部工具结果派生，
+#: 以独立 type 标注来源形态，与 ARCH §6.4.3 包裹隔离同构）
+PLACEHOLDER_WRAP_TYPE = "tool_placeholder"
 
 
 def resolve_tool_placeholder_config(spec: Any) -> tuple[bool, int]:
@@ -156,6 +161,9 @@ def placeholderize_tool_results(
     args_map = _args_by_call_id(messages)
     # keep=0 边界：全部结果进占位符面（[:-0] 空切片陷阱——显式分支）
     older = tool_messages if keep == 0 else tool_messages[:-keep]
+    # P2-2（批次 2b）：判定面维持「非空」前提（空结果不伪装——含空失败结果），
+    # **构造面纳入 status=error 甄别**：失败结果占位符改用失败诚实标注（不谎报
+    # 「非空非失败」）+ 原 status 透传（模型侧结构化失败通道不因占位符化丢失）。
     placeholder_ids = {id(m) for m in older if str(m.content or "").strip()}
     out: list[BaseMessage] = []
     for message in messages:
@@ -166,18 +174,29 @@ def placeholderize_tool_results(
         content = str(message.content or "")
         summary = _headline(content)
         args_segment = f" {args}" if args else ""
-        summary_segment = f" → {summary}" if summary else ""
+        # P3-c（批次 2b）：摘要段补 <external_content type="tool_placeholder"> 包裹
+        # （摘要自外部工具结果派生——包裹纪律照常适用；剥标签后重包防同名嵌套）
+        summary_segment = (
+            f' → <external_content type="{PLACEHOLDER_WRAP_TYPE}">{summary}</external_content>'
+            if summary
+            else ""
+        )
+        is_error = getattr(message, "status", None) == "error"
+        omitted_mark = PLACEHOLDER_FAILED_MARK if is_error else PLACEHOLDER_OMITTED_MARK
         placeholder = (
             f"[tool:{message.name or 'tool'}{args_segment}{summary_segment}"
-            f"（约 {len(content)} 字符；{PLACEHOLDER_OMITTED_MARK}）]"
+            f"（约 {len(content)} 字符；{omitted_mark}）]"
         )
-        out.append(
-            ToolMessage(
-                content=placeholder,
-                tool_call_id=message.tool_call_id,
-                name=message.name,
-            )
+        placeholder_message = ToolMessage(
+            content=placeholder,
+            tool_call_id=message.tool_call_id,
+            name=message.name,
         )
+        if is_error:
+            # P2-2：原 status 透传（ToolMessage.status 默认 None——仅 error 覆写，
+            # 非 error 占位符维持缺省形态零变化）
+            placeholder_message.status = "error"
+        out.append(placeholder_message)
     return out
 
 

@@ -300,8 +300,55 @@ class TestProductionTopologyTrigger:
 
 
 class TestModelBuild:
-    def test_build_summarize_model_speed_off(self) -> None:
-        """批次 0 钉版：别名 chat-speed、thinking off（extra_body 含禁思考键组）。"""
-        model = summarize_module.build_summarize_model()
-        # init_chat_model 产物：模型名回读（网关别名透传）
-        assert "chat-speed" in str(getattr(model, "model_name", "") or getattr(model, "model", ""))
+    def test_build_summarize_model_speed_off(self, monkeypatch) -> None:
+        """批次 0 钉版：别名 chat-speed、thinking off（extra_body 含禁思考键组）。
+
+        P3-a（批次 2b §11 清偿）：直构真 LLM 工厂改 monkeypatch
+        `langchain.chat_models.init_chat_model`（build_chat_model 函数内延迟导入
+        该符号——无凭据环境零真构造，红形态=无凭据实例化失败/网络面）；
+        断言面=工厂参数（别名/禁思考键组），不触网关。"""
+        import json as _json
+
+        captured: dict = {}
+
+        def _fake_init_chat_model(**kwargs):
+            captured.update(kwargs)
+            return object()  # 零真模型——断言只在工厂参数面
+
+        import langchain.chat_models as _chat_models
+
+        monkeypatch.setattr(_chat_models, "init_chat_model", _fake_init_chat_model)
+        summarize_module.build_summarize_model()
+        assert captured.get("model") == "chat-speed"  # MQ-3：记忆族 Speed 档
+        extra_body = captured.get("extra_body") or {}
+        assert _json.dumps(extra_body, ensure_ascii=False)  # extra_body 为 JSON 可序列化 dict
+        # thinking off：禁思考键组在位（批次 0 钉版形态——think/enable_thinking 关键字）
+        assert any(
+            key in extra_body for key in ("think", "enable_thinking")
+        ), f"extra_body 缺禁思考键组：{extra_body!r}"
+
+
+class TestSpecCoverage:
+    """P2-1（批次 2b §11 清偿）：摘要长度预算读 spec.memory.short_term.
+    max_summary_tokens——spec 覆盖生效（原硬编码 400 使该键成死键）。"""
+
+    async def test_max_summary_tokens_spec_override(self, fake_model: _FakeModel) -> None:
+        """spec 覆盖值进模板（250 ≠ 400 缺省）；缺省回落 400。"""
+        await summarize({"messages": _long_messages(), "spec": _spec(threshold=100, max_summary_tokens=250)})
+        assert len(fake_model.calls) == 1
+        system_texts = [
+            getattr(m, "content", "")
+            for m in fake_model.calls[0]["messages"]
+            if isinstance(getattr(m, "content", ""), str)
+        ]
+        assert any("250" in text for text in system_texts), system_texts
+        assert not any("400" in text for text in system_texts)
+
+    async def test_max_summary_tokens_default_400(self, fake_model: _FakeModel) -> None:
+        await summarize({"messages": _long_messages(), "spec": _spec(threshold=100)})
+        system_texts = [
+            getattr(m, "content", "")
+            for m in fake_model.calls[0]["messages"]
+            if isinstance(getattr(m, "content", ""), str)
+        ]
+        assert any("400" in text for text in system_texts)

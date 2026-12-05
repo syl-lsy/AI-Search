@@ -694,7 +694,9 @@ async def test_execute_regenerate_deep_success_contract_events() -> None:
 
     payload = graph.payloads[0]
     assert payload["mode"] == "deep"
-    assert payload["history"] == []  # 不重跑 planner（指代消解不适用）
+    # P2-5（批次 2b §11 清偿）：`history` 死键删除——history/history_recall 两键已随
+    # 批次 2a ADR-M3 下线（DeepState 无该键）；不重跑 planner 的语义由微图拓扑承载
+    assert "history" not in payload
     assert payload["collected_sources"] == [
         {"ref_no": 1, "url": "https://a/1", "title": "来源 1", "snippet": "片段",
          "source_type": "web", "score": 0.0},

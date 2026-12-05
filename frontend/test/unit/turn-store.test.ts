@@ -1290,6 +1290,43 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
     expect(store.turns[TURN_ID]!.thinkingByStage['write#1']).toBe('新思考')
   })
 
+  it('对账簿记重建（B23 复核 P2）：对账重建两段 write 轮后再收 regenerate 的 stage(write,running)——三行共存（write#0/#1 不被覆盖、write#0 思考链不被误删、新段 write#2 追加）', async () => {
+    // 刷新/新标签页形态：REST 对账重建已 regenerate 轮（stages 含 write#0/write#1，终态带思考链）
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'degraded',
+      degraded: true,
+      degraded_reason: 'source_failure',
+      answer_md: 'REST 旧答案',
+      stages: [
+        { stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null, thinking: '首段思考' },
+        { stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null, thinking: '次段思考' },
+      ],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    // 对账后簿记重建：终态轮无 running 段（runningSeg 清位）
+    expect(turn.runningSeg).toBeNull()
+
+    mockedPost.mockResolvedValueOnce({ turn_id: TURN_ID, status: 'running' })
+    await store.regenerate(TURN_ID)
+    // 二次 regenerate 的新 running 帧：段序自 REST 既有最大序号顺延 → 追加 write#2 行（不覆写旧行）
+    store.applyEvent(TURN_ID, wire(10, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
+
+    const writeRows = turn.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(3)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'done' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'done' })
+    expect(writeRows[2]).toMatchObject({ segId: 'write#2', status: 'running', label: '综合中' })
+    // REST 回填的既有段思考链不被清空重渲边界分支误删（「原时间线+追加段」口径）
+    expect(turn.thinkingByStage['write#0']).toBe('首段思考')
+    expect(turn.thinkingByStage['write#1']).toBe('次段思考')
+    expect(turn.thinkingByStage['write#2']).toBeUndefined() // 新段清位
+    // 新段 thinking delta 落 write#2（簿记顺延生效）
+    store.applyEvent(TURN_ID, wire(11, 'thinking', { delta: '新段思考', stage_key: 'write' }))
+    expect(turn.thinkingByStage['write#2']).toBe('新段思考')
+  })
+
   it('409006（进行中重复点击/前置不满足）：toast 服务端 message + 状态不清空不订阅（轮保持原终态可再次点击）', async () => {
     const { store } = await seededDegraded()
     const turn = store.turns[TURN_ID]!

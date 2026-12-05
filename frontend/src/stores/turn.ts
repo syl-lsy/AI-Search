@@ -122,6 +122,18 @@ export function stageSegmentId(stageKey: StageKey, ordinal: number): string {
   return `${stageKey}#${ordinal}`
 }
 
+/**
+ * 段标识解析（stageSegmentId 逆运算；B23 复核 P2 提取——segId 格式 `${stage_key}#${段序}`
+ * 的解析单点收敛，对账簿记重建面与未来消费方共用，避免多处手写解析与构造面漂移）。
+ * ordinal 非法（缺 # / 非数字）兜底 0；stage_key 现行值域不含 '#'，lastIndexOf 兼容防御。
+ */
+export function parseStageSegmentId(segId: string): { stageKey: string; ordinal: number } {
+  const hashIdx = segId.lastIndexOf('#')
+  if (hashIdx < 0) return { stageKey: segId, ordinal: 0 }
+  const parsed = Number.parseInt(segId.slice(hashIdx + 1), 10)
+  return { stageKey: segId.slice(0, hashIdx), ordinal: Number.isNaN(parsed) ? 0 : parsed }
+}
+
 /** decideApproval 决策结果（批次 3 评审 L7：ok=false 时 message=服务端/网络错误文案，供弹层内错误条呈现） */
 export interface ApprovalDecisionResult {
   ok: boolean
@@ -321,6 +333,30 @@ function ensureSegment(turn: TurnState, stageKey: StageKey): string {
   const ordinal = turn.segSeq[stageKey] ?? 0
   turn.segSeq[stageKey] = ordinal
   return stageSegmentId(stageKey, ordinal)
+}
+
+/**
+ * 对账后段簿记重建（B23 复核 P2）：reconcile 以 stagesFromRecords 整表重建 turn.stages
+ * （每行 segId 就位）但 segSeq/runningSeg 簿记不动——刷新/新标签页打开已 regenerate 轮
+ * （stages 含 write#0/#1）后再点 regenerate 时 upsertStage 读到 prev===undefined →
+ * restarts=false → 新 running 帧就地覆写 write#1 行 + 边界分支误删 REST 回填的
+ * thinkingByStage['write#0']（违反 §2.5 regenerate「原时间线+追加段」口径）。
+ * 重建语义：segSeq[stageKey] = max(现有值, 该 key 行内最大 ordinal)——新追加段自既有最大
+ * 序号顺延（write#0/#1 → 下一 ordinal=2）、Math.max 不回退运行中轮的活跃簿记；
+ * runningSeg 按 running 行重建（终态轮无 running 行 → null，清位对账前残留标识）。
+ */
+function rebuildSegmentBookkeeping(turn: TurnState): void {
+  const maxOrdinal = new Map<string, number>()
+  let runningRow: string | null = null
+  for (const stage of turn.stages) {
+    const { stageKey, ordinal } = parseStageSegmentId(stage.segId)
+    maxOrdinal.set(stageKey, Math.max(maxOrdinal.get(stageKey) ?? 0, ordinal))
+    if (stage.status === 'running') runningRow = stage.segId
+  }
+  for (const [stageKey, ordinal] of maxOrdinal) {
+    turn.segSeq[stageKey] = Math.max(turn.segSeq[stageKey] ?? 0, ordinal)
+  }
+  turn.runningSeg = runningRow
 }
 
 /** 该轮是否存在任何非空思考链段（生命周期 14 清空重渲边界条件；v1.49 取代 thinking_md 判据） */
@@ -1017,6 +1053,10 @@ export const useTurnStore = defineStore('turn', () => {
     turn.sources = [...detail.sources]
     turn.images = [...detail.images]
     turn.stages = stagesFromRecords(detail.stages)
+    // B23 复核 P2：行 segId 已就位而 segSeq/runningSeg 簿记不重建的话，此轮再收 regenerate
+    // 的 stage(write,running) 会就地覆写旧行 + 误删既有段思考链——按行回填簿记（段序顺延、
+    // runningSeg 按 running 行重建；终态轮无 running 行 → null）。
+    rebuildSegmentBookkeeping(turn)
     // B23（v1.49，恢复三口径②——终态轮回看/刷新/缓冲过 TTL）：2.5 stages[].thinking 按
     // (stage_key, 段序) 回填 thinkingByStage（REST 为准源取代 v1.4「回看态不渲染思考流」）。
     // 仅键存在且非空才覆写：运行中对账（2.5 无 thinking 键）与崩溃 failed 轮（无聚合行，

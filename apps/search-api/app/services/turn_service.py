@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+from contextlib import asynccontextmanager
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -119,12 +120,13 @@ from app.utils.history_recall import (
     HISTORY_RECALL_RECENT_ANSWER_CHARS,
     extract_answer_skeleton,
 )
-from app.agent.short_memory import (
+from app.agent.memory.short_memory import (
     ADR_M3_ANSWER_HEAD_CHARS,
     history_window_from_messages,
     window_turns_from_spec,
 )
 from app.db.langgraph_store import get_checkpointer
+from app.services.memory_service import InjectionPack, MemoryService
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
 from app.services.followups_service import (
@@ -401,7 +403,7 @@ _DEFAULT_TURN_TIMEOUT_S: dict[str, float] = {"fast": 120.0, "deep": 600.0}
 # 历史装配窗口常量（HISTORY_WINDOW_TURNS=6 / HISTORY_ANSWER_HEAD_CHARS=200）已随
 # M5 批次 2a ADR-M3 history 注入下线而废除：短期记忆改由 checkpointer messages 通道
 # 管理（窗口=spec.memory.short_term.window_turns，缺省 6；答案头=ADR-M3 沉淀口径
-# ≤500 chars——挂账「fast 追问 200 字重定窗」的新窗，见 app/agent/short_memory.py）。
+# ≤500 chars——挂账「fast 追问 200 字重定窗」的新窗，见 app/agent/memory/short_memory.py）。
 
 # 历史纳入状态口径常量（_HISTORY_STATUSES）随 history_statement SQL 一并下线；
 # 等价语义由沉淀/窗口两侧承担：AIMessage 只在 completed/degraded（含兜底）终态
@@ -641,8 +643,10 @@ def _messages_gate(
 
 #: thinking delta 的 `stage_key` 值域（api.md §7.2 v1.52/v1.54，B23/REQ-070）：
 #: messages 门控放行节点（fast synthesis / deep writer / regenerate 微图 writer）恒
-#: `write`；`plan`（deep planner）/ `reflect`（deep reflect，回路节点可多段）自 v1.54
-#: 扩面经节点内 custom 通道可达。**映射表是唯一来源**——不得透传 `langgraph_node`
+#: `write`；`plan`（deep planner）/ `reflect`（deep reflect）自 v1.54 扩面经节点内
+#: custom 通道可达——reflect 回路多次 LLM 调用**合并单段**，同 key 多段仅 regenerate
+#: 跨独立运行出现（与 `_finalize_thinking_segment` docstring 同口径）。
+#: **映射表是唯一来源**——不得透传 `langgraph_node`
 #: 原名（子图节点名与 stage_key 枚举不同名）。
 _THINKING_STAGE_KEYS: frozenset[str] = frozenset({"plan", "reflect", "write"})
 
@@ -964,7 +968,8 @@ async def get_turn_detail(
     # §2.5 stages[].thinking 重建源（v1.52/v1.54 增，B23/REQ-070）：thinking **聚合行**
     # （payload 含 stage_key+content）按 seq 升序；delta 帧不落库但防御过滤（仅收
     # content 非空行）。按 (stage_key, 段序) 一一对应——第 N 个该 key 的 stages 条目
-    # ↔ 第 N 条同 key 聚合行（regenerate 多 write 段 / reflect 回路多段）
+    # ↔ 第 N 条同 key 聚合行（多段只在跨独立运行时出现：regenerate 多 write 段；
+    # reflect 回路多次 LLM 调用合并单段，不产多段）
     thinking_event_rows = (
         await session.scalars(
             select(TurnEvent)
@@ -1234,6 +1239,16 @@ class _RunContext:
     vision_timing: dict[str, Any] | None = None
     vision_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     vision_note: str = ""
+    # M5 批次 2b 显式记忆面（memory-api.md §3.1/§5.1）：
+    # - `memory_saved`：本轮 save_explicit 写入成功计数（done.memory_saved 投影源，
+    #   仅 >0 时出现——§5.1 逐字）；
+    # - `memory_pii_rejected`：显式指令命中 PII 门硬拦（done.memory_pii_rejected
+    #   投影源——api.md v1.32 可选 boolean 恒 true 仅拦截轮出现）；
+    # - `memory_diagnostics`：runner 层 PII 拦截诊断累积（{stage, reason:pii_rejected}
+    #   图内诊断形态——done.diagnostics 合流源，非 API 面，零 payload）。
+    memory_saved: int = 0
+    memory_pii_rejected: bool = False
+    memory_diagnostics: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -1318,6 +1333,7 @@ class ThreadScheduler:
         regenerate_graph_override: Any = None,
         deep_regenerate_graph_override: Any = None,
         checkpointer_provider: Any = None,
+        memory_service_factory: Any = None,
     ) -> None:
         self._bus = bus
         self._session_factory = (
@@ -1333,6 +1349,11 @@ class ThreadScheduler:
         # 通路。单测 None=不注入（无 checkpointer 面，图行为与现状逐字节）；生产由
         # start_thread_scheduler 装配 get_checkpointer。
         self._checkpointer_provider = checkpointer_provider
+        # M5 批次 2b 显式记忆装配（memory-api.md §3.1）：零参 callable → async 上下文
+        # 管理器 → MemoryService（store 单例 + 短事务 session——TurnRunner 例外先例：
+        # 退出时 commit）。None=缺省生产装配（`_default_memory_service_factory`）；
+        # 单测注入假体（零 store/零 DB 依赖）。
+        self._memory_service_factory = memory_service_factory
         # regenerate 微图（api.md §2.12 / 决策 10）：None = 用模块级单例（import 一次
         # 编译一次）；单测/联装可注入假体。deep 分支同构注入面（§2.12 v1.28）
         self._regenerate_graph = regenerate_graph_override
@@ -2795,7 +2816,10 @@ class ThreadScheduler:
                 "mode": "deep",
                 "query": ctx.query,
                 "chat_model_key": chat_model_key,
-                "history": [],  # 不重跑 planner（指代消解不适用——query 原样撰写）
+                # P2-5（批次 2b §11 清偿，MQ-2 收尾）：`"history": []` 死键删除——
+                # history/history_recall 两键已随批次 2a ADR-M3 下线（FastState/
+                # DeepState 无该键，写入即被状态投影丢弃）；不重跑 planner 的语义由
+                # 微图拓扑本身承载（START→writer，指代消解不适用——query 原样撰写）。
                 "query_lang": ctx.query_lang,
                 "spec": dict(ctx.spec_payload),
                 "images": [],
@@ -2820,7 +2844,8 @@ class ThreadScheduler:
                 "mode": "fast",
                 "query": ctx.query,
                 "chat_model_key": chat_model_key,
-                "history": [],  # synthesis 不消费历史（不重检索、不改写）
+                # P2-5（批次 2b §11 清偿）：死键删除（同上注——键已随 ADR-M3 下线；
+                # synthesis 不消费历史的语义由微图拓扑承载——不重检索、不改写）
                 "query_lang": ctx.query_lang,
                 "spec": dict(ctx.spec_payload),
                 "images": [],  # images 不重发（§2.12）
@@ -3630,7 +3655,8 @@ class ThreadScheduler:
         # 裸覆盖下本注释「时序先验已实证满足」与实际代码矛盾）后才到达本发射点；
         # 安全聚合形态（白名单 code/stage 两键 + 聚合计数，turn_diagnostics 共享
         # 实现），无诊断不带键。_finish_degraded_with_error 等异常收束路径无
-        # final_state 载荷（键可省=零诊断不携带）。
+        # final_state 载荷（键可省=零诊断不携带）。M5 批次 2b：runner 层 PII 拦截
+        # 诊断（memory_diagnostics）与图内 errors/vision 码合流同一聚合。
         done_business: dict[str, Any] = {
             "finish": finish,
             "degraded": degraded,
@@ -3639,11 +3665,22 @@ class ThreadScheduler:
             "source_count": ctx.sources_count,
             "usage": usage,
         }
-        # M4 批次 3：runner 层 vision 诊断（契约三码）与图内 errors 合流同一聚合
+        # M5 批次 2b（memory-api.md §5.1 / api.md §7.2 v1.32 冻结形态；发布点沿 2a
+        # settle 先例=_persist_terminal 后 done 前）：memory_saved=int 仅 >0 出现；
+        # memory_pii_rejected=boolean 恒 true 仅拦截轮出现（互补——拦截轮
+        # memory_saved 不出现）；无痕轮 save_explicit 第 0 道门丢弃→两键恒不出现。
+        if ctx.memory_saved > 0:
+            done_business["memory_saved"] = ctx.memory_saved
+        if ctx.memory_pii_rejected:
+            done_business["memory_pii_rejected"] = True
+        # M4 批次 3：runner 层 vision 诊断（契约三码）与图内 errors 合流同一聚合；
+        # M5 批次 2b：runner 层 PII 拦截诊断（memory_diagnostics）并入同面
         # （aggregate_diagnostics 非 list 防御跳过——图侧畸形值不影响 vision 码）
         raw_state_errors = final_state.get("errors")
         raw_state_errors = raw_state_errors if isinstance(raw_state_errors, list) else []
-        diagnostics = aggregate_diagnostics([*raw_state_errors, *ctx.vision_diagnostics])
+        diagnostics = aggregate_diagnostics(
+            [*raw_state_errors, *ctx.vision_diagnostics, *ctx.memory_diagnostics]
+        )
         if diagnostics:
             done_business["diagnostics"] = diagnostics
         # B23/REQ-070（v1.52）：思考链聚合帧 flush——恒早于 done（序列不变量）
@@ -3799,6 +3836,13 @@ class ThreadScheduler:
         `thinking_segments`（B23/REQ-070 v1.52）：已收口阶段段思考链——取消轮同样在
         done 前 flush 聚合帧（未收口段无 stages 条目、不产聚合帧，见
         `_finalize_thinking_segment`）。
+
+        **P2-3（批次 2b §11 清偿，2026-12-05 用户裁定）**：canceled-with-answer 打断
+        轮**恢复纳入短期记忆沉淀**（旧 history 口径含 canceled 有答案轮——ADR-M3 机制
+        迁移时被排除，本批恢复纳入；`merge_stages=True` 的 regenerate 取消路径除外
+        ——该轮原答案在原 completed 轮已沉淀、追加=历史窗重复条目）。failed/无答案
+        轮仍不沉淀（`_settle_thread_answer` docstring 口径同步修正——原「等价旧纳入
+        口径」表述随本恢复废止）。
         """
         ctx_like = _RunContext(turn_id=turn_id, thread_id=thread_id)
         outcome = await self._persist_terminal(
@@ -3814,6 +3858,32 @@ class ThreadScheduler:
         if outcome is None:
             return  # 终态竞态落败（图收尾已完成）：跳过 done 发布，防双终态
         _, duration_ms = outcome
+        # P2-3：canceled-with-answer 沉淀（先于 done——「轮终态即记忆终态」时序同
+        # _finish_completed；读回 answer_md 短事务只读一次；增强层失败 WARN 不阻塞）。
+        # 仅 fresh 轮取消路径（merge_stages=False）；spec 快照取当前态（脱敏管道输入，
+        # OQ-11 轮内快照语义对已取消轮不适用——读当前快照沿控制面同款口径）。
+        if not merge_stages:
+            try:
+                canceled_turn = await self._load_turn(turn_id)
+                canceled_answer = (
+                    str(canceled_turn.answer_md)
+                    if canceled_turn is not None and canceled_turn.answer_md
+                    else ""
+                )
+                if canceled_answer.strip():
+                    await self._settle_thread_answer(
+                        ctx_like,
+                        answer_md=canceled_answer,
+                        spec_payload=self._capture_spec_payload(),
+                    )
+            except Exception as exc:  # noqa: BLE001 —— 增强层降级（不阻塞 canceled 收尾）
+                AgentLog(
+                    message=(
+                        "canceled-with-answer 沉淀前置读回失败（跳过沉淀，不阻塞收尾）："
+                        f"{type(exc).__name__}: {str(exc)[:200]}"
+                    ),
+                    graph="turn_runner",
+                ).warning()
         if thinking_segments:
             await self._flush_thinking_segments(ctx_like, thinking_segments)
         await self._publish_and_persist(
@@ -3901,18 +3971,21 @@ class ThreadScheduler:
         )
         # B23/REQ-070（v1.52）：思考链聚合帧 flush（恒早于 done）
         await self._flush_thinking_aggregates(ctx)
-        await self._publish_and_persist(
-            ctx,
-            "done",
-            {
-                "finish": "degraded",
-                "degraded": True,
-                "degraded_reason": None,
-                "duration_ms": duration_ms,
-                "source_count": ctx.sources_count,
-                "usage": usage,
-            },
-        )
+        fallback_done: dict[str, Any] = {
+            "finish": "degraded",
+            "degraded": True,
+            "degraded_reason": None,
+            "duration_ms": duration_ms,
+            "source_count": ctx.sources_count,
+            "usage": usage,
+        }
+        # M5 批次 2b（memory-api.md §5.1；发布点沿 settle 先例）：兜底 degraded 轮的
+        # rewrite 早已产出——显式写入计数照常投影（形态同 _finish_completed）
+        if ctx.memory_saved > 0:
+            fallback_done["memory_saved"] = ctx.memory_saved
+        if ctx.memory_pii_rejected:
+            fallback_done["memory_pii_rejected"] = True
+        await self._publish_and_persist(ctx, "done", fallback_done)
         self._nudge_thread(ctx.thread_id)
 
     async def _finish_degraded_with_error(
@@ -3960,18 +4033,21 @@ class ThreadScheduler:
         # B23/REQ-070（v1.52）：思考链聚合帧 flush（恒早于 error/done）
         await self._flush_thinking_aggregates(ctx)
         await self._publish_and_persist(ctx, "error", error_payload)
-        await self._publish_and_persist(
-            ctx,
-            "done",
-            {
-                "finish": "degraded",
-                "degraded": True,
-                "degraded_reason": degraded_reason,
-                "duration_ms": duration_ms,
-                "source_count": ctx.sources_count,
-                "usage": {},
-            },
-        )
+        degraded_done: dict[str, Any] = {
+            "finish": "degraded",
+            "degraded": True,
+            "degraded_reason": degraded_reason,
+            "duration_ms": duration_ms,
+            "source_count": ctx.sources_count,
+            "usage": {},
+        }
+        # M5 批次 2b（§5.1）：该路径 rewrite/planner 早已产出——指令若已同步写入，
+        # 计数照常投影（形态同 _finish_completed；发布点=done 前）
+        if ctx.memory_saved > 0:
+            degraded_done["memory_saved"] = ctx.memory_saved
+        if ctx.memory_pii_rejected:
+            degraded_done["memory_pii_rejected"] = True
+        await self._publish_and_persist(ctx, "done", degraded_done)
         self._nudge_thread(ctx.thread_id)
 
     # ---- 调度循环（BackgroundTask 入口：commit 后触发；DB 为事实源 + event 加速）----
@@ -4187,9 +4263,13 @@ class ThreadScheduler:
         checkpointer messages 通道（跨轮短期记忆的「答」侧；「问」侧=本轮入口注入的
         HumanMessage）。
 
-        - 调用面：completed/degraded（含 synthesis 兜底）有答案终态；failed/无答案
-          轮不沉淀（等价旧历史纳入口径「failed/无答案轮不产 a_head」）；regenerate
-          微图不借 checkpointer（调用面不达）；resume 轮正常沉淀（阶段 2 完成面）。
+        - 调用面：completed/degraded（含 synthesis 兜底）有答案终态 + **canceled
+          with-answer 打断轮（批次 2b P2-3 恢复纳入——2026-12-05 用户裁定，旧 history
+          口径本就含 canceled 有答案轮；「机制迁移不改语义原则」的回归修正）**；
+          failed/无答案轮不沉淀（旧历史纳入口径「failed/无答案轮不产 a_head」维持，
+          该半句的「等价」表述随 canceled 恢复纳入而废止）；regenerate 微图不借
+          checkpointer（调用面不达；regenerate 期间取消轮不重复沉淀——原答案已在原
+          completed 轮沉淀）；resume 轮正常沉淀（阶段 2 完成面）。
         - 脱敏：与历史行集同一管道（messages 即历史载体——PII 出域缺口修复语义在
           沉淀入口延续；safety 关（kill switch）原样直通）。
         - 失败语义=增强层（memory-api §0）：任何异常 WARN 后返回，不影响轮终态与
@@ -4280,6 +4360,136 @@ class ThreadScheduler:
                 ),
                 graph="turn_runner",
             ).warning()
+
+    # ---- M5 批次 2b：记忆注入钩子与显式写入（memory-api.md §2/§3.1）----
+
+    def _default_memory_service_factory(self) -> Any:
+        """生产装配（memory_service 唯一 store 入口，ADR-M2）：async 上下文管理器
+        yield MemoryService——store 取 dependencies.get_store 单例、session 取
+        self._session_factory 短事务（TurnRunner 例外先例：退出时 commit——service
+        只 flush 的缺省纪律在 TurnRunner 短事务面放开，_persist_terminal 同款）。
+        get_store 未启动 fail-fast RuntimeError → 调用方按 REQ-035 增强层降级 WARN。"""
+
+        @asynccontextmanager
+        async def _cm():
+            from app.dependencies import get_store
+
+            store = get_store()
+            async with self._session_factory() as session:
+                yield MemoryService(session, store)
+                await session.commit()
+
+        return _cm()
+
+    async def _apply_memory_injection(
+        self, ctx: "_RunContext", turn: Any, initial_state: dict[str, Any]
+    ) -> None:
+        """图启动前记忆注入（memory-api.md §2 时序；调用点=首 stage 发布后、astream
+        前——M4 vision 前置步骤同款先例，ARCH §4.3「首个 stage ≤1s」不被注入检索
+        阻塞；resume 轮同样执行）。
+
+        门控顺序（§0a 矩阵第 1 行 + §2 定稿）：**incognito=true → 直接跳过**（不调
+        service、连 settings 查询都不发生——无痕优先短路）→ memory_enabled=false →
+        跳过（service 层门）→ 否则 pack_injection（OQ-46 v1 dense 通道：asearch
+        validity=current 池 → score_eff=relevance×importance×confidence×decay 逐条
+        → inject_min_score 过滤 → inject_top_k+max_inject_tokens 双帽；通道分流
+        source/language/region→memory_hints、style/interest/fact→memory_block；
+        <memory_context> 半信任包裹成品）。
+
+        降级原则（§0/REQ-035）：store 未装配/检索失败 → 本轮不注入 + WARN（不产生
+        SSE error，主链路永不为记忆让路）。空 pack（无命中/store 空）→ 零覆盖：
+        initial_state 仅含下方逐轮重置的空值（提示词渲染空串=现状逐字节 G3）。
+        """
+        # 逐轮重置（MainState 跨轮持久通道——前轮记忆块不得泄漏进后轮；空值渲染=
+        # 无记忆轮现状逐字节）
+        initial_state["memory_hints"] = []
+        initial_state["memory_block"] = ""
+        initial_state["memory_directive"] = None
+        # 第 0 道门：无痕轮整段跳过（§0a——不 embed 不检索不读 settings；连
+        # pack_injection 都不调）
+        if getattr(turn, "incognito", False):
+            AgentLog(
+                message=f"无痕轮记忆注入整段跳过（§0a 短路）：turn_id={ctx.turn_id}",
+                graph="turn_runner",
+            ).info()
+            return
+        factory = self._memory_service_factory or self._default_memory_service_factory
+        try:
+            async with factory() as service:
+                pack: InjectionPack = await service.pack_injection(
+                    user_id=str(turn.user_id),
+                    query=str(turn.query),
+                    incognito=False,
+                    spec_payload=dict(ctx.spec_payload),
+                )
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035，不阻塞主链路）
+            AgentLog(
+                message=(
+                    "记忆注入失败——本轮不注入（降级，不产生 SSE error）："
+                    f"{type(exc).__name__}: {str(exc)[:200]}"
+                ),
+                graph="turn_runner",
+            ).warning()
+            return
+        if pack.memory_hints:
+            initial_state["memory_hints"] = list(pack.memory_hints)
+        if pack.memory_block:
+            initial_state["memory_block"] = pack.memory_block
+
+    async def _consume_memory_directive(
+        self, ctx: "_RunContext", turn: Any, directive: Any
+    ) -> None:
+        """显式「记住…」写入（memory-api.md §3.1）：rewrite/planner 产出后同步调
+        save_explicit（毫秒级短事务，不占 SSE 时序——无新事件，反馈走 done 增量）。
+
+        - 门控/去重/PII 全在 service 层（§0a 矩阵第 2 行：无痕轮丢弃=不写不计数，
+          INFO+trace metadata；PII 命中=硬拦 done.memory_pii_rejected 可见痕）；
+        - 结果累计进 ctx 供 done 增量投影（§5.1：memory_saved 仅 >0 出现；
+          memory_pii_rejected 恒 true 仅拦截轮出现）；
+        - 失败=增强层降级（REQ-035）：WARN 不产生 SSE error、不影响主链路。
+        """
+        if not isinstance(directive, Mapping):
+            return
+        action = directive.get("action")
+        if action is not None and action != "save":
+            return  # P0 只有 save（forget 留 P1/P2——MDQ-5）；未知 action 静默忽略
+        text = directive.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return  # 空指令=零产出（非错误路径）
+        category = directive.get("category")
+        category = category if isinstance(category, str) and category.strip() else "fact"
+        factory = self._memory_service_factory or self._default_memory_service_factory
+        try:
+            async with factory() as service:
+                outcome = await service.save_explicit(
+                    user_id=str(turn.user_id),
+                    text=text.strip(),
+                    category=category,
+                    thread_id=ctx.thread_id,
+                    turn_id=ctx.turn_id,
+                    incognito=bool(getattr(turn, "incognito", False)),
+                )
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035）
+            AgentLog(
+                message=(
+                    "显式记忆写入失败（跳过，不影响主链路）："
+                    f"{type(exc).__name__}: {str(exc)[:200]}"
+                ),
+                graph="turn_runner",
+            ).warning()
+            return
+        if outcome.status == "saved":
+            ctx.memory_saved += 1
+        elif outcome.status == "pii_rejected":
+            ctx.memory_pii_rejected = True
+            # errors[] 图内诊断（{stage, reason} 零 payload——§3.1；非 API 面，
+            # 用户可见痕=done.memory_pii_rejected）
+            ctx.memory_diagnostics.append(
+                {
+                    "stage": "plan" if ctx.mode == "deep" else "rewrite",
+                    "reason": "pii_rejected",
+                }
+            )
 
     async def _load_parent_context(self, turn: Any) -> dict[str, Any] | None:
         """父轮上下文装载（REQ-017 消费面，api.md §2.4 v1.28）——短事务只读一次。
@@ -4777,6 +4987,12 @@ class ThreadScheduler:
                 }
                 await self._publish_and_persist(ctx, "stage", first_stage)
                 self._absorb_stage(ctx, first_stage)  # timing.stages 配对开档（done 帧到达时合档）
+            # M5 批次 2b：记忆注入钩子（memory-api.md §2「TurnRunner 图启动前」——
+            # 首 stage 发布后、astream 前：M4 vision 前置步骤同款先例，ARCH §4.3
+            # 「首个 stage ≤1s」结构保证不被注入检索（批次 0 微基线 embedding
+            # P50≈170ms）阻塞；门控/降级语义见方法注；resume 轮同样执行——阶段 2
+            # synthesis 仍消费 memory_block 通道）
+            await self._apply_memory_injection(ctx, turn, initial_state)
             # M4 批次 3 前置步骤④（F2 钉死位置：首 stage 发布后、astream 前——首
             # stage 图前同步发布的结构性保证〔ARCH §4.3「首个 stage ≤1s」〕不被转写
             # 阻塞；**规格明写：附图轮首 stage→rewrite done（deep=plan done）间隔含
@@ -4907,6 +5123,10 @@ class ThreadScheduler:
                             "langfuse_tags": [f"mode:{turn.mode}"],
                             "turn_id": turn_id,
                             "mode": str(turn.mode),
+                            # M5 批次 2b（§0a 矩阵第 2 行「INFO 日志 + trace metadata
+                            # 记 incognito=true」）：无痕轮 trace 留痕；非无痕轮零键
+                            # （metadata 形状现状逐字节 G3）
+                            **({"incognito": True} if getattr(turn, "incognito", False) else {}),
                         },
                         # ADR-M3（批次 2a）：同步 durability——终态沉淀（aupdate_state）
                         # 以最新 checkpoint 为基 fork，async 写入下输入 checkpoint 可能
@@ -4960,6 +5180,13 @@ class ThreadScheduler:
                         for update in chunk.values():
                             if isinstance(update, Mapping):
                                 _merge_graph_update(final_state, update)
+                                # M5 批次 2b：显式「记住…」指令捕获（rewrite/planner
+                                # 产出后同步调 save_explicit——§3.1；毫秒级短事务，
+                                # 不占 SSE 时序；纠错第二趟重复指令由 service 精确
+                                # 去重兜底；None 键跳过=零指令轮零开销 G3）
+                                directive = update.get("memory_directive")
+                                if directive is not None:
+                                    await self._consume_memory_directive(ctx, turn, directive)
         except TimeoutError as exc:
             # 500301：零内容 failed+close；有部分内容（sources 已发布）→ 降级收束（timeout）
             await self._fail_turn(
