@@ -410,7 +410,13 @@ export interface ThreadDetail {
 export interface StageRecord {
   stage_key: StageKey
   status: StageStatus
-  label: string
+  /**
+   * v1.52 可选化（B23 bug 根因面钉正，api.md §2.5 v1.52）：值=对应 §7.2 stage 帧的 label
+   * 透传（running 帧动态话术；done 帧通常无 label→键省略）。**可选键缺则省略（不置 null、
+   * 不写空串）**——服务端旧实现把缺 label 写死空串 `""` 绕过前端兜底致阶段行文字消失，
+   * 契约口径=缺则省略键；前端 stageFromRecord 同批做空串归一（双重保险、互不依赖）。
+   */
+  label?: string
   started_at: IsoTimestamp | null
   ended_at: IsoTimestamp | null
   duration_ms: number | null
@@ -420,6 +426,13 @@ export interface StageRecord {
    * images 键可省先例；running 占位条目/无 detail 帧不携带）；前端零渲染义务。
    */
   detail?: string
+  /**
+   * v1.52 增（B23/REQ-070，api.md §2.5）：该阶段段的思考链全文（模型 reasoning 逐字拼接，
+   * 不截断不改写；自 turn_events 的 thinking 聚合行重建——**仅轮终态后可得**；无思考链阶段段
+   * 省略键；同 stage_key 多段时按 (stage_key, 段序) 与第 N 个该 key 段一一对应）。
+   * 消费面 = 回看/刷新后阶段折叠思考链恢复（frontend-api.md §3/§5 v1.49）。
+   */
+  thinking?: string
   extra?: StageExtra
 }
 
@@ -1028,10 +1041,18 @@ export interface SseTokenEvent extends SseBase {
   delta: string
 }
 
-/** §7.2 thinking 事件（v1.3：模型思维链增量；不入 answer_md，独立缓冲，§8.7 双缓冲） */
-export interface SseThinkingEvent extends SseBase {
-  delta: string
-}
+/**
+ * §7.2 thinking 事件（v1.3 增；v1.52 起**两形态判别联合**，api.md v1.54 §7.2）：
+ * - delta 帧（形态一）：打字机增量，`stage_key` 为可选键（v1.52 增——缺省省略、不置 null；
+ *   缺键=旧事件兼容形态，归属「当前 running 的阶段段」时间窗；可达值 write 恒有，
+ *   plan/reflect 自 v1.54 扩面可达〔节点内一次性全文 delta〕）；
+ * - 聚合帧（形态二）：`stage_key` 必填 + `content`=该阶段段思考链全文，**无 `delta` 键**
+ *   ——两形态以 `delta` 键存在性判别；轮终态收口时每有思考链的阶段段一条、入 turn_events
+ *   落库子集；到达即以 content 整体替换该段缓冲（重放幂等）。
+ */
+export type SseThinkingEvent =
+  | (SseBase & { delta: string; stage_key?: StageKey })
+  | (SseBase & { stage_key: StageKey; content: string })
 
 /** §7.2 sources 事件（分批追加；ref_no 首次出现即冻结、后续批次只增不改） */
 export interface SseSourcesEvent extends SseBase {

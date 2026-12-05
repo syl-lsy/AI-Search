@@ -63,12 +63,13 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field, ValidationError
 
 from app.agent.external_content import external_content
-from app.agent.graphs.signals import emit_stage
+from app.agent.graphs.signals import emit_stage, emit_thinking
 from app.agent.guards import TurnDeadline, ensure_not_canceled, llm_timeout_s
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.nodes.deep_guards import DEGRADED_WRITER_ENVELOPE_S, TRIP_MARGIN_S, _token_budget
 from app.agent.nodes.deep_writer import SUMMARY_MAX_CHARS
 from app.agent.prompts import resolve_prompt
+from app.agent.structured_reasoning import unwrap_structured
 from app.agent.tools.url_reader import _neutralize_content
 from app.core.logger import AgentLog
 
@@ -448,16 +449,21 @@ async def reflect(state: Any, config: RunnableConfig | None = None) -> dict[str,
 
     alias = resolve_chat_alias(state, config)
     # deep 档缺省 on（spec.deep.thinking 热更可切 off）——planner/reflect/writer 同档
-    # （v1.59 增量 C：light 路径不经本键）
+    # （v1.59 增量 C：light 路径不经本键）。v1.54（B23/OQ-49）：include_raw=True——
+    # 非流式 reasoning 从原始 AIMessage 提取（R47 探针实证；解析面零影响）
     chain = build_chat_model(alias, thinking=resolve_thinking(spec, "deep")).with_structured_output(
-        ReflectOutput, method="function_calling"
+        ReflectOutput, method="function_calling", include_raw=True
     )
     # deep.reflect 零占位符（nacos-config.md §1）——模板原样使用，评审材料模板外追加
     prompt_text = resolve_prompt("deep.reflect") + _format_material(state)
 
     update: dict[str, Any] | None
+    #: 被采纳调用的 reasoning 全文（v1.54——仅展示面，不进任何下游 prompt 装配）
+    reasoning_text = ""
     try:
-        raw = await _invoke(chain, prompt_text, timeout_s=llm_timeout, config=config)
+        raw, reasoning_text = unwrap_structured(
+            await _invoke(chain, prompt_text, timeout_s=llm_timeout, config=config)
+        )
         parsed = _extract(raw)
         update = {"gaps": _gap_dicts(parsed)}
     except (OutputParserException, ValidationError) as exc:
@@ -479,10 +485,12 @@ async def reflect(state: Any, config: RunnableConfig | None = None) -> dict[str,
                 exc=str(exc)[:_REPAIR_EXC_MAX_CHARS]
             )
             repaired: ReflectOutput | None
+            repaired_reasoning = ""
             try:
-                repaired = _extract(
+                repaired_raw, repaired_reasoning = unwrap_structured(
                     await _invoke(chain, repair_prompt, timeout_s=repair_timeout, config=config)
                 )
+                repaired = _extract(repaired_raw)
             except Exception as repair_exc:  # noqa: BLE001 —— 回喂失败即兜底（观测点）
                 repaired = None
                 AgentLog(
@@ -495,6 +503,8 @@ async def reflect(state: Any, config: RunnableConfig | None = None) -> dict[str,
                 ).warning()
             if repaired is not None:
                 update = {"gaps": _gap_dicts(repaired)}
+                # 思考链取被采纳调用（修复回喂）的 reasoning
+                reasoning_text = repaired_reasoning
         else:
             AgentLog(
                 message="reflect 修复回喂预算耗尽（跳过回喂直入兜底）",
@@ -508,6 +518,9 @@ async def reflect(state: Any, config: RunnableConfig | None = None) -> dict[str,
                 "gaps": [],
                 "errors": [{"stage": "reflect", "reason": "structured_output_invalid"}],
             }
+            # B23 修复轮 F3：主调用/修复回喂产出均被业务校验拒收——被拒输出的
+            # reasoning 不展示（主调用解析成功后才被拒时 reasoning_text 已带上它）
+            reasoning_text = ""
     except Exception as exc:
         # 传输失败（网络/超时类）→ 直接兜底（单调用面，无传输重试循环——deep 轮整预算
         # 兜底归批次 3 guards；节点面只保证不终止）
@@ -537,6 +550,11 @@ async def reflect(state: Any, config: RunnableConfig | None = None) -> dict[str,
             label=f"反思第 {reflect_round + 1}/{rounds} 轮",
             detail=_directions(gaps),
         )
+        # v1.54（B23/OQ-49）：回路继续——段由本 running 开启，delta 紧随其后归属该段
+        # （先 delta 会落到上一段/无段）；后续轮次 done 收口时该段聚合帧覆盖 r1+r2 全文。
+        emit_thinking(reasoning_text, "reflect")
     else:
+        # 回路退出：reasoning 全文 delta **紧邻 stage(reflect,done) 之前**（api.md §7.2）
+        emit_thinking(reasoning_text, "reflect")
         emit_stage("reflect", "done")
     return update

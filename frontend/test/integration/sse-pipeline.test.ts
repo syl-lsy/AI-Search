@@ -27,6 +27,7 @@ import {
   approvalRequestedSequence,
   approvalResumeSequence,
   deepSequence,
+  deepThinkingSequence,
   directFollowupsEvent,
   directSequence,
   fastSequence,
@@ -209,9 +210,11 @@ describe('deep §7.4 序列（applyEvent 单入口联装：§3 派发表投影�
     for (const wire of deepSequence) store.applyEvent(TURN_ID_DEEP, wire)
     const turn = store.turns[TURN_ID_DEEP]!
 
-    // token/thinking 双缓冲（v1.4）：thinking 独立缓冲，绝不混入 answer_md
+    // token/thinking 双缓冲（v1.4→v1.49 段归属）：thinking 独立缓冲，绝不混入 answer_md；
+    // v1.4 旧事件形态（delta 缺 stage_key）回退当前 running 段（seq 13 write-running → write#0）
     expect(turn.answer_md).toBe('# 调研报告\n\n## 摘要\n\n两框架的取舍集中在...\n\n## 取舍对比\n\n见 [1] [2]。')
-    expect(turn.thinking_md).toBe('先比较两框架的事件模型差异，再定位 Send 的扇出语义…引用编号需与 sources 面板对齐。')
+    expect(turn.thinkingByStage['write#0']).toBe('先比较两框架的事件模型差异，再定位 Send 的扇出语义…引用编号需与 sources 面板对齐。')
+    expect(turn.stages.find((s) => s.stage_key === 'write')!.segId).toBe('write#0')
     // context_compact（仅 deep）：重放边界记录
     expect(turn.compactSeq).toBe(12)
     expect(turn.compactAt).toBe('2026-11-01T08:13:50Z')
@@ -249,6 +252,27 @@ describe('deep §7.4 序列（applyEvent 单入口联装：§3 派发表投影�
     expect(turn.stages.map((s) => s.stage_key)).toEqual(['plan', 'search', 'read', 'reflect', 'write'])
     expect(turn.lastSeq).toBe(21)
     expect(turn.compactSeq).toBe(12)
+  })
+})
+
+describe('B23 阶段思考链 v1.52 两形态联装（deepThinkingSequence：段键 delta 归属 + 聚合帧替换）', () => {
+  it('plan/reflect 一次性全文 delta 各自成段、write 流式 delta 被聚合帧整体替换（终态=权威全文）；三段折叠区数据面就位', async () => {
+    const store = useTurnStore()
+    mockedPost.mockResolvedValueOnce({ thread_id: THREAD_ID, turn_id: TURN_ID_DEEP, status: 'running' })
+    await store.ask('深度问题', 'deep')
+    for (const wire of deepThinkingSequence) store.applyEvent(TURN_ID_DEEP, wire)
+    const turn = store.turns[TURN_ID_DEEP]!
+    // v1.54 扩面：plan/reflect 段各自成段（一次性全文 delta 落各自段缓冲）
+    expect(turn.thinkingByStage['plan#0']).toBe('先拆解为四个子课题：生态成熟度、性能基准、成本模型与迁移路径。')
+    expect(turn.thinkingByStage['reflect#0']).toBe('成本对比维度证据不足，需要补搜两家厂商的公开报价数据。')
+    // write 段：「先 delta 后聚合帧」终态=聚合帧权威全文（整体替换，非拼接）
+    expect(turn.thinkingByStage['write#0']).toBe('先比较两框架的事件模型差异，再定位 Send 的扇出语义…（聚合帧权威全文）')
+    expect(turn.answer_md).toBe('# 调研报告\n\n## 摘要\n\n两框架的取舍集中在...')
+    // 段标识与 Timeline 行锚定一致（StageThinkingDisclosure 按 segId 取数）
+    expect(turn.stages.find((s) => s.stage_key === 'plan')!.segId).toBe('plan#0')
+    expect(turn.stages.find((s) => s.stage_key === 'reflect')!.segId).toBe('reflect#0')
+    expect(turn.stages.find((s) => s.stage_key === 'write')!.segId).toBe('write#0')
+    expect(turn.status).toBe('completed')
   })
 })
 

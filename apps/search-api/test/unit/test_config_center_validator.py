@@ -1061,24 +1061,33 @@ class TestSafetyTokenSoftCheck:
 
 
 class TestThinkingSpec:
-    """§3 v1.32（B14 增量 C）：`fast.thinking` / `deep.thinking` —— 枚举 on|off，
-    键缺失合法（pydantic 默认值承载代码缺省 fast=off / deep=on），非法值拒收。"""
+    """§3 v1.32（B14 增量 C）/ v1.58（B23）：`fast.thinking` 枚举 on|off|low，
+    `deep.thinking` 维持 on|off；键缺失合法（pydantic 默认值承载代码缺省
+    fast=low〔v1.58 种子翻值〕/ deep=on），非法值拒收。"""
 
     def test_defaults_carry_mode_thinking(self):
         fast = BUILTIN_DEFAULTS[SPEC_DATA_ID]["fast"]
         deep = BUILTIN_DEFAULTS[SPEC_DATA_ID]["deep"]
-        assert fast["thinking"] == "off"  # 裁决值：快速模式不开思考
+        assert fast["thinking"] == "low"  # v1.58 种子翻值：快速模式低深度思考
         assert deep["thinking"] == "on"  # 裁决值：深度模式开思考
 
-    @pytest.mark.parametrize("mode, value", [("fast", "on"), ("fast", "off"),
-                                             ("deep", "on"), ("deep", "off")])
+    @pytest.mark.parametrize(
+        "mode, value",
+        [
+            ("fast", "on"),
+            ("fast", "off"),
+            ("fast", "low"),  # v1.58 扩值
+            ("deep", "on"),
+            ("deep", "off"),
+        ],
+    )
     def test_valid_thinking_values_accepted(self, mode, value):
         payload = _mutated(SPEC_DATA_ID, lambda p: p[mode].update({"thinking": value}))
         assert validate_asset(SPEC_DATA_ID, payload) == payload
 
-    @pytest.mark.parametrize("mode, expected", [("fast", "off"), ("deep", "on")])
+    @pytest.mark.parametrize("mode, expected", [("fast", "low"), ("deep", "on")])
     def test_missing_thinking_key_legal_with_mode_default(self, mode, expected):
-        """键缺失合法（旧 spec 可过校验）：默认值承载裁决值 fast=off / deep=on。"""
+        """键缺失合法（旧 spec 可过校验）：默认值承载裁决值 fast=low / deep=on。"""
         from app.config_center.validator import DeepSpec, FastSpec
 
         payload = _mutated(SPEC_DATA_ID, lambda p: p[mode].pop("thinking"))
@@ -1089,6 +1098,14 @@ class TestThinkingSpec:
     @pytest.mark.parametrize("value", ["auto", "true", True, 1, ""])
     def test_invalid_thinking_value_rejected(self, value):
         payload = _mutated(SPEC_DATA_ID, lambda p: p["fast"].update({"thinking": value}))
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_deep_thinking_low_rejected(self):
+        """deep 不扩 low（v1.58：仅 fast 枚举扩值）——low 对 deep 拒收。"""
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["deep"].update({"thinking": "low"})
+        )
         with pytest.raises(AssetValidationError):
             validate_asset(SPEC_DATA_ID, payload)
 

@@ -33,7 +33,9 @@ function makeTurn(partial: Partial<TurnState>): TurnState {
     question: '测试问题',
     status: 'completed',
     answer_md: '',
-    thinking_md: '',
+    thinkingByStage: {},
+    segSeq: {},
+    runningSeg: null,
     sources: [],
     images: [],
     stages: [],
@@ -121,7 +123,7 @@ describe('TurnBlock：内容安全温和卡（B13 拒答轮 403002——错误�
 
   it('errorCode=403002：温和卡渲染（标题 i18n「内容安全提示」+ 正文=服务端 message）；状态行不再内联错误文本（防双份呈现）', () => {
     const w = mountTurn(
-      makeTurn({ status: 'failed', errorCode: '403002', errorMsg: SERVER_MSG, stages: [{ stage_key: 'rewrite', status: 'failed' }] }),
+      makeTurn({ status: 'failed', errorCode: '403002', errorMsg: SERVER_MSG, stages: [{ stage_key: 'rewrite', status: 'failed', segId: 'rewrite#0' }] }),
     )
     const card = w.find('[data-testid="safety-card"]')
     expect(card.exists()).toBe(true)

@@ -11,6 +11,14 @@ failed) 后 raise `guards.ContentRejectedError`，TurnRunner 收束 403002）→
 route_by_mode 条件边原样后移至 safety_check——路由函数、targets 与双层兜底语义
 完全不变，仅入口后移；直通轮的 custom 事件序列与 B3 形态逐字节一致。
 
+**M5 批次 2a（ADR-M3）**：safety_check → `summarize`（普通边）→ route_by_mode
+条件边再后移至 summarize（**路由函数与 targets 零改动**——仅条件边归属节点再移一
+站）。summarize 未达压缩阈值时纯直通 `{}`（零信号零 SSE 变化——safety_check 直通
+先例同款）；达阈值轮 `{"summary", "messages":[RemoveMessage...]}` 更新落在**主图壳
+通道**（跨轮持久面）——子图级节点无法删除父通道旧消息（整表 upsert 语义），这是
+节点落主壳而非两子图的唯一原因。拒答轮先于压缩短路（Layer 1 在前——拒绝轮零压缩
+开销）；阶段 2 恢复轮/HITL 重选轮节点内自跳过（nodes/summarize.py）。
+
 双层兜底（ARCH §4.0 / nacos-config.md §3 routing 节 v1.19 键域口径）：
 ① `routing` 整节缺失/读取异常/校验失败 → 代码内置默认表（registry.BUILTIN_ROUTING）
 路由 + AgentLog WARNING 一次；② 节有效但该 mode 行缺失或 modes[mode] 指向未注册
@@ -42,6 +50,7 @@ from app.agent.graphs.registry import (
     GRAPH_REGISTRY,
 )
 from app.agent.nodes.safety_check import safety_check
+from app.agent.nodes.summarize import summarize
 from app.agent.state import MainState
 from app.core.logger import AgentLog
 
@@ -118,16 +127,20 @@ def route_by_mode(state: MainState) -> str:
 
 
 def build_main_graph() -> CompiledStateGraph:
-    """编译主图壳：registry 子图节点 + safety_check 首节点 + 条件边路由（无显式 END 边）。
+    """编译主图壳：registry 子图节点 + safety_check 首节点 + summarize 压缩节点 +
+    条件边路由（无显式 END 边）。
 
-    B13 拓扑增量：START → safety_check（普通边，输入安全 Layer 1 pre_route——直通
-    返回 {} 零信号；拒答 raise ContentRejectedError）→ route_by_mode 条件边（函数与
-    targets 与 B3 接真形态完全一致，仅入口后移——双层兜底语义不变）。
+    拓扑（B13 + 批次 2a ADR-M3）：START → safety_check（普通边，输入安全 Layer 1
+    pre_route——直通返回 {} 零信号；拒答 raise ContentRejectedError）→ summarize
+    （普通边，ADR-M3 摘要节点——未达阈值纯直通 {}；RemoveMessage 必须落主壳持久通道，
+    见模块注）→ route_by_mode 条件边（**函数与 targets 零改动**——双层兜底语义不变，
+    仅条件边归属节点随压缩站再后移一站）。
     """
     builder = StateGraph(MainState)
     for name, compiled in GRAPH_REGISTRY.items():
         builder.add_node(name, compiled)
     builder.add_node("safety_check", safety_check)
+    builder.add_node("summarize", summarize)
     # path_map：{mode: graphName} 保形（BUILTIN_ROUTING ∩ registry，value=主图节点名）
     # + registry 键自映（route_by_mode 返回域=图名，直落同名节点）
     targets: dict[Hashable, str] = {
@@ -139,7 +152,8 @@ def build_main_graph() -> CompiledStateGraph:
         **{name: name for name in GRAPH_REGISTRY},
     }
     builder.add_edge(START, "safety_check")
-    builder.add_conditional_edges("safety_check", route_by_mode, targets)
+    builder.add_edge("safety_check", "summarize")
+    builder.add_conditional_edges("summarize", route_by_mode, targets)
     return builder.compile()
 
 

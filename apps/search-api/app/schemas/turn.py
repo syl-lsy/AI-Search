@@ -114,7 +114,9 @@ class StageBrief(BaseModel):
 
     stage_key: StageKey
     status: StageStatus
-    label: str
+    # §2.5 stages[].label（v1.52 钉正，B23 bug 根因面）：可选键缺则省略——不置 null、
+    # **不写空串**（此前序列化把缺 label 写死 ""，绕过前端 `?? stage_key` 兜底）
+    label: str | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
     duration_ms: int | None = None
@@ -122,12 +124,18 @@ class StageBrief(BaseModel):
     # §2.5 stages[].detail（自 §7.2 stage 帧 detail 经 turns.timing.stages 落库重建）
     # ——running 占位条目/无 detail 帧不携带该键（键可省不置 null，serializer 弹 None）
     detail: str | None = None
+    # §2.5 stages[].thinking（v1.52/v1.54 增，B23/REQ-070）：该阶段段思考链全文——自
+    # turn_events thinking **聚合行**按 (stage_key, 段序) 重建；无思考链段省略键
+    # （不置 null）；仅轮终态后可得（聚合行在终态收口时写入）
+    thinking: str | None = None
 
     @model_serializer(mode="wrap")
-    def _serialize_detail_optional(self, handler: Any) -> dict[str, Any]:
+    def _serialize_optional_keys(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
-        if isinstance(data, dict) and data.get("detail") is None:
-            data.pop("detail", None)
+        if isinstance(data, dict):
+            for optional_key in ("label", "detail", "thinking"):
+                if data.get(optional_key) is None:
+                    data.pop(optional_key, None)
         return data
 
 

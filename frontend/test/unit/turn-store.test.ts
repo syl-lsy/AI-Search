@@ -225,7 +225,7 @@ describe('applyEvent 派发表（§3 事件 → store 单一状态机）', () =>
     expect(store.turns[TURN_ID]!.lastSeq).toBe(3)
   })
 
-  it('token/thinking 双缓冲（v1.4）：各自通道独立追加，thinking 绝不入 answer_md', async () => {
+  it('token/thinking 双缓冲（v1.4→v1.49 段归属）：thinking 独立缓冲绝不入 answer_md；缺键回退 write#0', async () => {
     const store = await seeded()
     store.applyEvent(TURN_ID, wire(1, 'token', { delta: '答案A' }))
     store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '思考B' }))
@@ -233,7 +233,9 @@ describe('applyEvent 派发表（§3 事件 → store 单一状态机）', () =>
     store.applyEvent(TURN_ID, wire(4, 'thinking', { delta: '思考D' }))
     const turn = store.turns[TURN_ID]!
     expect(turn.answer_md).toBe('答案A答案C')
-    expect(turn.thinking_md).toBe('思考B思考D')
+    // v1.52 delta 可选键 stage_key 缺省（旧事件兼容形态）→ 回退当前 running 段；无 running 段时兜底 write#0
+    expect(turn.thinkingByStage['write#0']).toBe('思考B思考D')
+    expect('thinking_md' in turn).toBe(false) // 整轮单一 thinking_md 字段已随段归属移除
   })
 
   it('sources：批次追加按 ref_no 排序；同 ref_no 更新不重复插', async () => {
@@ -348,6 +350,145 @@ describe('applyEvent 派发表（§3 事件 → store 单一状态机）', () =>
   })
 })
 
+describe('B23 阶段思考链归属（v1.49/v1.52/v1.54：thinkingByStage 按 (stage_key, 段序) 归属）', () => {
+  async function seededDeep() {
+    mockedPost.mockResolvedValueOnce({ thread_id: THREAD_ID, turn_id: TURN_ID, status: 'running' })
+    const store = useTurnStore()
+    await store.ask('深度问题', 'deep')
+    return store
+  }
+
+  it('delta 帧按 stage_key 归属当前段：write 流式增量落 write#0、不入 answer_md；段序随 running 推进', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '先比较事件模型', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(3, 'thinking', { delta: '，再定位扇出语义…', stage_key: 'write' }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.thinkingByStage['write#0']).toBe('先比较事件模型，再定位扇出语义…')
+    expect(turn.answer_md).toBe('')
+    // write 行 segId 指向当前段（Timeline 折叠区数据锚点）
+    expect(turn.stages.find((s) => s.stage_key === 'write')!.segId).toBe('write#0')
+  })
+
+  it('缺键回退=当前 running 阶段段（v1.52 旧事件兼容）：rewrite running 期缺键 delta 归 rewrite#0', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'rewrite', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '旧事件无段键' }))
+    expect(store.turns[TURN_ID]!.thinkingByStage['rewrite#0']).toBe('旧事件无段键')
+  })
+
+  it('聚合帧以 content 整体替换该段缓冲：「先 delta 后聚合帧」与「直接聚合帧」终态一致（重放幂等）', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '增量甲', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(3, 'thinking', { delta: '增量乙', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(4, 'thinking', { stage_key: 'write', content: '聚合帧权威全文' }))
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('聚合帧权威全文')
+
+    // 另一轮直聚形态（缓冲重放另一序）：终态一致
+    mockedPost.mockResolvedValueOnce({ thread_id: THREAD_ID, turn_id: OTHER_TURN_ID, status: 'running' })
+    await store.followUp(THREAD_ID, '另一轮', 'deep')
+    store.applyEvent(OTHER_TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running' }, OTHER_TURN_ID))
+    store.applyEvent(OTHER_TURN_ID, wire(2, 'thinking', { stage_key: 'write', content: '聚合帧权威全文' }, OTHER_TURN_ID))
+    expect(store.turns[OTHER_TURN_ID]!.thinkingByStage['write#0']).toBe('聚合帧权威全文')
+  })
+
+  it('聚合帧按 seq 门幂等：重放同 seq 不重复进入（控制事件口径）', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '增量', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(3, 'thinking', { stage_key: 'write', content: '权威全文' }))
+    const seq3 = wire(3, 'thinking', { stage_key: 'write', content: '权威全文' })
+    store.applyEvent(TURN_ID, seq3) // 重放：seq ≤ lastSeq → 控制事件幂等门丢弃
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('权威全文')
+    expect(store.turns[TURN_ID]!.lastSeq).toBe(3)
+  })
+
+  it('reflect 回路两轮：running→done→running 推进段序，各段各自缓冲（v1.54 回路节点多段）', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'reflect', status: 'running', label: '反思第 1/2 轮' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '第 1 轮反思全文', stage_key: 'reflect' }))
+    store.applyEvent(TURN_ID, wire(3, 'stage', { stage_key: 'reflect', status: 'done' }))
+    store.applyEvent(TURN_ID, wire(4, 'stage', { stage_key: 'search', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(5, 'stage', { stage_key: 'search', status: 'done' }))
+    store.applyEvent(TURN_ID, wire(6, 'stage', { stage_key: 'reflect', status: 'running', label: '反思第 2/2 轮' }))
+    store.applyEvent(TURN_ID, wire(7, 'thinking', { delta: '第 2 轮反思全文', stage_key: 'reflect' }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.thinkingByStage['reflect#0']).toBe('第 1 轮反思全文')
+    expect(turn.thinkingByStage['reflect#1']).toBe('第 2 轮反思全文')
+    // F1 修复（frontend-api §3「原时间线+追加段」同构）：段序推进=追加新行不覆写——
+    // reflect#0 行保留（第 1 轮思考链承载不被夺走）、reflect#1 行追加（最新段）
+    const reflectRows = turn.stages.filter((s) => s.stage_key === 'reflect')
+    expect(reflectRows).toHaveLength(2)
+    expect(reflectRows[0]).toMatchObject({ segId: 'reflect#0', status: 'done' })
+    expect(reflectRows[1]).toMatchObject({ segId: 'reflect#1', status: 'running' })
+  })
+
+  it('plan 一次性全文 delta（v1.54 OQ-49 扩面形态）：整块落 plan#0，段非空才具渲染资格', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'plan', status: 'running', label: '规划 4 个子课题' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '先拆解为四个子课题…', stage_key: 'plan' }))
+    store.applyEvent(TURN_ID, wire(3, 'stage', { stage_key: 'plan', status: 'done' }))
+    expect(store.turns[TURN_ID]!.thinkingByStage['plan#0']).toBe('先拆解为四个子课题…')
+  })
+
+  it('regenerate 清空重渲边界：stage(write,running) 清当前 write 段缓冲、旧段保留（生命周期 14 v1.49 扩）', async () => {
+    const store = await seededDeep()
+    // 首轮：write#0 已有思考链与答案（终态形态）
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '首轮思考', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(3, 'token', { delta: '首轮答案' }))
+    store.applyEvent(TURN_ID, wire(4, 'stage', { stage_key: 'write', status: 'done' }))
+    store.applyEvent(TURN_ID, wire(5, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 1, source_count: 0 }))
+    // regenerate 重放形态：二次 stage(write,running) 触发清空重渲边界
+    store.applyEvent(TURN_ID, wire(6, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.answer_md).toBe('')
+    expect(turn.thinkingByStage['write#0']).toBe('首轮思考') // 旧段保留（§2.5 原时间线 + 追加段口径）
+    expect(turn.thinkingByStage['write#1']).toBeUndefined() // 新段清位
+    // F1 修复：段序推进追加新行——write#0 行保留（旧段思考链承载）、write#1 行追加
+    const writeRows = turn.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(2)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'done' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'running', label: '综合中' })
+  })
+
+  it('F1 回归锁：regenerate 追加行后 done 帧落该 key 最新段（write#1 置 done），write#0 行不被触碰', async () => {
+    const store = await seededDeep()
+    // 首轮：write#0 完成
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '首轮思考', stage_key: 'write' }))
+    store.applyEvent(TURN_ID, wire(3, 'stage', { stage_key: 'write', status: 'done' }))
+    store.applyEvent(TURN_ID, wire(4, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 1, source_count: 0 }))
+    expect(store.turns[TURN_ID]!.stages.filter((s) => s.stage_key === 'write')).toHaveLength(1)
+    // regenerate：二次 stage(write,running) 段序推进 → 追加 write#1 行（旧行原样保留）
+    store.applyEvent(TURN_ID, wire(5, 'stage', { stage_key: 'write', status: 'running', label: '重新综合' }))
+    let writeRows = store.turns[TURN_ID]!.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(2)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'done', label: '综合中' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'running', label: '重新综合' })
+    // 新段思考链落新段、旧段不受扰
+    store.applyEvent(TURN_ID, wire(6, 'thinking', { delta: '新段思考', stage_key: 'write' }))
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('首轮思考')
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#1']).toBe('新段思考')
+    // done 帧落最新段（write#1 置 done），write#0 行不被触碰
+    store.applyEvent(TURN_ID, wire(7, 'stage', { stage_key: 'write', status: 'done' }))
+    writeRows = store.turns[TURN_ID]!.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(2)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'done' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'done' })
+  })
+
+  it('stage 行 segId 常驻：upsertStage 新节点 / markStageFailed 补节点均携带段标识', async () => {
+    const store = await seededDeep()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'search', status: 'running' }))
+    expect(store.turns[TURN_ID]!.stages[0]!.segId).toBe('search#0')
+    // error 定位未 running 过的节点（防御形态）→ 补节点带 currentSegId
+    store.applyEvent(TURN_ID, wire(2, 'error', { code: '500201', message: 'x', stage_key: 'read' }))
+    expect(store.turns[TURN_ID]!.stages.find((s) => s.stage_key === 'read')!.segId).toBe('read#0')
+  })
+})
+
 describe('reconcile()（生命周期 4/5：REST 为准源对账）', () => {
   it('未知轮（刷新/新标签页首屏）：以 2.5 全量种子化', async () => {
     mockedGet.mockResolvedValueOnce(makeDetail({
@@ -451,6 +592,40 @@ describe('reconcile()（生命周期 4/5：REST 为准源对账）', () => {
     )
     await store.reconcile(TURN_ID)
     expect(store.turns[TURN_ID]!.errorMsg).toBe('模型调用失败')
+  })
+
+  it('B23 回看回填：2.5 stages[].thinking 按 (stage_key, 段序) 回填 thinkingByStage（恢复三口径②——REST 为准源）', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [
+        { stage_key: 'write', status: 'done', label: '', started_at: null, ended_at: null, duration_ms: null, thinking: '旧 write 段思考' },
+        { stage_key: 'write', status: 'done', label: '综合中', started_at: null, ended_at: null, duration_ms: null, thinking: '新 write 段思考' },
+        { stage_key: 'plan', status: 'done', label: '规划', started_at: null, ended_at: null, duration_ms: null },
+      ],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    expect(turn.thinkingByStage['write#0']).toBe('旧 write 段思考')
+    expect(turn.thinkingByStage['write#1']).toBe('新 write 段思考')
+    expect(turn.thinkingByStage['plan#0']).toBeUndefined() // 无思考链阶段省略键→零回填（不产空段）
+    // stageFromRecord 归一与保留：label 空串→undefined（回落 i18n 静态名）、非空 label/detail/thinking 保留
+    expect(turn.stages[0]!.label).toBeUndefined()
+    expect(turn.stages[1]!.label).toBe('综合中')
+    expect(turn.stages[0]!.thinking).toBe('旧 write 段思考')
+    expect(turn.stages[0]!.segId).toBe('write#0')
+    expect(turn.stages[1]!.segId).toBe('write#1')
+  })
+
+  it('B23 运行中轮对账（2.5 无 thinking 键）：不清空已收流式段缓冲（流式域保留先例）', async () => {
+    mockedPost.mockResolvedValueOnce({ thread_id: THREAD_ID, turn_id: TURN_ID, status: 'running' })
+    const store = useTurnStore()
+    await store.ask('测试问题', 'deep')
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'write', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'thinking', { delta: '流式增量', stage_key: 'write' }))
+    mockedGet.mockResolvedValueOnce(makeDetail({ status: 'running', stages: [{ stage_key: 'write', status: 'running', label: '综合中', started_at: null, ended_at: null, duration_ms: null }] }))
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('流式增量')
   })
 })
 
@@ -927,7 +1102,7 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
     expect(mockedPost).toHaveBeenCalledWith(`/api/v1/turns/${TURN_ID}/regenerate`)
     expect(turn.status).toBe('running')
     expect(turn.answer_md).toBe('')
-    expect(turn.thinking_md).toBe('')
+    expect(turn.thinkingByStage).toEqual({}) // 本种子无思考链：段缓冲恒空（v1.49 段归属取代整轮 thinking_md）
     expect(turn.errorMsg).toBeNull()
     expect(turn.degradedReason).toBeNull()
     expect(turn.durationMs).toBeNull()
@@ -987,7 +1162,7 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
 
     expect(turn.status).toBe('running')
     expect(turn.answer_md).toBe('')
-    expect(turn.thinking_md).toBe('')
+    expect(turn.thinkingByStage).toEqual({}) // 同上：种子无思考链、段缓冲恒空
     expect(turn.degradedReason).toBeNull()
     expect(turn.sources).toHaveLength(1) // 不重检索：sources 保留（api.md §2.12 deep 重放起点=write）
     expect(store.generatingThreadIds.has(THREAD_ID)).toBe(true)
@@ -1024,10 +1199,14 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
     // 新一轮渲染边界到达 → 清空答案区
     store.applyEvent(TURN_ID, wire(10, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
     expect(store.turns[TURN_ID]!.answer_md).toBe('')
-    // 边界后新 token 正常累积；write 节点就地重渲 running
+    // 边界后新 token 正常累积；write 节点就地重渲 running（F1：新段 write#1 行为最新行，
+    // 旧段 write#0 行保留 failed 语义不变）
     store.applyEvent(TURN_ID, wire(11, 'token', { delta: '新答案' }))
     expect(store.turns[TURN_ID]!.answer_md).toBe('新答案')
-    expect(store.turns[TURN_ID]!.stages.find((s) => s.stage_key === 'write')!.status).toBe('running')
+    const writeRows = store.turns[TURN_ID]!.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(2)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'failed' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'running' })
   })
 
   it('边界规则零误伤：常规首轮流 stage(write,running) 到达时答案区为空 → 条件不成立零清空', async () => {
@@ -1057,8 +1236,8 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
     expect(mockedGet).toHaveBeenCalledWith(`/api/v1/turns/${TURN_ID}`)
   })
 
-  it('新标签页全量重放：旧 thinking/token 再累积 → 边界清空含 thinking_md → 新 thinking 重累积无拼接（双评审 P2：thinking 持久渲染面，混合即终态常驻）', async () => {
-    // 原始流含 thinking（§7.2 v1.4：与 token 同构交替，write 期穿插）；lastSeq=7
+  it('新标签页全量重放（v1.49 段归属语义）：旧 thinking 归旧段 write#0 保留 → 边界清答案区+新段清位 → 新 thinking 落 write#1 无拼接', async () => {
+    // 原始流含 thinking（§7.2：write 期穿插；error 置 write failed）；lastSeq=7
     const store = await seededFast()
     store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'rewrite', status: 'done' }))
     store.applyEvent(TURN_ID, wire(2, 'sources', { batch: [SOURCE_A], total: 1 }))
@@ -1070,23 +1249,45 @@ describe('regenerate()（v1.26 REQ-063/A47：§3 生命周期 14 / api.md §2.12
     mockedPost.mockResolvedValueOnce({ turn_id: TURN_ID, status: 'running' })
     await store.regenerate(TURN_ID)
 
-    // 新标签页形态（落盘游标缺席，重放门=0）：旧 delta（豁免 seq 门）先再累积
+    // 新标签页形态（落盘游标缺席，重放门=0）：旧 delta（豁免 seq 门）再累积——thinking 按段归属 write#0
     store.applyEvent(TURN_ID, wire(4, 'token', { delta: '旧答案' }))
     store.applyEvent(TURN_ID, wire(5, 'thinking', { delta: '旧思考' }))
     expect(store.turns[TURN_ID]!.answer_md).toBe('旧答案')
-    expect(store.turns[TURN_ID]!.thinking_md).toBe('旧思考')
+    // 泄漏重放使 write#0 瞬时重复拼接（delta 通道豁免 seq 门的防御路径形态）——终态由 reconcile
+    // REST 权威回填收敛（段归属的结构性优势：每段均有 2.5 权威值，无 v1.4 整轮混排持久化问题）
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('旧思考旧思考')
 
-    // 新一轮渲染边界到达：answer_md 与 thinking_md 同时清位（旧代 thinking 若残留，
-    // 与新代 thinking 拼接后经 ThinkingPanel 终态常驻——持久呈现非瞬态）
+    // 新一轮渲染边界到达（write failed→running = 段序推进 write#1）：清答案区 + 新段清位；
+    // 旧段 write#0 保留待 reconcile 收敛（§2.5 regenerate 口径——原时间线+追加段）
     store.applyEvent(TURN_ID, wire(10, 'stage', { stage_key: 'write', status: 'running', label: '综合中' }))
     expect(store.turns[TURN_ID]!.answer_md).toBe('')
-    expect(store.turns[TURN_ID]!.thinking_md).toBe('')
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#1']).toBeUndefined()
+    // F1 修复：追加行（write#0 failed 行保留 + write#1 running 行追加）——旧段行不再被就地改写
+    const writeRows = store.turns[TURN_ID]!.stages.filter((s) => s.stage_key === 'write')
+    expect(writeRows).toHaveLength(2)
+    expect(writeRows[0]).toMatchObject({ segId: 'write#0', status: 'failed' })
+    expect(writeRows[1]).toMatchObject({ segId: 'write#1', status: 'running', label: '综合中' })
 
-    // 新代 thinking/token 从零重累积，无「旧代+新代」拼接
+    // 新代 thinking/token 从零重累积进 write#1，与旧段互不干扰
     store.applyEvent(TURN_ID, wire(11, 'thinking', { delta: '新思考' }))
     store.applyEvent(TURN_ID, wire(12, 'token', { delta: '新答案' }))
-    expect(store.turns[TURN_ID]!.thinking_md).toBe('新思考')
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#1']).toBe('新思考')
     expect(store.turns[TURN_ID]!.answer_md).toBe('新答案')
+
+    // 二次 done 对账：REST 权威按 (stage_key, 段序) 回填——泄漏拼接被权威值覆写收敛
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'degraded',
+      degraded: true,
+      degraded_reason: 'source_failure',
+      answer_md: 'REST 新答案',
+      stages: [
+        { stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null, thinking: '旧思考' },
+        { stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null, thinking: '新思考' },
+      ],
+    }))
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('旧思考')
+    expect(store.turns[TURN_ID]!.thinkingByStage['write#1']).toBe('新思考')
   })
 
   it('409006（进行中重复点击/前置不满足）：toast 服务端 message + 状态不清空不订阅（轮保持原终态可再次点击）', async () => {

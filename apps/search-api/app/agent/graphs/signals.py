@@ -17,7 +17,13 @@ dict 信号；TurnRunner 统一 `main_graph.astream(stream_mode=["messages","upd
 - `context_compact` → SSE `context_compact` 事件（api.md §7.2 v1.3，**仅 deep**——
   深度研究上下文压缩通知；**publish-only 不落 turn_events**，压缩观测走 Langfuse；
   断线重放边界语义由 EventBus 内存缓冲重放承担；触发面归批次 3/4
-  SummarizationMiddleware/超大工具结果卸载实装）。
+  SummarizationMiddleware/超大工具结果卸载实装）；
+- `thinking`（v1.54 增，B23/OQ-49）→ SSE `thinking` **delta 帧**（阶段段全文整块：
+  deep planner/reflect 非流式 reasoning；publish-only 不落库，但进 TurnRunner 阶段段
+  聚合缓冲——轮终态聚合帧落 turn_events）；
+- `thinking_reset`（B23 修复轮 F1）→ **内部控制信号，零 SSE 事件**：synthesis 重试
+  新尝试开始时发射，TurnRunner 丢弃该段当前思考缓冲（只保留最终成功尝试的 reasoning
+  进聚合帧）；不落 turn_events、不入 EventBus。
 
 演进边界（B3/B4）：done 由 TurnRunner 落库终态后自发布（图不发 done）；
 B4 接真模型后 synthesis/writer 的 token/thinking 增量改经 messages 流
@@ -37,6 +43,14 @@ TOKEN = "token"
 #: 为 SSE token 事件，后者维持「custom token 丢弃」既有行为（零外部行为变化）
 FALLBACK_TOKEN = "fallback_token"
 CONTEXT_COMPACT = "context_compact"
+#: 节点内一次性全文 thinking delta（v1.54 增，B23/OQ-49）——非流式节点（deep planner /
+#: reflect）的 reasoning 整块发射：TurnRunner 翻译为 SSE thinking delta 帧
+#: （stage_key=plan|reflect，publish-only 不落库），并进阶段段聚合缓冲
+THINKING = "thinking"
+#: thinking 缓冲重置控制信号（B23 修复轮 F1）——**内部信号零 SSE 事件**：synthesis
+#: 重试的新尝试开始时发射（聚合帧只保留最终成功尝试的 reasoning）；TurnRunner 收到后
+#: 丢弃该 stage_key 当前缓冲（已发出的 delta 帧不可撤回，聚合帧为终态权威值）
+THINKING_RESET = "thinking_reset"
 
 
 def emit_stage(
@@ -91,6 +105,33 @@ def emit_fallback_token(delta: str) -> None:
     **单个事件承载完整来源速览 markdown**——前端既有拼接渲染零新路径。
     """
     get_stream_writer()({"type": FALLBACK_TOKEN, "delta": delta})
+
+
+def emit_thinking(delta: str, stage_key: str) -> None:
+    """发射节点内 thinking 信号（v1.54 增，B23/OQ-49，api.md §7.2）。
+
+    非流式节点（deep planner / reflect，`ainvoke` + 结构化输出）在调用返回后提取
+    reasoning 全文，以**单条** delta 帧整块发射（`delta`=全文、`stage_key`=plan|reflect）
+    ——不是流式打字机。TurnRunner `_translate_custom` 将其映射为 SSE `thinking` delta
+    帧（publish-only 不落库），并进同一阶段段聚合缓冲（轮终态聚合帧照常）。
+
+    **发布时序**：plan 节点在 `emit_stage("plan","done")` 之前调用；reflect 回路
+    继续帧在 `emit_stage("reflect","running")` **之后**（段由 running 开启，delta 归属
+    该段）、退出帧在 `emit_stage("reflect","done")` 之前。空 delta 不发（零空区块）。
+    """
+    if not delta:
+        return
+    get_stream_writer()({"type": THINKING, "delta": delta, "stage_key": stage_key})
+
+
+def emit_thinking_reset(stage_key: str) -> None:
+    """发射 thinking 缓冲重置控制信号（B23 修复轮 F1，内部信号零 SSE 事件）。
+
+    synthesis 重试循环每次进入**新的物理尝试**前调用：TurnRunner 收到后丢弃该
+    stage_key 当前思考缓冲——轮终态聚合帧只保留最终成功尝试的 reasoning（失败
+    尝试已发出的 delta 帧不可撤回；聚合帧为终态权威值，前端按整体替换收敛）。
+    """
+    get_stream_writer()({"type": THINKING_RESET, "stage_key": stage_key})
 
 
 def emit_context_compact(

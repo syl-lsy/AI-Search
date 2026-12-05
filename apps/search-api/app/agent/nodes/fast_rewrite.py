@@ -93,6 +93,12 @@ from app.agent.guards import (
 )
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
+from app.agent.short_memory import (
+    format_history_block,
+    history_window_from_messages,
+    summary_context_block,
+    window_turns_from_spec,
+)
 from app.config_center.defaults import MODEL_MAPPING_CONFIG
 from app.core.config import litellm_settings
 from app.core.logger import AgentLog
@@ -256,16 +262,22 @@ def build_light_model(mapping: Mapping[str, Any] | None = None) -> Any:
     )
 
 
-def _format_history(history: Any) -> str:
-    """历史装配 → 提示词文本块（Q:/A: 逐轮；空历史空串）。"""
-    if not isinstance(history, list):
-        return ""
+def _format_history(state: Mapping[str, Any]) -> str:
+    """短期记忆 → 提示词文本块（ADR-M3 批次 2a：原料=checkpointer messages 沉淀窗口——
+    running summary 标签行 + 最近 window_turns 对 Q:/A:（沉淀头 ≤500，重定窗后的新窗；
+    旧 SQL 行集 a_head≤200 形态随 history 注入下线废除，Q:/A: 渲染形态不变）。"""
+    spec = state.get("spec")
+    window = window_turns_from_spec(spec if isinstance(spec, Mapping) else None)
+    items = history_window_from_messages(state.get("messages"), window)
     blocks = [
-        f"Q: {item.get('q', '')}\nA: {item.get('a_head', '')}"
-        for item in history
-        if isinstance(item, Mapping)
+        block
+        for block in (
+            summary_context_block(state.get("summary")),
+            format_history_block(items),
+        )
+        if block
     ]
-    return "\n".join(blocks)
+    return "\n\n".join(blocks)
 
 
 def _render_prompt(state: Mapping[str, Any], query_lang: str) -> str:
@@ -285,7 +297,7 @@ def _render_prompt(state: Mapping[str, Any], query_lang: str) -> str:
             "type_rules": resolve_prompt("common.type_rules"),
             "query_lang": query_lang,
             "memory_hints": "",  # M5 记忆→查询改写通道；启用前恒空（memory-api.md §2）
-            "history": _format_history(state.get("history")),
+            "history": _format_history(state),
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：附图转写成品块——注入链（过滤/转义/包裹）已在
             # TurnRunner 前置步骤完成，state.vision_note 即成品块，此处纯取值拼接
@@ -328,7 +340,7 @@ def _render_full_prompt(state: Mapping[str, Any], query_lang: str) -> str:
             "type_rules": resolve_prompt("common.type_rules"),
             "query_lang": query_lang,
             "memory_hints": "",  # M5 记忆→查询改写通道；启用前恒空（memory-api.md §2）
-            "history": _format_history(state.get("history")),
+            "history": _format_history(state),
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：同 _render_prompt——成品块恒传键纯拼接
             "vision_note": state.get("vision_note") or "",
@@ -625,9 +637,15 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
     accepted: Any | None = None
     outcome = None
     if params is not None:
+        # decision 判定语境（ADR-M3）：历史摘编与 {{history}} 同源——messages 沉淀
+        # 窗口条目（{q, a_head≤500}，build_state_text 渲染形态零变化）
+        _spec = spec if isinstance(spec, Mapping) else None
+        decision_history = history_window_from_messages(
+            state.get("messages"), window_turns_from_spec(_spec)
+        )
         outcome = await run_decision(
             query=query,
-            history=state.get("history"),
+            history=decision_history,
             params=params,
             budget=budget,
             config=config,

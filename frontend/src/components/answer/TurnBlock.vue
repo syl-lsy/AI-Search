@@ -19,7 +19,6 @@ import ApprovalRecall from '@/components/answer/ApprovalRecall.vue'
 import FollowupChips from '@/components/answer/FollowupChips.vue'
 import QuestionHoverActions from '@/components/answer/QuestionHoverActions.vue'
 import AnswerRenderer from '@/components/markdown/AnswerRenderer.vue'
-import ThinkingPanel from '@/components/markdown/ThinkingPanel.vue'
 import ImageCardRow from '@/components/answer/ImageCardRow.vue'
 import Timeline from '@/components/answer/Timeline.vue'
 import { API_BASE_URL } from '@/api/client'
@@ -194,9 +193,16 @@ const qActionsVisible = ref(false)
       </div>
     </div>
 
-    <Timeline :stages="turn.stages" :status="turn.status" :show-compact-note="compactNote === true" />
-
-    <ThinkingPanel :markdown="turn.thinking_md" :streaming="turn.status === 'running'" />
+    <!-- 思考流渲染载体自 v1.49 起挂载于 Timeline 阶段行（StageThinkingDisclosure，§5 AnswerRenderer
+         行——「答案区上方整块 ThinkingPanel」形态作废）；数据源 thinkingByStage（SSE 段归属/聚合帧
+         + 2.5 回填），按行 segId 锚定 -->
+    <Timeline
+      :stages="turn.stages"
+      :status="turn.status"
+      :show-compact-note="compactNote === true"
+      :thinking="turn.thinkingByStage"
+      :mode="turn.mode"
+    />
 
     <ImageCardRow :images="turn.images" />
 

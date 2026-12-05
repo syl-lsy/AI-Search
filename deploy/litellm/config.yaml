@@ -154,15 +154,15 @@ model_list:
   # （对齐 embedding/rerank 处理，ARCH §6.2/R3；decision 失败由 app 侧回退 light 全职责路径）。
   - model_name: decision-model
     litellm_params:
-      model: typesafe/decision-model-preview        # 百炼决策模型 id（preview 期；协议变更面 R8/R16 同型）
+      model: typesafe/decision-model                # 百炼决策模型 id（正式版 decision-model；preview 2026-12-14 下线已迁移；协议变更面 R8/R16 同型）
       api_base: os.environ/DASHSCOPE_TOKEN_PLAN_BASE_URL
       api_key: os.environ/DASHSCOPE_TOKEN_PLAN_API_KEY
       allowed_fails: 3
       cooldown_time: 60
     model_info:
       mode: decisions                               # litellm 1.106.4 原生 decisions 模式（asystemone 健康检查走此 mode）
-      input_cost_per_token: 0                       # 限时免费（2026-11-18 立项口径；转收费前复核套餐覆盖面——成本观测挂 plan §2.5）
-      output_cost_per_token: 0                      # 输出长度 0（不生成文本），恒 0
+      input_cost_per_token: 0.000000042             # 正式版标价：北京 ¥0.3/百万输入＝约 $0.042/百万（stable 页原价；Token Plan 已覆盖，Credits 抵扣；无输出计费，输出长度 0）；90 天免费额度制（R20 缓解②）
+      output_cost_per_token: 0                      # 输出长度 0（不生成文本）无输出计费，恒 0
 
 router_settings:
   num_retries: 0                                    # v1.3：网关重试去重——重试归 guards 代码层（Agent Spec retry），网关不重复重试

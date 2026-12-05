@@ -29,6 +29,7 @@ from typing import Any
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.exceptions import OutputParserException
 
 from app.agent.nodes import deep_planner
@@ -46,7 +47,10 @@ _SPEC: dict[str, Any] = {
 _STATE: dict[str, Any] = {
     "query": "pgvector 和 Milvus 个人知识库场景怎么选？",
     "query_lang": "zh",
-    "history": [{"q": "什么是向量数据库", "a_head": "向量数据库是…"}],
+    "messages": [
+        HumanMessage("什么是向量数据库", id="m-h1"),
+        AIMessage("向量数据库是…", id="m-a1"),
+    ],
     "spec": _SPEC,
 }
 
@@ -92,12 +96,14 @@ class _FakeModel:
         self.alias_seen: str | None = None
         self.schema_seen: Any = None
         self.method_seen: str | None = None
+        self.include_raw_seen: Any = None
 
     def with_structured_output(
         self, schema: Any, *, method: str | None = None, **kw: Any
-    ) -> _FakeChain:
+    ) -> Any:
         self.schema_seen = schema
         self.method_seen = method
+        self.include_raw_seen = kw.get("include_raw")
         return self._chain
 
 
@@ -894,3 +900,153 @@ class TestNeedsCodeExecSignal:
             deep_planner.build_chat_model = original_build
             deep_planner.emit_stage = original_emit
         assert update["needs_code_exec"] is True
+
+
+# ---- B23/OQ-49：节点内 thinking 一次性全文发射（api.md §7.2 v1.54 / ARCH R47）----
+
+
+def _reasoning_raw(text: str) -> AIMessage:
+    """include_raw 原始消息假体：ReasoningChatModel `_create_chat_result` 形态
+    （reasoning 块在前、text 块随后；探针实证 additional_kwargs 无 reasoning_content）。"""
+    return AIMessage(
+        content=[{"type": "reasoning", "reasoning": text}, {"type": "text", "text": ""}]
+    )
+
+
+class _IncludeRawChain:
+    """include_raw=True 返回形态假体：`{raw, parsed, parsing_error}` 逐次弹出。"""
+
+    def __init__(self, results: list[Any]) -> None:
+        self._results = list(results)
+
+    async def ainvoke(self, prompt: Any, config: Any = None) -> Any:
+        item = self._results.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _include_raw(parsed: Any, *, reasoning: str = "", error: str | None = None) -> dict[str, Any]:
+    return {
+        "raw": _reasoning_raw(reasoning),
+        "parsed": parsed,
+        "parsing_error": error,
+    }
+
+
+def _install_thinking(
+    monkeypatch: pytest.MonkeyPatch, chain: Any
+) -> tuple[Any, list[tuple[str, str, str]]]:
+    """注入模型假体 + stage/thinking 统一顺序记录器（相对序断言面）。"""
+    model = _FakeModel(chain)
+    monkeypatch.setattr(deep_planner, "build_chat_model", lambda alias, **kw: model)
+    order: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        deep_planner,
+        "emit_stage",
+        lambda key, status, **kw: order.append(("stage", key, status)),
+    )
+    # 记录器镜像生产语义：空 delta 零发射（emit_thinking 内 early-return）
+    monkeypatch.setattr(
+        deep_planner,
+        "emit_thinking",
+        lambda delta, stage_key: (
+            order.append(("thinking", str(stage_key), str(delta))) if delta else None
+        ),
+    )
+    return model, order
+
+
+async def test_planner_emits_thinking_just_before_plan_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """include_raw 形态：原始消息 reasoning 全文 → 紧邻 stage(plan,done) 之前一条
+    thinking delta（stage_key=plan）；链以 include_raw=True 构造（R47 形态）。"""
+    parsed = deep_planner.PlannerOutput(**_OK_OUTPUT)
+    chain = _IncludeRawChain([_include_raw(parsed, reasoning="先拆子课题再定大纲")])
+    model, order = _install_thinking(monkeypatch, chain)
+
+    update = await planner({**_STATE}, _config())
+
+    assert update["query_type"] == _OK_OUTPUT["query_type"]
+    assert model.include_raw_seen is True
+    assert order == [
+        ("thinking", "plan", "先拆子课题再定大纲"),
+        ("stage", "plan", "done"),
+    ]
+
+
+async def test_planner_without_reasoning_emits_no_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """原始消息无 reasoning（模型不产思考 / 探针证伪腿）→ 零 thinking 发射。"""
+    parsed = deep_planner.PlannerOutput(**_OK_OUTPUT)
+    chain = _IncludeRawChain([_include_raw(parsed)])
+    _, order = _install_thinking(monkeypatch, chain)
+
+    await planner({**_STATE}, _config())
+
+    assert order == [("stage", "plan", "done")]
+
+
+async def test_planner_repair_call_reasoning_replaces_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """主调用解析失败 → 修复回喂；思考链取**被采纳调用**（修复回喂）的 reasoning。"""
+    parsed = deep_planner.PlannerOutput(**_OK_OUTPUT)
+    chain = _IncludeRawChain(
+        [
+            _include_raw(None, reasoning="主调用思考", error="tool call missing"),
+            _include_raw(parsed, reasoning="修复思考"),
+        ]
+    )
+    _, order = _install_thinking(monkeypatch, chain)
+
+    update = await planner({**_STATE}, _config())
+
+    assert update["subtopics"]
+    assert order == [
+        ("thinking", "plan", "修复思考"),
+        ("stage", "plan", "done"),
+    ]
+
+
+async def test_planner_mechanism_fallback_drops_rejected_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3（B23 修复轮）：主调用结构可解析但业务校验拒收 → 修复回喂仍拒收 → 机制兜底：
+    **被拒输出的 reasoning 不展示**（reasoning_text 置空，零 thinking 发射）——
+    仅被采纳调用的思考链可达 SSE/聚合帧。"""
+    bad = {**_OK_OUTPUT, "query_type": "opinion"}  # 枚举外值 → 业务校验拒收
+    chain = _IncludeRawChain(
+        [
+            _include_raw(bad, reasoning="主调用被拒思考"),
+            _include_raw(bad, reasoning="修复被拒思考"),
+        ]
+    )
+    _, order = _install_thinking(monkeypatch, chain)
+
+    update = await planner({**_STATE}, _config())
+
+    assert update["errors"] == [{"stage": "plan", "reason": "structured_output_invalid"}]
+    assert order == [("stage", "plan", "done")]  # 零 thinking 发射
+
+
+async def test_planner_safety_rejection_skips_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layer 2 安全拦截轮不发射 thinking（拒绝话术前不泄漏被拒内容推理）。"""
+    from app.agent.guards import ContentRejectedError
+
+    payload = dict(_OK_OUTPUT)
+    payload["safety"] = "danger"
+    parsed = deep_planner.PlannerOutput(**payload)
+    chain = _IncludeRawChain([_include_raw(parsed, reasoning="危险内容推理")])
+    _, order = _install_thinking(monkeypatch, chain)
+    _install_rejection_stub(monkeypatch)
+
+    with pytest.raises(ContentRejectedError):
+        await planner({**_STATE, "spec": _SPEC_SAFETY}, _config())
+
+    assert not any(item[0] == "thinking" for item in order)
+    assert order == [("stage", "plan", "failed")]

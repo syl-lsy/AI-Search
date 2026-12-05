@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -260,13 +261,21 @@ def _truncate_core_tables(info: TestDbInfo) -> None:
     conn.autocommit = True
     try:
         with conn.cursor() as cursor:
-            try:
-                cursor.execute(
-                    "TRUNCATE TABLE users, threads, turns, turn_events, sources "
-                    "RESTART IDENTITY CASCADE"
-                )
-            except psycopg2.errors.UndefinedTable:
-                pass  # 迁移链失败停留 downgrade base 中间态：表不存在即无需清理
+            for attempt in range(3):
+                try:
+                    cursor.execute(
+                        "TRUNCATE TABLE users, threads, turns, turn_events, sources "
+                        "RESTART IDENTITY CASCADE"
+                    )
+                    break
+                except psycopg2.errors.UndefinedTable:
+                    break  # 迁移链失败停留 downgrade base 中间态：表不存在即无需清理
+                except psycopg2.errors.DeadlockDetected:
+                    # 批次 2a：上一测的 sync-durability checkpoint 写与 TRUNCATE 偶发
+                    # 锁竞争——重试（退避 0.5s×attempt；3 次仍死锁则原样上抛）
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.5 * (attempt + 1))
     finally:
         conn.close()
 
@@ -527,6 +536,7 @@ async def b2_runtime(migrated_db, tmp_path):
     """
     from app.config_center import start_asset_center
     from app.core.config import NacosSettings
+    from app.db.langgraph_store import close_checkpointer, get_memory_store_runtime, setup_checkpointer
     from app.services import turn_service
     from app.services.event_bus import start_event_bus
 
@@ -543,11 +553,28 @@ async def b2_runtime(migrated_db, tmp_path):
             # start_thread_scheduler 幂等不复写全局——复位上测残留，保证本测的
             # scheduler 绑定本测的 bus（无 close API，复位即 lifespan 逆序收口的等价物）
             turn_service._thread_scheduler = None
+            # 批次 2a：checkpointer 池绑定创建时 event loop（pytest-asyncio 每测试
+            # 新 loop）——复位上测残留单例（可能绑定已关闭的旧 loop），本测
+            # provisioning 在当前 loop 重建
+            await close_checkpointer()
             scheduler = turn_service.start_thread_scheduler(bus=bus)
+            # 批次 2a（ADR-M3）：lifespan 等价面补 langgraph 域 provisioning——生产
+            # lifespan 的 MemoryStoreRuntime.start()/setup_checkpointer() 两钩子在
+            # 本套件（async_client=ASGITransport 不跑 lifespan）缺位，而
+            # start_thread_scheduler 起的 scheduler 每轮借出 get_checkpointer 单例
+            # 写 checkpoint（ns="" per thread_id）——缺 provisioning 则 checkpoint
+            # 族表不存在 → aget_tuple 报错、所有经 singleton scheduler 的轮全红。
+            # 直用生产实现（幂等可重入；provisioning 期零嵌入调用——embed 仅在
+            # store 写入时触发，setup 为纯 DDL），零测试侧 SQL 拼装。
+            await get_memory_store_runtime().start()
+            await setup_checkpointer()
             await turn_service.seed_seq_from_db()
             yield B2Runtime(center=center, bus=bus, scheduler=scheduler)
         finally:
             turn_service._thread_scheduler = None
+            # 批次 2a：checkpointer 池绑定创建时的 event loop（pytest-asyncio 每测试
+            # 新 loop）——teardown 在同 loop 内收口，防跨 loop 复用挂起/串扰
+            await close_checkpointer()
             await bus.close()
     finally:
         await center.close()

@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.nodes import synthesis as synthesis_module
 from app.agent.nodes.synthesis import SynthesisError, SynthesisFallback, synthesis
@@ -93,7 +94,15 @@ def _install(
         "emit_stage",
         lambda key, status, **kw: stages.append({"stage_key": key, "status": status, **kw}),
     )
-    return model, stages, []
+    resets: list[str] = []
+    # F1（B23 修复轮）：重试控制信号记录器（真实 emit_thinking_reset 依赖图内
+    # stream writer——单测直调节点必须打桩）
+    monkeypatch.setattr(
+        synthesis_module,
+        "emit_thinking_reset",
+        lambda stage_key: resets.append(str(stage_key)),
+    )
+    return model, stages, resets
 
 
 def _state(
@@ -108,7 +117,8 @@ def _state(
     query_type: str | None = None,
     parent_turn_id: str | None = None,
     parent_sources: list[dict[str, Any]] | None = None,
-    history_recall: list[dict[str, str]] | None = None,
+    messages: list[Any] | None = None,
+    parent_block: str | None = None,
 ) -> dict[str, Any]:
     state: dict[str, Any] = {
         "query": query,
@@ -127,8 +137,10 @@ def _state(
         state["parent_turn_id"] = parent_turn_id
     if parent_sources is not None:
         state["parent_sources"] = parent_sources
-    if history_recall is not None:
-        state["history_recall"] = history_recall
+    if messages is not None:
+        state["messages"] = messages
+    if parent_block is not None:
+        state["parent_block"] = parent_block
     return state
 
 
@@ -217,15 +229,16 @@ def _capture_thinking(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     return seen
 
 
-async def test_synthesis_defaults_to_fast_off_thinking(
+async def test_synthesis_defaults_to_fast_low_thinking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fast 档缺省 = off（裁决值）：spec 无 thinking 键时节点传 thinking="off"。"""
+    """fast 档缺省 = low（v1.58 种子翻值，B23）：spec 无 thinking 键时节点传
+    thinking="low"（低深度思考；off 仍可热更回退）。"""
     seen = _capture_thinking(monkeypatch)
 
     await synthesis(_state(), _config())
 
-    assert seen == ["off"]
+    assert seen == ["low"]
 
 
 async def test_synthesis_honors_spec_fast_thinking_on(
@@ -380,6 +393,43 @@ async def test_synthesis_midstream_retry_restarts_clean(monkeypatch: pytest.Monk
     update = await synthesis(_state(), _config())
 
     assert update["answer_md"] == "完整答案[1]。"
+
+
+async def test_synthesis_retry_emits_thinking_reset_before_new_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1（B23 修复轮）：重试新尝试开始即发 `thinking_reset`（stage_key=write）——
+    TurnRunner 据此清空 write 段缓冲，聚合帧只保留最终成功尝试的 reasoning；
+    重试发生在第 2 次物理尝试，单次成功尝试零发射。"""
+    _tokens(monkeypatch)
+    _, _, resets = _install(
+        monkeypatch,
+        [
+            # 第 1 次尝试：先产出 reasoning 后断开（该段思考应被丢弃）
+            [
+                _FakeChunk([{"type": "reasoning", "reasoning": "失败尝试思考"}]),
+                _FakeChunk([{"type": "text", "text": "残段"}]),
+                ConnectionError("断"),
+            ],
+            _text_chunks("完整答案[1]。"),
+        ],
+    )
+
+    await synthesis(_state(), _config())
+
+    assert resets == ["write"]
+
+
+async def test_synthesis_single_attempt_emits_no_thinking_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1：无重试（一次成功）零 `thinking_reset` 发射（既有单次路径零信号面变化）。"""
+    _tokens(monkeypatch)
+    _, _, resets = _install(monkeypatch, [_text_chunks("答案[1]。")])
+
+    await synthesis(_state(), _config())
+
+    assert resets == []
 
 
 def test_synthesis_error_is_dedicated_type() -> None:
@@ -787,6 +837,8 @@ async def test_synthesis_per_call_timeout_envelope(monkeypatch: pytest.MonkeyPat
         synthesis_module, "build_chat_model", lambda alias, **kw: _HangingThenOkModel()
     )
     monkeypatch.setattr(synthesis_module, "emit_stage", lambda *a, **k: None)
+    # F1：重试路径触发 thinking_reset（图内 writer 依赖真实 runnable 上下文——打桩）
+    monkeypatch.setattr(synthesis_module, "emit_thinking_reset", lambda *a, **k: None)
     state = _state()
     state["spec"] = _connection_spec(initial_interval_s=0.01)
     state["spec"]["fast"]["llm_timeout_s"] = 0.05
@@ -834,10 +886,14 @@ async def test_synthesis_mixed_tiers_share_total_attempt_cap(
 
 
 def _recall_state(**kwargs: Any) -> dict[str, Any]:
+    # 批次 2a ADR-M3：recall 历史原料=messages 沉淀窗口（short_memory.recall_block_
+    # from_messages 消费——B12 条目定界配方在窗口对上照常生效）
     state = _state(strategy="recall", fused=[], **kwargs)
-    state["history_recall"] = [
-        {"q": "之前问了 LangGraph 架构", "a": "LangGraph 用 StateGraph 编排。"},
-        {"q": "之前问了向量库选型", "a": "本地自用优先 pgvector。"},
+    state["messages"] = [
+        HumanMessage("之前问了 LangGraph 架构", id="rh1"),
+        AIMessage("LangGraph 用 StateGraph 编排。", id="ra1"),
+        HumanMessage("之前问了向量库选型", id="rh2"),
+        AIMessage("本地自用优先 pgvector。", id="ra2"),
     ]
     return state
 
@@ -929,7 +985,10 @@ async def test_synthesis_history_block_injected_only_for_recall(
     ):
         variant_state = {
             **state,
-            "history_recall": [{"q": "旧问题", "a": history_snippet}],
+            "messages": [
+                HumanMessage("旧问题", id="vh1"),
+                AIMessage(history_snippet, id="va1"),
+            ],
         }
         model, _, _ = _install(monkeypatch, [_text_chunks("答案")])
         await synthesis(variant_state, _config())
@@ -1417,8 +1476,10 @@ async def test_synthesis_renders_history_block_for_parented_non_recall(
     state = _state(
         strategy="web",
         parent_turn_id=_PARENT_TURN_ID,
-        history_recall=[
-            {"q": "RAG 检索方案怎么选？", "a": "上一轮深度报告摘要：混合检索方案，来源见 URL 表。"},
+        parent_block="上一轮深度报告摘要：混合检索方案，来源见 URL 表。",
+        messages=[
+            HumanMessage("近轮窗口问题", id="wh1"),
+            AIMessage("近轮窗口问答内容标记", id="wa1"),
         ],
     )
 
@@ -1427,6 +1488,10 @@ async def test_synthesis_renders_history_block_for_parented_non_recall(
     system = model.prompts[0][0].content
     assert "上一轮深度报告摘要" in system  # 父轮块经历史块进提示词
     assert "来源见 URL 表" in system
+    # P1 红测试（评审 3）：parented 非 recall 轮 = 窗口 recall 块 + parent_block 并集
+    # （api.md §2.4 v1.28『附加条目并入 history 行集』——父轮之外近轮上下文对
+    # parented 追问轮的 synthesis 仍可见）
+    assert "近轮窗口问答内容标记" in system
 
 
 async def test_synthesis_history_block_stays_empty_for_non_parented_non_recall(
@@ -1436,7 +1501,7 @@ async def test_synthesis_history_block_stays_empty_for_non_parented_non_recall(
     model, _, _ = _install(monkeypatch, [_text_chunks("答案")])
     state = _state(
         strategy="web",
-        history_recall=[{"q": "旧问", "a": "旧答骨架内容XYZ"}],
+        messages=[HumanMessage("旧问", id="eh1"), AIMessage("旧答骨架内容XYZ", id="ea1")],
     )
 
     await synthesis(state, _config())
@@ -1654,7 +1719,7 @@ async def test_synthesis_parent_extension_not_offered_for_zero_source_strategies
         strategy=strategy,
         parent_turn_id=_PARENT_TURN_ID,
         parent_sources=[_parent_card("https://c/3", "父轮来源C")],
-        history_recall=[{"q": "旧问", "a": "父轮报告摘要标记文本"}],
+        parent_block="父轮报告摘要标记文本",
     )
 
     update = await synthesis(state, _config())

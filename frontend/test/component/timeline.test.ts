@@ -1,9 +1,9 @@
 /**
- * test/component/timeline.test.ts — Timeline 步骤时间线组件层（覆盖率恢复批补测）。
+ * test/component/timeline.test.ts — Timeline 步骤时间线组件层（覆盖率恢复批补测 + B23 判定面）。
  *
  * 纯投影组件：SSE stage 状态机（done/running/failed/pending 图标与副行）+ 排队占位 +
- * compact 瞬态提示 + 展开/折叠状态机（生成中默认展开、终态默认折叠、用户切换让位）。
- * 既有行为 characterization（无行为变更——pure coverage recovery）。
+ * compact 瞬态提示 + 展开/折叠状态机（生成中默认展开、终态默认折叠、用户切换让位）+
+ * B23（v1.49）：阶段行常驻序号+名称（label 两来源 + done 后文字不消失）+ 阶段折叠思考链挂载。
  */
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
@@ -11,15 +11,22 @@ import { describe, expect, it } from 'vitest'
 import Timeline from '@/components/answer/Timeline.vue'
 import { i18n } from '@/i18n'
 import type { TimelineStage } from '@/stores/turn'
-import type { TurnStatus } from '@/types/api'
+import type { AskMode, TurnStatus } from '@/types/api'
 
-function stage(partial: Partial<TimelineStage> & Pick<TimelineStage, 'stage_key' | 'status'>): TimelineStage {
-  return { ...partial }
+function stage(partial: Partial<TimelineStage> & Pick<TimelineStage, 'stage_key' | 'status'> & { segId?: string }): TimelineStage {
+  // segId 缺省派生（测试助手便利性；生产构造点 store 侧恒显式赋值）
+  const { segId, ...rest } = partial
+  return { segId: segId ?? `${partial.stage_key}#0`, ...rest }
 }
 
-function mountTimeline(stages: TimelineStage[], status: TurnStatus, showCompactNote = false) {
+function mountTimeline(
+  stages: TimelineStage[],
+  status: TurnStatus,
+  showCompactNote = false,
+  opts: { thinking?: Record<string, string>; mode?: AskMode } = {},
+) {
   return mount(Timeline, {
-    props: { stages, status, showCompactNote },
+    props: { stages, status, showCompactNote, thinking: opts.thinking, mode: opts.mode ?? 'fast' },
     global: { plugins: [i18n] },
   })
 }
@@ -44,7 +51,7 @@ describe('Timeline 步骤时间线', () => {
     expect(w.find('.tl-head').attributes('aria-expanded')).toBe('true')
   })
 
-  it('生成中默认展开：混合状态图标（done ✓ / running ●+caret+进度 / pending 序号）', () => {
+  it('生成中默认展开：混合状态图标（done ✓ / running ●+caret+进度 / failed !）', () => {
     const w = mountTimeline(MIXED, 'running')
     const steps = w.findAll('.tl-step')
     expect(steps).toHaveLength(3)
@@ -54,9 +61,101 @@ describe('Timeline 步骤时间线', () => {
     expect(steps[1]!.find('.tl-sub').text()).toBe('2/5')
     expect(steps[2]!.text()).toContain('!')
     expect(steps[2]!.find('.tl-ico').classes()).toContain('failed')
-    // label 缺省回落 stage_key
-    expect(steps[2]!.find('.tl-label').text()).toContain('read')
     expect(w.find('.tl-head').attributes('aria-expanded')).toBe('true')
+  })
+
+  it('B23 常驻序号+名称：每行「N 名称」、done/failed 后文字不消失（bug 修复核心）', () => {
+    const w = mountTimeline(MIXED, 'completed')
+    const labels = w.findAll('.tl-label')
+    expect(labels).toHaveLength(3)
+    // 序号=时间线出现序（1 起）；label 非空显示 label
+    expect(labels[0]!.text()).toContain('1')
+    expect(labels[0]!.text()).toContain('改写查询')
+    // label 缺省回落 stage_key→i18n 静态名（非裸 key）
+    expect(labels[1]!.text()).toContain('2')
+    expect(labels[1]!.text()).toContain('检索')
+    expect(labels[1]!.text()).not.toContain('search')
+    // failed 后名称仍在（done/failed 后文字不消失）
+    expect(labels[2]!.text()).toContain('3')
+    expect(labels[2]!.text()).toContain('阅读网页')
+  })
+
+  it('B23 write 完成态名按 mode：fast=撰写回答 / deep=撰写报告；running=综合中', () => {
+    const stages: TimelineStage[] = [stage({ stage_key: 'write', status: 'done' })]
+    expect(mountTimeline(stages, 'completed', false, { mode: 'fast' }).find('.tl-label').text()).toContain('撰写回答')
+    expect(mountTimeline(stages, 'completed', false, { mode: 'deep' }).find('.tl-label').text()).toContain('撰写报告')
+    const running: TimelineStage[] = [stage({ stage_key: 'write', status: 'running' })]
+    expect(mountTimeline(running, 'running', false, { mode: 'deep' }).find('.tl-label').text()).toContain('综合中')
+  })
+
+  it('B23 阶段折叠思考链：该段非空才渲染入口（按 segId 锚定）、空段不渲染；同 stage_key 多段各锚各段', () => {
+    const stages: TimelineStage[] = [
+      stage({ stage_key: 'plan', status: 'done', segId: 'plan#0' }),
+      stage({ stage_key: 'write', status: 'running', segId: 'write#0' }),
+    ]
+    const thinking = { 'plan#0': '规划思考全文', 'write#0': '' }
+    const w = mountTimeline(stages, 'running', false, { thinking })
+    const disclosures = w.findAll('[data-testid="stage-thinking"]')
+    expect(disclosures).toHaveLength(1) // write#0 空段零渲染（无空区块原则）
+    expect(disclosures[0]!.text()).toContain('思考过程')
+    // 多段各锚各段：regenerate 追加段（write#1）内容挂在其自身行下
+    const stages2: TimelineStage[] = [
+      stage({ stage_key: 'write', status: 'done', segId: 'write#0' }),
+      stage({ stage_key: 'write', status: 'done', segId: 'write#1' }),
+    ]
+    const w2 = mountTimeline(stages2, 'completed', false, { thinking: { 'write#0': '旧段', 'write#1': '新段' } })
+    const two = w2.findAll('[data-testid="stage-thinking"]')
+    expect(two).toHaveLength(2)
+    expect(two[0]!.find('[data-testid="stage-thinking-toggle"]').attributes('aria-controls')).not.toBe(
+      two[1]!.find('[data-testid="stage-thinking-toggle"]').attributes('aria-controls'),
+    )
+  })
+
+  it('F1 组件级锁（fast regenerate）：追加行两行渲染、行序号顺延不重排、旧段折叠区仍可达可展开', async () => {
+    // store 侧 F1 追加行后的 SSE 实时投影形态：write#0（done，旧段）+ write#1（running，新段）
+    const stages: TimelineStage[] = [
+      stage({ stage_key: 'rewrite', status: 'done' }),
+      stage({ stage_key: 'write', status: 'done', segId: 'write#0' }),
+      stage({ stage_key: 'write', status: 'running', segId: 'write#1', label: '综合中' }),
+    ]
+    const w = mountTimeline(stages, 'running', false, { thinking: { 'write#0': '旧段思考全文' }, mode: 'fast' })
+    const steps = w.findAll('.tl-step')
+    expect(steps).toHaveLength(3) // 原时间线保留 + 追加行（frontend-api §3「原时间线+追加段」）
+    // 行序号顺延不重排：1 rewrite / 2 write#0 / 3 write#1
+    expect(steps[0]!.find('.tl-no').text()).toBe('1')
+    expect(steps[1]!.find('.tl-no').text()).toBe('2')
+    expect(steps[2]!.find('.tl-no').text()).toBe('3')
+    // 旧段行状态与名称不变（done 行不被新段覆写）
+    expect(steps[1]!.classes()).toContain('done')
+    expect(steps[2]!.classes()).toContain('running')
+    // 旧段折叠区仍可达：入口挂在 write#0 行下，展开可见旧段思考全文
+    const oldDisclosure = steps[1]!.find('[data-testid="stage-thinking"]')
+    expect(oldDisclosure.exists()).toBe(true)
+    expect(oldDisclosure!.find('[data-testid="stage-thinking-toggle"]').attributes('aria-expanded')).toBe('false')
+    await oldDisclosure!.find('[data-testid="stage-thinking-toggle"]').trigger('click')
+    expect(oldDisclosure!.find('[data-testid="stage-thinking-toggle"]').attributes('aria-expanded')).toBe('true')
+  })
+
+  it('F1 组件级锁（deep regenerate）：deep 重放起点=write 追加段，plan/search 旧行与新 write 行共存', () => {
+    const stages: TimelineStage[] = [
+      stage({ stage_key: 'plan', status: 'done', segId: 'plan#0' }),
+      stage({ stage_key: 'search', status: 'done', segId: 'search#0' }),
+      stage({ stage_key: 'write', status: 'done', segId: 'write#0' }),
+      stage({ stage_key: 'write', status: 'running', segId: 'write#1', label: '综合中' }),
+    ]
+    const w = mountTimeline(stages, 'running', false, {
+      thinking: { 'plan#0': '规划思考', 'write#0': '旧报告段思考' },
+      mode: 'deep',
+    })
+    const steps = w.findAll('.tl-step')
+    expect(steps).toHaveLength(4)
+    // 旧 write#0 行折叠区可达（旧段思考链承载行未被夺走）；新 write#1 行 running
+    const oldWriteDisclosure = steps[2]!.find('[data-testid="stage-thinking"]')
+    expect(oldWriteDisclosure.exists()).toBe(true)
+    expect(steps[3]!.classes()).toContain('running')
+    expect(steps[3]!.find('.tl-label').text()).toContain('综合中')
+    // 新段行思考链空缓冲 → 无空区块（入口不渲染）
+    expect(steps[3]!.find('[data-testid="stage-thinking"]').exists()).toBe(false)
   })
 
   it('进度 total 缺省回落省略号；detail 副行渲染；deep 子代理 pills 双态（done ok / running run）', () => {

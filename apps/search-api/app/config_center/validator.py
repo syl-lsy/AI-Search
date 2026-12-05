@@ -635,9 +635,10 @@ class FastSpec(BaseModel):
     llm_timeout_s: int = Field(gt=0)
     tool_timeout_s: int = Field(gt=0)
     turn_timeout_s: int = Field(gt=0)
-    #: §3 v1.32（B14 增量 C）：模式级思考开关——**键缺失合法**（默认值承载裁决值
-    #: fast=off / deep=on），非法值拒收。
-    thinking: Literal["on", "off"] = "off"
+    #: §3 v1.32（B14 增量 C）/ v1.58（B23）：模式级思考档位——**键缺失合法**
+    #: （默认值承载裁决值 fast=low〔v1.58 种子翻值〕/ deep=on），非法值拒收。
+    #: fast 枚举 v1.58 扩 `low`（三腿低深度思考）；deep 不扩（见 DeepSpec）。
+    thinking: Literal["on", "off", "low"] = "low"
     recursion_limit: int = Field(gt=0)
     retry: RetrySpec
 
@@ -659,6 +660,18 @@ class FastSpec(BaseModel):
         return self
 
 
+class ToolPlaceholderSpec(BaseModel):
+    """§3 v1.57：OQ-45 deep 轮内工具结果占位符化（立项文档 §4.1，ARCH §6.5）。
+
+    enabled 缺省 true=契约默认开启；keep_recent ≥1（recency 窗口，缺省 4）；子节
+    缺失=合法（None——消费面回落 enabled=true/keep_recent=4 契约默认）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = True
+    keep_recent: int = Field(default=4, ge=1)
+
+
 class CompactSpec(BaseModel):
     """§3 v1.4：压缩管线参数（0 < keep_fraction < trigger_fraction < 1）。"""
 
@@ -668,6 +681,7 @@ class CompactSpec(BaseModel):
     truncate_args_max_length: int = Field(gt=0)
     evict_token_limit: int = Field(gt=0)
     url_read_head_tokens: int = Field(gt=0)
+    tool_placeholder: ToolPlaceholderSpec | None = None  # v1.57 OQ-45（子节缺失=合法）
 
     @model_validator(mode="after")
     def _check_fraction_order(self) -> "CompactSpec":
@@ -725,7 +739,8 @@ class DeepSpec(BaseModel):
     llm_timeout_s: int = Field(gt=0)
     tool_timeout_s: int = Field(gt=0)
     turn_timeout_s: int = Field(gt=0)
-    #: §3 v1.32（B14 增量 C）：deep 档思考开关（裁决值 default=on）
+    #: §3 v1.32（B14 增量 C）/ v1.58：deep 档思考档位（裁决值 default=on；
+    #: **deep 不扩 low**——v1.58 仅 fast 枚举扩值，low 在此拒收）
     thinking: Literal["on", "off"] = "on"
     #: §3 v1.54（2026-12-01 用户裁决——成本护栏）：每子代理 web_search 调用次数硬帽。
     #: 缺省 5 承载代码缺省（键缺失合法——旧 spec 可过校验，运行面回落=裁决值生效）；

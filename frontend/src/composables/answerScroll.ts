@@ -71,7 +71,7 @@ export class AnswerScrollController {
     this.streaming = active
   }
 
-  /** 流式内容增长（answer_md/thinking_md 变更后由装配层在 nextTick 调用） */
+  /** 流式内容增长（answer_md/thinkingByStage 变更后由装配层在 nextTick 调用） */
   onContentGrew(): void {
     if (this.streaming && this.phase === 'following') {
       this.stickToBottom()

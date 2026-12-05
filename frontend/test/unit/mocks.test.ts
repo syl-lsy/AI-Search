@@ -22,6 +22,7 @@ import {
 } from '@/mocks/turnDetails'
 import {
   deepSequence,
+  deepThinkingSequence,
   directFollowupsEvent,
   directSequence,
   fallbackDigestSequence,
@@ -50,6 +51,7 @@ describe('SSE 序列 fixture（api.md §7.4 两种序列形态）', () => {
   it.each([
     ['fast', fastSequence],
     ['deep', deepSequence],
+    ['deep-thinking(v1.52)', deepThinkingSequence],
   ])('%s 序列：seq 线程内单调递增且与 id 同值、事件名合法、turn_id 一致', (_name, sequence) => {
     expect(sequence.length).toBeGreaterThan(0)
     const turnId = sequence[0]?.data.turn_id
@@ -103,6 +105,43 @@ describe('SSE 序列 fixture（api.md §7.4 两种序列形态）', () => {
       'url',
       'width',
     ])
+  })
+})
+
+describe('B23 deepThinkingSequence fixture（v1.52 thinking 两形态：段键 delta + 聚合帧，api.md §7.2 v1.52/v1.54）', () => {
+  /** 判别收窄（联合 data 不随运行时断言收窄，§8.9 纪律） */
+  const thinkingFrames = deepThinkingSequence.filter(
+    (w): w is Extract<SseWireEvent, { event: 'thinking' }> => w.event === 'thinking',
+  )
+
+  it('两形态判别面：delta 帧恒带 stage_key（plan/reflect/write 三段）；聚合帧无 delta 有 content', () => {
+    expect(thinkingFrames.length).toBeGreaterThanOrEqual(4)
+    const deltas = thinkingFrames.filter((f) => 'delta' in f.data)
+    const aggregates = thinkingFrames.filter((f) => !('delta' in f.data))
+    expect(deltas.every((f) => f.data.stage_key !== undefined)).toBe(true)
+    expect(new Set(deltas.map((f) => f.data.stage_key))).toEqual(new Set(['plan', 'reflect', 'write']))
+    // 聚合帧恰一条（write 段）：stage_key 必填 + content 全文、无 delta 键
+    expect(aggregates).toHaveLength(1)
+    const agg = aggregates[0]!
+    if ('delta' in agg.data) throw new Error('聚合帧不应携带 delta 键')
+    expect(agg.data.stage_key).toBe('write')
+    expect(typeof agg.data.content).toBe('string')
+    expect(agg.data.content.length).toBeGreaterThan(0)
+  })
+
+  it('序列不变量：聚合帧晚于同段全部 delta、早于 done（api.md §7.1）；plan/reflect delta 紧邻同段 done 之前（v1.54 发射时序）', () => {
+    const agg = thinkingFrames.find((f) => !('delta' in f.data))
+    if (!agg) throw new Error('聚合帧缺席')
+    const doneSeq = deepThinkingSequence.find((w) => w.event === 'done')!.data.seq
+    const writeDeltaSeqs = thinkingFrames
+      .filter((f): f is Extract<SseWireEvent, { event: 'thinking' }> => 'delta' in f.data && f.data.stage_key === 'write')
+      .map((f) => f.data.seq)
+    expect(Math.max(...writeDeltaSeqs)).toBeLessThan(agg.data.seq)
+    expect(agg.data.seq).toBeLessThan(doneSeq)
+    // plan delta（seq 2）紧邻 stage(plan,done)（seq 3）之前；reflect delta（seq 8）紧邻 stage(reflect,done)（seq 9）之前
+    const frameBefore = (seq: number) => deepThinkingSequence.find((w) => w.data.seq === seq - 1)
+    expect(frameBefore(3)?.event).toBe('thinking')
+    expect(frameBefore(9)?.event).toBe('thinking')
   })
 })
 

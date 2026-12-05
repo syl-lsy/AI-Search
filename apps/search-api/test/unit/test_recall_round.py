@@ -170,12 +170,51 @@ async def test_recall_round_done_source_count_zero(
 async def test_recall_round_injects_history_recall_into_synthesis_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """历史经第二通道注入 synthesis：骨架块在场、recall 变体生效、历史内容非来源。"""
+    """批次 2a ADR-M3：recall 历史注入经 checkpointer messages 通道——预置线程短期
+    记忆（MemorySaver + CONFIG_KEY_CHECKPOINTER 借出，_settle_thread_answer 同通道）
+    后 recall 轮提示词含上轮 Q/A（short_memory.recall_block_from_messages 消费，
+    Q:/A: 渲染形态不变）；零检索/声明行软防线语义零变化。"""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+    from langgraph.checkpoint.memory import MemorySaver
+
     _prompts, model = _install_models(monkeypatch)
+    saver = MemorySaver()
     bus = _bus()
     turn = _TurnRow(status="running", query="你之前聊了什么？")
+    thread_id = str(turn.thread_id)
+    # 预置上轮沉淀（终态沉淀同形态：AIMessage(answer_head) 由 aupdate_state 写入）
+    await main_graph.aupdate_state(
+        {
+            "configurable": {
+                "thread_id": thread_id,
+                "checkpoint_ns": "",
+                CONFIG_KEY_CHECKPOINTER: saver,
+            }
+        },
+        {
+            "messages": [
+                HumanMessage("我们刚才讨论了什么框架？", id="ph1"),
+                AIMessage("本次讨论的是 LangGraph 与 pgvector 的选型。", id="pa1"),
+            ]
+        },
+    )
+    from app.services.turn_service import ThreadScheduler
 
-    await _scheduler(bus, _session(turn), _R14FakeRegistry())._execute_turn(turn)
+    async def _provider() -> Any:
+        return saver
+
+    scheduler = ThreadScheduler(
+        bus=bus,
+        session_factory=_FakeSessionFactory(_FakeSession(turn=turn)),
+        graph=main_graph,
+        spec_snapshot=_snapshot(_R14_SPEC),
+        mapping_snapshot=_snapshot(_MAPPING_PAYLOAD),
+        tools_registry=_R14FakeRegistry(),
+        checkpointer_provider=_provider,
+    )
+
+    await scheduler._execute_turn(turn)
 
     prompt_text = model.prompts[0][0].content
     assert "回顾整理路径" in prompt_text  # recall 变体段

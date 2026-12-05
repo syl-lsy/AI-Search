@@ -5,11 +5,28 @@
 输出侧声明产出键的同名回填（子图节点更新经顶层 updates 合并回 TurnRunner）。
 字段增删必须同步状态契约测试（test/unit/test_stub_graphs.py 的 R14① 投影锁死）。
 
+**M5 批次 2a（ADR-M3，memory-data-model.md §10）**：两 state 增 `messages`
+（`add_messages` reducer——checkpointer 短期记忆通道，thread_id=threads.id 跨轮持久）
+与 `summary`（running summary，summarize 节点产出）；`history`/`history_recall`
+两键**删除**（MQ-2 硬约束：TurnRunner 手工 history 注入下线，不得并存两套短期记忆
+机制；消费面迁移见 nodes/summarize.py + agent/short_memory.py）。MainState.errors/
+degraded 改普通类型（原 Annotated[add]/or_）：checkpointer 挂根图后 MainState 全通道
+跨轮持久，add/or_ 通道无法经输入重置、会把前轮 errors/degraded 带入后轮（merge_dedupe
+`_has_real_source_failure(errors)` 等图内判据会被陈旧条目误触发）——普通 LastValue
+通道由 TurnRunner 每轮 initial_state 显式重置，轮内语义不变（每轮子图恰一次回填写，
+TurnRunner final_state 读 updates 帧不受影响）。`parent_block` 为 REQ-017 父轮上下文
+块的新载体键（原经 history_recall 末行搭车——history 通道下线后独立成键；装配仍在
+TurnRunner 侧：父轮摘要块+URL 表的 DB 短事务与脱敏属 TurnRunner 装配面，契约依据
+api.md §2.4 v1.28 / ARCH v1.68/v1.70「TurnRunner 装配」）。
+
 节点纯函数：只返回增量 dict，持久化由 TurnRunner 消费事件流完成，图内零 DB/EventBus。
 """
 
 from operator import add, or_
 from typing import Annotated, Any, Literal, TypedDict
+
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 
 #: rewrite/planner 顺带分类的 7+1 枚举（other 兜底；nacos-config.md §3 common.type_rules
 #: v1.27 +navigational——**必须与 `nodes/fast_rewrite.QueryType` 逐字一致**，
@@ -33,7 +50,9 @@ TimeRange = Literal["day", "week", "month", "year"] | None
 #: 逐字一致，test_stub_graphs 锁双源；决策模型题面 search_strategy choice options 同源）
 SearchStrategy = Literal["direct", "verify", "web", "recall"]
 
-#: 历史装配条目（ARCH §6.5：最近 6 轮 {q, a_head≤200 chars}，TurnRunner 注入）
+#: 历史窗口条目（ADR-M3：messages 沉淀头 {q, a_head≤500 chars}——short_memory.
+#: history_window_from_messages 产出；原 ARCH §6.5 SQL 行集 {q, a_head≤200} 形态已随
+#: history 注入下线废除，Q:/A: 渲染形态不变）
 HistoryItem = dict[str, str]
 
 #: 检索候选条目（web_search/kb_search 产出：{url,title,snippet,score,origin,kb_doc_id?,chunk_id?}）
@@ -59,14 +78,19 @@ class MainState(TypedDict, total=False):
     user_id: str
     query: str
     chat_model_key: str
-    history: list[HistoryItem]
-    history_recall: list[HistoryItem]  # v1.51：回顾装配第二通道（recall 轮 synthesis 消费，
-    #                                   骨架配方见 utils/history_recall.py + ARCH §6.5）
+    # ADR-M3 短期记忆（批次 2a）：checkpointer 持久通道——thread_id=threads.id 跨轮
+    # 存活；TurnRunner 每轮注入 [HumanMessage(query)]（resume 轮不重复注入），终态
+    # AIMessage(answer_head≤500) 沉淀（TurnRunner aupdate_state）；summarize 节点
+    # 压缩旧消息（RemoveMessage）+ running summary。
+    messages: Annotated[list[AnyMessage], add_messages]
+    summary: str  # running summary（summarize 节点产出；跨轮持久、每轮零重置）
     parent_turn_id: str  # REQ-017：深度报告后的 fast 追问自动挂（api.md §2.4）——
     #                     父轮上下文消费面判定键（synthesis {{history_block}} 渲染条件
     #                     扩容「recall ∨ parented」）；仅 parented fast 轮注入，缺省零波及
     parent_sources: list[Candidate]  # REQ-017：父轮 sources URL 表（引用映射供给面——
     #                                synthesis 编入 [N+1..] 可引用来源、命中才复用）
+    parent_block: str  # REQ-017：父轮上下文块（摘要+URL 表，TurnRunner 装配+脱敏后注入；
+    #                   原 history_recall 末行搭车通道已随 ADR-M3 下线——本键独立承载）
     images: list[str]
     # M4 批次 3（REQ-025）：附图转写**成品块**（注入链——过滤/转义/包裹——已在
     # TurnRunner 前置步骤完成，state 值即图侧所见，节点零处理）；仅附图且转写成功
@@ -79,7 +103,7 @@ class MainState(TypedDict, total=False):
     answerable_from_knowledge: bool
     search_strategy: SearchStrategy  # v1.51 四值（与 fast_rewrite.SearchStrategy 逐字一致）
     kb_route: str  # B19：kb_route 三档投影（与 FastState 同名回填——search_fanout 路由消费）
-    correction_round: int  # B19：纠错轮帽标记投影（与 FastState 同名回填）
+    correction_round: int  # B19：纠错轮帽标记投影（与 FastState 同名回填；每轮 TurnRunner 重置 0）
     # B22 HITL 审批门（v1.83 §4.1——门节点产出/阶段 2 恢复输入，R14① 投影同步）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）——synthesis 用户角色消费
@@ -118,12 +142,15 @@ class MainState(TypedDict, total=False):
     report_md: str
     usage_total: int
     degraded_reason: str | None  # "timeout" | "budget" | "source_failure"（api.md §7.2 枚举）
-    # 横切（reducer 承接 Send 扇出并行副本：errors 追加、degraded 逻辑或——§4.1 键集不变；
-    # deep 侧同名回填共用本通道——批次 2 reducer 改造后 DeepState.errors 已为同型
-    # Annotated[list, add]（两侧自此一致）；degraded 维持两侧不同型：MainState 侧 or_、
-    # DeepState 侧普通布尔（deep degraded 收敛归批次 3 guards 再定，DeepState 注同源））
-    errors: Annotated[list[dict[str, Any]], add]
-    degraded: Annotated[bool, or_]
+    # 横切（批次 2a ADR-M3 落型：**MainState 侧改普通类型**——checkpointer 挂根图后
+    # 全通道跨轮持久，add/or_ 无法经输入重置，前轮 errors/degraded 会污染后轮图内判据
+    # （merge_dedupe _has_real_source_failure 等）与 done.diagnostics 聚合；普通
+    # LastValue 通道由 TurnRunner 每轮 initial_state 重置 []/False，轮内语义不变：
+    # 每轮子图恰一次终态回填写、TurnRunner final_state 读 updates 帧不受影响。
+    # FastState/DeepState 侧保留 add/or_——Send 扇出并行副本合流发生在**子图内**，
+    # 子图通道随任务级 namespace 每轮新建、无跨轮持久面）
+    errors: list[dict[str, Any]]
+    degraded: bool
     # safety（B13 主图壳 pre_route：safety_check 节点产出——Layer 1 专属；子图 state
     # 不加——Layer 2 拦截与 Layer 1 reject 均走 ContentRejectedError 异常，由
     # TurnRunner 收束 403002，不经 state——拒绝语义全在异常通道，无 state 消费面）：
@@ -150,12 +177,13 @@ class FastState(TypedDict, total=False):
     query: str
     mode: Literal["fast"]
     chat_model_key: str  # qwen | glm | deepseek（快照内解析 LiteLLM 别名；M4 视觉轮 vision）
-    history: list[HistoryItem]
-    history_recall: list[HistoryItem]  # v1.51 回顾装配第二通道（仅 fast recall 轮消费；
-    #                                    deep 侧声明保持「输入字段同构」契约，deep 不消费——P1 裁决）
+    # ADR-M3（批次 2a）：messages/summary 与 MainState 同名投影（R14②）——见 MainState 注
+    messages: Annotated[list[AnyMessage], add_messages]
+    summary: str
     parent_turn_id: str  # REQ-017：父轮上下文消费面判定键（synthesis {{history_block}}
     #                     渲染条件「recall ∨ parented」）；仅 parented fast 轮注入
     parent_sources: list[Candidate]  # REQ-017：父轮 sources URL 表（引用映射供给面）
+    parent_block: str  # REQ-017：父轮上下文块（TurnRunner 装配；原 history_recall 搭车通道下线）
     images: list[str]  # M4 批次 3：附图走 vision_note 文字通道（REQ-025），本键恒空
     # M4 批次 3（REQ-025）：附图转写**成品块**（注入链已在 TurnRunner 前置步骤完成，
     # state 值即图侧所见，节点零处理）；仅附图且转写成功非空注入（无图轮键不存在=G3）
@@ -210,11 +238,14 @@ class DeepState(TypedDict, total=False):
     query: str
     mode: Literal["deep"]
     chat_model_key: str
-    history: list[HistoryItem]
-    history_recall: list[HistoryItem]  # v1.51 声明保「输入字段同构」（deep 不消费——P1 裁决）
+    # ADR-M3（批次 2a）：messages/summary 与 MainState 同名投影（R14②）——deep 轮
+    # planner 经 short_memory 窗口消费（指代消解），沉淀/压缩机制与 fast 共用
+    messages: Annotated[list[AnyMessage], add_messages]
+    summary: str
     parent_turn_id: str  # REQ-017 声明保「输入字段同构」（parented 只挂 fast 轮——§2.4；
     #                     deep 轮结构性无父轮注入，deep 零消费）
     parent_sources: list[Candidate]  # REQ-017 声明保「输入字段同构」（deep 零消费，同上）
+    parent_block: str  # REQ-017 声明保「输入字段同构」（deep 零消费，同上）
     images: list[str]  # M4 批次 3：附图走 vision_note 文字通道（REQ-025），本键恒空
     # M4 批次 3（REQ-025）：附图转写**成品块**（deep=planner 占位符通道/writer 消息层
     # 尾附消费——注入链已在 TurnRunner 前置步骤完成）；仅附图且转写成功非空注入

@@ -125,16 +125,18 @@ _SOURCE_KEYS = {
 _STAGE_KEYS = {
     "stage_key",
     "status",
-    "label",
     "started_at",
     "ended_at",
     "duration_ms",
     "extra",
 }
-#: §2.5 stages[].detail（M4 批次 1 A11：stage 帧 detail 经 timing.stages 投影回看面；
-#: 键可省——帧无 detail 的条目不带该键）。**契约钉注待主会话收口批**（api.md §2.5
-#: 尚未冻结本键，钉正前以本常量登记增量面）
-_STAGE_OPTIONAL_KEYS = {"detail"}
+#: §2.5 stages[] 可选键（键可省口径——缺则省略键，不置 null / 不写空串）：
+#: - `label`（api.md §2.5 v1.52 钉正：原「缺 label 写死空串恒存在」作废；write
+#:   running 帧的「综合中」是合法透传值，其余阶段 done 帧无 label→键省略）；
+#: - `detail`（M4 批次 1 A11：stage 帧 detail 经 timing.stages 投影回看面）；
+#: - `thinking`（api.md §2.5 v1.52/v1.54，B23/REQ-070：自 thinking 聚合行重建，
+#:   仅轮终态后可得；本文件假图轮无 reasoning → 该键恒省略，下方显式断言）。
+_STAGE_OPTIONAL_KEYS = {"label", "detail", "thinking"}
 _USAGE_KEYS = {"prompt_tokens", "completion_tokens", "total_tokens", "cost_usd"}
 
 # §7.4 快速主干（桩期序列）：rewrite(r,d) → search(r,d) → sources → write(r,d) → done
@@ -281,6 +283,9 @@ async def test_post_threads_success_and_turn_events_reconciliation(
         assert stage["duration_ms"] is not None
         assert _assert_utc_iso(stage["started_at"])
     assert detail["stages"][2]["label"] == "综合中"  # write 节点 label 透传
+    # B23 v1.52 口径：stub 假图轮无 reasoning delta → 各阶段段无思考链，thinking 键省略
+    # （可选键白名单不掩盖该语义——逐条显式断言）
+    assert all("thinking" not in stage for stage in detail["stages"])
     assert detail["degraded"] is False
     assert detail["degraded_reason"] is None
     assert detail["error"] is None

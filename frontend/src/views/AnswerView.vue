@@ -153,11 +153,16 @@ const followBarEl = ref<HTMLElement | null>(null)
 
 watch(isStreaming, (v) => controller?.setStreaming(v), { immediate: true })
 
-/** 流式内容增长 → nextTick 后贴底（DOM 更新后 scrollHeight 才反映新内容） */
+/** 流式内容增长 → nextTick 后贴底（DOM 更新后 scrollHeight 才反映新内容）；
+ * thinking 侧 v1.49 段归属（thinkingByStage 各段长度和——展开的折叠区增长才影响 scrollHeight，
+ * 折叠态渲染跳过但此处保守跟随既有语义） */
 watch(
   () => {
     const t = liveTurn.value
-    return t ? `${t.turnId}:${t.answer_md.length}:${t.thinking_md.length}` : ''
+    if (!t) return ''
+    let thinkingLen = 0
+    for (const seg of Object.values(t.thinkingByStage)) thinkingLen += seg.length
+    return `${t.turnId}:${t.answer_md.length}:${thinkingLen}`
   },
   async (cur, prev) => {
     if (!cur || cur === prev) return

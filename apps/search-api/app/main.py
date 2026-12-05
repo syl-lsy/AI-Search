@@ -18,7 +18,11 @@ from app.core.logger import CronLog, setup_logging
 from app.core.middleware import register_middleware
 from app.core.openapi import setup_openapi
 from app.crons import CRON_TASKS, CronTask
-from app.db.langgraph_store import close_checkpointer, get_memory_store_runtime
+from app.db.langgraph_store import (
+    close_checkpointer,
+    get_memory_store_runtime,
+    setup_checkpointer,
+)
 from app.db.models import KbDocument, KbImportJob, Turn
 from app.db.session import get_session_factory
 from app.exception import BusinessException
@@ -223,6 +227,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             # langgraph store setup（M5/MB1，契约 §8：幂等 provisioning，失败上抛
             # 拒启动——见 docstring 启动序段；store 实例经 dependencies.get_store 出口）
             await get_memory_store_runtime().start()
+
+            # checkpointer setup（M5 批次 2a，ADR-M3：短期记忆 checkpointer 域
+            # provisioning——checkpoint 族表归 langgraph schema 由库 setup() 幂等创建，
+            # 零新 alembic 迁移；批次 1 dependencies 只装配、saver setup 随挂图执行
+            # 的挂账在此核销。失败上抛拒启动（沿 store 钩子先例——基础设施段失败
+            # =部署级失败，幂等可重入，重启即补做）。
+            await setup_checkpointer()
 
             try:
                 cleaned = await _cleanup_orphan_turns()

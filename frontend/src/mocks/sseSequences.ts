@@ -170,6 +170,37 @@ export const politicsRefusalSequence: SseWireEvent[] = [
   { id: 3, event: 'error', data: { seq: 3, turn_id: TURN_ID_POLITICS, ts: '2026-11-18T09:20:00Z', code: '403002', message: POLITICS_REFUSAL_MESSAGE, stage_key: 'rewrite' } },
 ]
 
+/**
+ * B23 阶段思考链 v1.52 两形态样例（api.md §7.2 v1.52/v1.54，REQ-070；§9 fixture 优先）：
+ * delta 帧携 `stage_key`（write 流式增量 / plan·reflect 一次性全文 delta——v1.54 OQ-49 扩面
+ * 形态）+ 轮终态收口前 write 段聚合帧（无 delta 有 content——以 content 整体替换该段缓冲）。
+ * 与 deepSequence（v1.4 旧事件形态：delta 缺 stage_key）互补——缺键回退与新形态归属两路
+ * fixture 各自覆盖；聚合帧恒在该段全部 delta 之后、done 之前（api.md §7.1 序列不变量）。
+ */
+export const deepThinkingSequence: SseWireEvent[] = [
+  { id: 1, event: 'stage', data: { seq: 1, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:00:00Z', stage_key: 'plan', status: 'running', label: '规划 4 个子课题' } },
+  // plan 一次性全文 delta（v1.54：非流式 ainvoke reasoning 整块、恒紧邻同段 done 之前）
+  { id: 2, event: 'thinking', data: { seq: 2, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:00:03Z', delta: '先拆解为四个子课题：生态成熟度、性能基准、成本模型与迁移路径。', stage_key: 'plan' } },
+  { id: 3, event: 'stage', data: { seq: 3, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:00:04Z', stage_key: 'plan', status: 'done', extra: { subtopics: 4 } } },
+  { id: 4, event: 'stage', data: { seq: 4, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:00:04Z', stage_key: 'search', status: 'running', extra: { subagents: [{ subtopic: 'A 方案生态', status: 'done' }, { subtopic: 'B 方案性能', status: 'running' }] } } },
+  { id: 5, event: 'stage', data: { seq: 5, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:01:10Z', stage_key: 'read', status: 'running', label: '阅读第 1 篇' } },
+  { id: 6, event: 'stage', data: { seq: 6, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:01:40Z', stage_key: 'read', status: 'done', progress: { current: 4, total: 4 } } },
+  { id: 7, event: 'stage', data: { seq: 7, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:01:42Z', stage_key: 'reflect', status: 'running', label: '反思第 1/2 轮' } },
+  // reflect 一次性全文 delta（v1.54 回路节点形态——各轮各自成段）
+  { id: 8, event: 'thinking', data: { seq: 8, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:01:58Z', delta: '成本对比维度证据不足，需要补搜两家厂商的公开报价数据。', stage_key: 'reflect' } },
+  { id: 9, event: 'stage', data: { seq: 9, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:00Z', stage_key: 'reflect', status: 'done' } },
+  { id: 10, event: 'stage', data: { seq: 10, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:00Z', stage_key: 'write', status: 'running', label: '撰写第 1 节' } },
+  // write 流式增量 delta（打字机形态，stage_key=write 恒携带）
+  { id: 11, event: 'thinking', data: { seq: 11, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:02Z', delta: '先比较两框架的事件模型差异，', stage_key: 'write' } },
+  { id: 12, event: 'thinking', data: { seq: 12, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:04Z', delta: '再定位 Send 的扇出语义…', stage_key: 'write' } },
+  // 聚合帧（v1.52 形态二）：content=该段全文，整体替换 write 段缓冲（重放幂等锚）
+  { id: 13, event: 'thinking', data: { seq: 13, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:05Z', stage_key: 'write', content: '先比较两框架的事件模型差异，再定位 Send 的扇出语义…（聚合帧权威全文）' } },
+  { id: 14, event: 'token', data: { seq: 14, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:06Z', delta: '# 调研报告\n\n' } },
+  { id: 15, event: 'token', data: { seq: 15, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:20Z', delta: '## 摘要\n\n两框架的取舍集中在...' } },
+  { id: 16, event: 'stage', data: { seq: 16, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:40Z', stage_key: 'write', status: 'done', extra: { sections: 5 } } },
+  { id: 17, event: 'done', data: { seq: 17, turn_id: TURN_ID_DEEP, ts: '2026-11-01T09:02:41Z', finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 161000, source_count: 2, usage: { total_tokens: 60000, cost_usd: 0.06 } } },
+]
+
 /* ==================== B22 HITL 审批序列（api.md §7.4 带审批形态，v1.37，批次 3 第三段） ==================== */
 
 /**

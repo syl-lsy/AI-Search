@@ -166,8 +166,13 @@ SPEC_CONFIG: dict[str, Any] = {
         "llm_timeout_s": 60,
         "tool_timeout_s": 10,
         "turn_timeout_s": 120,
-        # §3 v1.32（B14 增量 C）：模式级思考开关——fast=off（快速模式不开思考）
-        "thinking": "off",
+        # §3 v1.32（B14 增量 C）/ v1.58（B23 种子翻值）：模式级思考档位——
+        # fast=low（三腿低深度思考；枚举 on|off|low，运行态翻键为用户动作）。
+        # low 档逐腿键组不在本文件（无同名 Nacos 键）：实现收口于
+        # agent/llm.py `LOW_THINKING_EXTRA_BODY`（qwen enable_thinking:true +
+        # thinking_budget:128 / GLM reasoning_effort:low / deepseek 维持 disabled——
+        # 2026-12-04 探针 `scripts/probe_b23_thinking_low.py` 钉死）
+        "thinking": "low",
         "recursion_limit": 25,
         "retry": {
             "max_attempts": 3, "initial_interval_s": 1, "backoff_factor": 2.0, "jitter": True,
@@ -223,6 +228,9 @@ SPEC_CONFIG: dict[str, Any] = {
             "truncate_args_max_length": 2000,
             "evict_token_limit": 12000,
             "url_read_head_tokens": 4000,
+            # OQ-45（v1.57 契约批，立项文档 §4.1——deep 轮内工具结果占位符化，
+            # 确定性三级之二；enabled 缺省 true=契约默认开启；keep_recent=4 recency 窗）
+            "tool_placeholder": {"enabled": True, "keep_recent": 4},
         },
         # §3 v1.46（B19 deep reflect 置信度门控——确定性信号 gate 零 LLM；全部
         # 【M4 评测后调】：enabled 缺省 false 灰度，M4 先做历史 trace gate 绿率

@@ -10,6 +10,8 @@
 - dependencies.get_store 未启动 fail-fast。
 真库 setup 幂等两遍（store.setup() 连续两次零错）由 integration 兜住。
 """
+from typing import Any
+
 import pytest
 
 from app.db import langgraph_store
@@ -161,16 +163,37 @@ def test_module_singleton_accessor() -> None:
 # ---- checkpointer 懒加载单例（本批只装配不挂图） ----
 
 
-async def test_get_checkpointer_lazy_singleton(runtime_env, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_checkpointer_lazy_singleton_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """批次 2a 池形态：懒加载恰一次池创建；装配四参数经 pool kwargs 逐连接下发；
+    close 后单例/池复位、再借出重建（pytest-asyncio 每 loop 生命周期）。"""
+    created: list[Any] = []
+
+    class _FakePool:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self.closed = False
+            created.append(self)
+
+        async def close(self) -> None:
+            self.closed = True
+
     monkeypatch.setattr(langgraph_store, "_checkpointer", None)
+    monkeypatch.setattr(langgraph_store, "_checkpointer_pool", None)
+    monkeypatch.setattr(langgraph_store, "AsyncConnectionPool", _FakePool)
     first = await get_checkpointer()
     second = await get_checkpointer()
     assert first is second
-    assert len(runtime_env) == 1  # 懒加载恰一次连接
+    assert len(created) == 1  # 懒加载恰一次池创建
+    conn_kwargs = created[0].kwargs["kwargs"]  # psycopg_pool：连接参数经 kwargs 字典下发
+    assert conn_kwargs["autocommit"] is True
+    assert conn_kwargs["prepare_threshold"] == 0
+    assert conn_kwargs["row_factory"] is dict_row
+    assert conn_kwargs["options"] == "-c search_path=langgraph,public"
     await close_checkpointer()
-    assert runtime_env[0].closed is True
+    assert created[0].closed is True
     third = await get_checkpointer()
     assert third is not first  # 收口后重建
+    assert len(created) == 2
     await close_checkpointer()
 
 

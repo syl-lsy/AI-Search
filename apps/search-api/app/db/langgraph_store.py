@@ -21,10 +21,12 @@ store 语义检索（构造参数 index 钉版，批次 0 verdict 1 / 契约 §8
 LiteLLM 网关 /embeddings（text-embedding-v4，与 KB 同通道）；text 唯一嵌入源
 （ADR-M2，结构化旁路字段不参与嵌入）。
 
-本批（M5 批次 1 MB1）只装配不挂图编译：get_checkpointer/get_store 双单例在
-app/dependencies.py 出口；两图编译注入=批次 2a（G3 红线——TurnRunner/图节点零触碰），
-checkpointer 的 setup() 亦随 2a 挂图时执行（本批 lifespan 只做 store 域 provisioning）。
-**批次 2a 接线钉注（批次 0 verdict 2 实证）**：TurnRunner ainvoke 的 configurable
+M5 批次 2a（ADR-M3）挂图接线：checkpointer 不做编译期挂载（行为探针实证——主图壳
+嵌套调用下 langgraph 会以 config patch 把子图编译期 saver 覆盖为 no-op、零持久化），
+改走 langgraph 官方传递通道：TurnRunner astream 的 `configurable.checkpointer`
+借出 get_checkpointer 单例（根图 loop 在 ns="" 持久 MainState 通道、子图 loop 经
+config 继承同一 saver）；saver 的 setup() 由启动钩子 setup_checkpointer() 执行。
+**接线钉注（批次 0 verdict 2 实证）**：TurnRunner ainvoke 的 configurable
 必含 `checkpoint_ns=""`（缺失→KeyError）；thread_id=threads.id（UUID 字符串）；
 saver setup 前本运行时已建 langgraph schema（search_path 双值形态下库表落 langgraph）。
 """
@@ -38,6 +40,7 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 from langgraph.store.postgres.base import PostgresIndexConfig
 from psycopg import sql as psycopg_sql
 from psycopg.rows import DictRow, dict_row
+from psycopg_pool import AsyncConnectionPool
 
 from app.core.config import db_settings, kb_settings
 from app.core.logger import CronLog
@@ -52,6 +55,7 @@ __all__ = [
     "close_checkpointer",
     "get_checkpointer",
     "get_memory_store_runtime",
+    "setup_checkpointer",
 ]
 
 #: schema 隔离双值形态（探针 verdict 2 钉版逐字；改单值即炸 store_vectors DDL——
@@ -68,6 +72,14 @@ LANGGRAPH_SCHEMA_NAME = "langgraph"
 #: store/checkpointer 依赖锁定版本名（启动 INFO 日志记录库版本号——契约 §8「执行
 #: 结果记 INFO（含库版本号）」）
 _CHECKPOINT_POSTGRES_DIST = "langgraph-checkpoint-postgres"
+
+
+def _checkpoint_postgres_version() -> str:
+    """锁定库版本号（启动 INFO 面；未安装回落 unknown——不抛）。"""
+    try:
+        return importlib.metadata.version(_CHECKPOINT_POSTGRES_DIST)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def build_langgraph_conn_kwargs() -> dict[str, Any]:
@@ -173,14 +185,10 @@ class MemoryStoreRuntime:
             raise
         self._conn = conn
         self._store = store
-        try:
-            lib_version = importlib.metadata.version(_CHECKPOINT_POSTGRES_DIST)
-        except importlib.metadata.PackageNotFoundError:
-            lib_version = "unknown"
         CronLog(
             message=(
                 "启动钩子 langgraph store setup 完成（幂等）："
-                f"langgraph-checkpoint-postgres=={lib_version}，"
+                f"langgraph-checkpoint-postgres=={_checkpoint_postgres_version()}，"
                 f"dims={kb_settings.embedding_dim}，fields=['text']，"
                 f"schema=search_path 双值 {LANGGRAPH_SEARCH_PATH_OPTIONS}"
             ),
@@ -204,31 +212,91 @@ def get_memory_store_runtime() -> MemoryStoreRuntime:
     return _runtime
 
 
-# ---- checkpointer 懒加载单例（本批只装配不挂图——挂图=批次 2a，G3 红线） ----
+# ---- checkpointer 懒加载单例（批次 2a 挂图批：setup 归启动钩子、借出归 TurnRunner） ----
+#
+# **连接形态=AsyncConnectionPool（批次 2a 定案，批次 0「池形态未测」未覆盖面的补测落地）**：
+# TurnRunner 多线程并发轮（ThreadScheduler 每线程一协程）共享同一 saver——单条
+# AsyncConnection 在并发 checkpoint 写（sync durability 每 superstep 落盘）下会串扰
+# （psycopg 单连接非并发安全——集成实测挂起）；池形态按 langgraph-checkpoint-postgres
+# 官方 async 配方（AsyncPostgresSaver(AsyncConnectionPool)），池内每任务独占连接，
+# 释放归还。装配四参数钉版（autocommit/prepare_threshold/dict_row/search_path 双值）
+# 经 pool 的 kwargs 逐连接下发，语义与批次 0 钉版一致。
 
 _checkpointer: AsyncPostgresSaver | None = None
+_checkpointer_pool: Any = None
+_checkpointer_pool_opened: bool = False
 
 
 async def get_checkpointer() -> AsyncPostgresSaver:
-    """checkpointer 单例（懒加载）：独立 psycopg 连接（装配四参数钉版同款）。
+    """checkpointer 单例（懒加载）：AsyncConnectionPool 池化连接（装配四参数钉版经
+    pool kwargs 逐连接下发）。
 
     AsyncPostgresSaver 的 setup()（checkpoint 域 DDL provisioning）**不在本函数**
-    ——契约 §8 口径它随图编译执行，归批次 2a 挂图时调用（本批 get_checkpointer
-    只装配、无消费方——G3：TurnRunner/图节点零触碰）。重复调用复用同一连接。
+    ——由启动钩子 setup_checkpointer() 在挂图时调用（幂等）。重复调用复用同一
+    saver/池。
     """
-    global _checkpointer
+    global _checkpointer, _checkpointer_pool, _checkpointer_pool_opened
     if _checkpointer is None:
-        # 泛型收窄同 start()（dict_row 配型——上游 connect 签名标注滞后，见该处注）
-        conn: psycopg.AsyncConnection[DictRow] = await psycopg.AsyncConnection.connect(
-            **build_langgraph_conn_kwargs()  # type: ignore[arg-type]
+        kwargs = build_langgraph_conn_kwargs()
+        options = kwargs.pop("options")
+        # open=False 构造 + 显式 await open()（psycopg_pool 弃用构造期隐式开池——
+        # RuntimeWarning 面清零）
+        _checkpointer_pool = AsyncConnectionPool(
+            min_size=1,
+            max_size=10,
+            open=False,
+            kwargs={
+                **kwargs,
+                "options": options,
+            },
+            name="langgraph-checkpointer-pool",
         )
-        _checkpointer = AsyncPostgresSaver(conn)
+        _checkpointer = AsyncPostgresSaver(_checkpointer_pool)  # type: ignore[arg-type]
     return _checkpointer
 
 
 async def close_checkpointer() -> None:
-    """checkpointer 连接收口（测试/停机清理；幂等可重入）。"""
-    global _checkpointer
+    """checkpointer 池收口（测试/停机清理；幂等可重入）——池关闭后单例复位，
+    下次借出在新 event loop 重建（pytest-asyncio 每测试新 loop：池/连接均绑定
+    创建时 loop，跨 loop 复用会挂起/报错——b2_runtime 等价面每测试复位）。"""
+    global _checkpointer, _checkpointer_pool, _checkpointer_pool_opened
     if _checkpointer is not None:
-        await _checkpointer.conn.close()
         _checkpointer = None
+    if _checkpointer_pool is not None:
+        try:
+            await _checkpointer_pool.close()
+        except Exception:  # noqa: BLE001 —— 收口非关键路径：失败不阻塞复位
+            pass
+        _checkpointer_pool = None
+    _checkpointer_pool_opened = False
+
+
+async def setup_checkpointer() -> AsyncPostgresSaver:
+    """checkpointer 单例 provisioning（M5 批次 2a，ADR-M3 挂图批）：
+    `await get_checkpointer()` 后执行 `await saver.setup()`（checkpoint 族表幂等
+    创建/升级——**真实 API=await setup()，无 asetup**，批次 0 verdict 2 实测；
+    表落 langgraph schema，零新 alembic 迁移，ADR-M1 边界不变）。
+
+    - 幂等可重入：setup 连跑两遍零错（批次 0 verdict 2 实证；本批 integration
+      两遍锁死）；重复调用复用同一 saver 实例（懒加载单例）。
+    - 失败不静默：异常原样上抛（lifespan 基础设施段口径——store 钩子先例同款；
+      schema/langgraph 域 provisioning 失败=部署级失败，拒启动，重启即补做）。
+    - 返回已 setup 的 saver（main.py lifespan 启动钩子消费；TurnRunner 经
+      start_thread_scheduler → get_checkpointer 借出同一单例）。
+    """
+    global _checkpointer_pool_opened
+    saver = await get_checkpointer()
+    if _checkpointer_pool is not None and not _checkpointer_pool_opened:
+        await _checkpointer_pool.open()  # 显式开池（构造期 open=False——弃用面规避）
+        _checkpointer_pool_opened = True
+    await saver.setup()
+    lib_version = _checkpoint_postgres_version()
+    CronLog(
+        message=(
+            "启动钩子 checkpointer setup 完成（幂等）："
+            f"langgraph-checkpoint-postgres=={lib_version}，"
+            f"schema=search_path 双值 {LANGGRAPH_SEARCH_PATH_OPTIONS}"
+        ),
+        task="startup_hook",
+    ).info()
+    return saver

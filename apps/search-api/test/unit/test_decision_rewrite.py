@@ -35,6 +35,7 @@ api.md v1.26 stage extra `decision_source` / nacos-config.md §1 v1.33 `fast.dec
 from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.guards import ContentRejectedError
 from app.agent.nodes import fast_rewrite
@@ -67,7 +68,10 @@ _SLIM_OK: dict[str, Any] = {
 _STATE: dict[str, Any] = {
     "query": "pgvector 和 Milvus 个人知识库场景怎么选？",
     "query_lang": "zh",
-    "history": [{"q": "什么是向量数据库", "a_head": "向量数据库是…"}],
+    "messages": [
+        HumanMessage("什么是向量数据库", id="m-h1"),
+        AIMessage("向量数据库是…", id="m-a1"),
+    ],
     "spec": {
         "fast": {
             "type_query_map": {

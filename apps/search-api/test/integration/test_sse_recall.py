@@ -127,10 +127,13 @@ def _install_real_graph(
     monkeypatch.setattr(synthesis_module, "build_chat_model", lambda alias, **kw: model)
 
     registry = _RecordingRegistry()
+    from app.db.langgraph_store import get_checkpointer
+
     scheduler = turn_service.ThreadScheduler(
         bus=b2_runtime.bus,
         graph=real_main_graph,
         tools_registry=registry,
+        checkpointer_provider=get_checkpointer,  # 批次 2a ADR-M3：短期记忆借出
     )
     monkeypatch.setattr(turn_service, "_thread_scheduler", scheduler)
     return registry, model

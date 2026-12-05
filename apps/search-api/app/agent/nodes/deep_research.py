@@ -136,6 +136,10 @@ from app.agent.tools.registry import (
     SearchChainUnavailable,
     ToolRegistry,
 )
+from app.agent.tool_placeholder import (
+    ToolResultPlaceholderMiddleware,
+    resolve_tool_placeholder_config,
+)
 from app.agent.tools.save_snapshot import SnapshotError, save_snapshot
 from app.agent.tools.url_reader import (
     DEFAULT_URL_READ_HEAD_TOKENS,
@@ -954,7 +958,10 @@ def subagent_spec(
     - response_format=SummarySchema（create_sub_agent 转发 create_agent——原生机制）；
     - system_prompt=deep.subagent.system 渲染 + read_min/read_max 配额引导（契约
       占位符集零变更，引导文本节点侧追加——reflect 先例同款）+ 搜索预算行
-      （§3 v1.54——`max_search_calls` 与工具层硬帽同源）。
+      （§3 v1.54——`max_search_calls` 与工具层硬帽同源）；
+    - middleware 尾插 OQ-45 占位符化中间件（v1.57 `deep.compact.tool_placeholder`，
+      缺省开启——enabled=false 热更回落=不装配逐字节现状；只对子代理工具循环生效，
+      fast 线程级通道维持 ADR-M3 不动）。
     """
     deep_spec = (deps.spec.get("deep") or {}) if isinstance(deps.spec, Mapping) else {}
     deep_spec = deep_spec if isinstance(deep_spec, Mapping) else {}
@@ -971,13 +978,25 @@ def subagent_spec(
     ) + _SEARCH_BUDGET_GUIDANCE.format(
         max_search_calls=_max_search_calls(deep_spec),  # §3 v1.54：与工具硬帽同源
     )
+    compact = deep_spec.get("compact") if isinstance(deep_spec, Mapping) else None
+    placeholder_enabled, _ = resolve_tool_placeholder_config(
+        {"deep": {"compact": compact}} if isinstance(compact, Mapping) else None
+    )
+    middleware: list[AgentMiddleware] = [
+        *_readonly_fs_middleware(),
+        *(
+            [ToolResultPlaceholderMiddleware(spec=deps.spec)]  # type: ignore[list-item]
+            if placeholder_enabled
+            else []
+        ),
+    ]
     return {
         "name": f"research-{index}",
         "description": f"研究子课题：{subtopic}",
         "system_prompt": system_prompt,
         "model": model,
         "tools": _build_contract_tools(deps),
-        "middleware": _readonly_fs_middleware(),
+        "middleware": middleware,
         "response_format": SummarySchema,
     }
 

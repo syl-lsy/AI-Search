@@ -19,8 +19,11 @@
 - get_store：langgraph store 单例出口（M5/MB1，ADR-M2——长期记忆唯一存储的依赖
   出口；lifespan 钩子 start 后可用，未启动 fail-fast RuntimeError）；store 本体
   装配见 app/db/langgraph_store.py（ADR-M1 schema 域）。
-- get_checkpointer：checkpointer 懒加载单例出口（M5/MB1 只装配不挂图——两图编译
-  注入=批次 2a，G3 红线；AsyncPostgresSaver.setup() 亦随 2a 挂图时执行）。
+- get_checkpointer：checkpointer 懒加载单例出口（M5 批次 2a ADR-M3 挂图批——
+  saver setup 由启动钩子 setup_checkpointer() 执行；TurnRunner 经
+  start_thread_scheduler 借出单例：astream configurable 注入 CONFIG_KEY_CHECKPOINTER
+  （langgraph 借出通道常量），编译期挂子图在主壳嵌套调用下为运行时 no-op、
+  configurable 借出才是跨轮持久通路——db/langgraph_store.py 模块注）。
 """
 from collections.abc import Mapping
 from typing import Any

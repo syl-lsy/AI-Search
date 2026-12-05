@@ -297,6 +297,23 @@ const zhCN = {
   },
   timeline: {
     compacting: '正在整理研究上下文',
+    // B23 阶段静态名（v1.49 增，frontend-api.md §7）：label 缺省/空串回落 stage_key→静态名
+    //（SSE 态与 2.5 对账态同判）；write 完成态名按 mode 分键（fast=撰写回答 / deep=撰写报告）
+    stage: {
+      rewrite: '改写查询',
+      search: '检索',
+      read: '阅读网页',
+      reflect: '查漏补缺',
+      plan: '规划研究',
+      write: '综合中',
+      writeDoneFast: '撰写回答',
+      writeDoneDeep: '撰写报告',
+      code_exec: '执行代码',
+    },
+    // 阶段折叠思考链 a11y 词条（v1.49：展开/收起思考过程——StageThinkingDisclosure 按钮 aria-label）
+    thinkingExpand: '展开思考过程',
+    thinkingCollapse: '收起思考过程',
+    thinkingLabel: '思考过程',
   },
   turn: {
     queued: '排队中：等待当前问题完成',
@@ -640,6 +657,21 @@ const enUS: typeof zhCN = {
   },
   timeline: {
     compacting: 'Organizing research context',
+    // B23 stage static names (frontend-api.md §7 v1.49): fallback when label is absent/empty
+    stage: {
+      rewrite: 'Rewriting',
+      search: 'Searching',
+      read: 'Reading',
+      reflect: 'Reflecting',
+      plan: 'Planning',
+      write: 'Writing',
+      writeDoneFast: 'Writing',
+      writeDoneDeep: 'Writing',
+      code_exec: 'Running code',
+    },
+    thinkingExpand: 'Expand thinking',
+    thinkingCollapse: 'Collapse thinking',
+    thinkingLabel: 'Thinking',
   },
   turn: {
     queued: 'Queued: waiting for the current question to finish',

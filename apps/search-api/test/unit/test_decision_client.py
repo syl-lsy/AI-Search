@@ -340,7 +340,7 @@ def test_parse_answers_web_keeps_model_answerable_raw_value() -> None:
 
 def _systemone_response(answers: dict[str, Any]) -> dict[str, Any]:
     return {
-        "model": "decision-model-preview",
+        "model": "decision-model",
         "request_id": "req-1",
         "answers": answers,
         "usage": {"input_tokens": 108},

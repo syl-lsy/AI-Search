@@ -5,7 +5,9 @@
  *   - renderAnswerMarkdown：answer_md 通道——markdown-it + DOMPurify（白名单 + §2 http/https
  *     协议白名单）+ highlight.js；[n] 引用标注 → 可点击 sup.cite（data-ref-no，与 sources
  *     ref_no 联动，REQ-003）；标题 id 由渲染器生成（OutlineAnchor 数据源，SSE/API 协议零变更）。
- *   - renderPlainMarkdown：thinking_md 通道——同一净化底线，但不解析 [n]（§3 thinking 行：
+ *   - renderPlainMarkdown：思考链通道（v1.49 起消费面=StageThinkingDisclosure，原 ThinkingPanel）
+ *     ——同一净化管线但白名单更窄（F3 收窄：无 img 无 a，reasoning 回显网页内容不构成
+ *     外链图片 IP 追踪 / 钓鱼外链面），不解析 [n]（§3 thinking 行：
  *     不参与 [n] 引用解析）、不产标题 id。
  *
  * 安全：markdown-it html:false（原始 HTML 不进 token）+ DOMPurify 双层；图片/链接协议
@@ -54,6 +56,22 @@ const SANITIZE_OPTIONS = {
   ALLOWED_URI_REGEXP: /^https?:\/\//i,
   // [n] 角标所需的自定义属性（id 由净化后注入阶段写入）
   ADD_ATTR: ['data-ref-no', 'tabindex'],
+}
+
+/**
+ * 思考链通道净化白名单（F3 收窄，B23 修复轮）：在正文白名单基础上去 img 与 a——
+ * reasoning 回显网页内容时，img src=外链图片构成读者 IP 追踪面、a href=外链构成钓鱼面。
+ * 选型说明（两案取简）：DOMPurify 对白名单外标签默认 unwrap 保文本——'a' 直接出白名单即
+ * 「剥壳保文案」（链接文字保留为纯文本、零 href 出口），比「保留 a + 剥 href 属性」少一条
+ * 属性级规则且无残壳节点；正文 AnswerRenderer 通道不受影响（SANITIZE_OPTIONS 原样）。
+ */
+const THINKING_ALLOWED_TAGS: string[] = SANITIZE_ALLOWED_TAGS.filter(
+  (tag) => tag !== 'a' && tag !== 'img',
+)
+
+const THINKING_SANITIZE_OPTIONS = {
+  ALLOWED_TAGS: THINKING_ALLOWED_TAGS,
+  ALLOWED_URI_REGEXP: /^https?:\/\//i,
 }
 
 /**
@@ -185,8 +203,8 @@ export function renderAnswerMarkdown(source: string, options: RenderOptions = {}
   return postProcessSanitized(sanitized, prefix)
 }
 
-/** thinking 通道：同净化底线；不解析 [n]、不产标题 id（§3 thinking 行口径） */
+/** thinking 通道：收窄白名单（F3——无 img 无 a）；不解析 [n]、不产标题 id（§3 thinking 行口径） */
 export function renderPlainMarkdown(source: string): RenderedMarkdown {
-  const sanitized = String(DOMPurify.sanitize(plainMd.render(source), SANITIZE_OPTIONS))
+  const sanitized = String(DOMPurify.sanitize(plainMd.render(source), THINKING_SANITIZE_OPTIONS))
   return { html: sanitized, headings: [] }
 }

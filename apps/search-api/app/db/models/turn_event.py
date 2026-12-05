@@ -1,7 +1,9 @@
 """turn_events 表 ORM（data-model.md §1.4；评测回放/审计）。
 
-持久化 stage/sources/images/done/error 五类事件（token 增量不落库，ADR-003；
-thinking/context_compact 同口径；SSE followups 事件不入库——v1.9 注）。
+持久化 stage/sources/images/done/error 五类事件 + `thinking` **聚合行**（v1.52 起——
+payload `{stage_key, content[, truncated]}`、每阶段段至多一行、轮终态收口写入；
+token/thinking **delta 帧**仍不落库，ADR-003 第 4 条随 v1.52 修订）+
+`context_compact` 同 token 口径不落库；SSE followups 事件不入库——v1.9 注。
 seq 线程内单调递增：EventBus 发布时取 max(seq) per thread + 1，uq 唯一索引兜底。
 """
 import uuid
@@ -34,6 +36,8 @@ class TurnEvent(Base):
     # 0014_b22_hitl_gate 扩宽 varchar(12)→varchar(24)（§1.4 v1.23 列宽扩容注：
     # approval_requested / approval_resolved=18 字符超旧列宽——B22 两事件入落库
     # 子集随批次 2 SSE 段接线）；现有值域 stage|sources|images|done|error|M6 +memory
+    # +approval_requested|approval_resolved + **thinking（v1.52 起聚合行入落库子集——
+    # 复用既有类型名，payload 含 stage_key+content 即聚合帧；delta 帧仍不落库）**
     event_type: Mapped[str] = mapped_column(String(24))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)  # 去 envelope 冗余字段后存储
     created_at: Mapped[datetime] = mapped_column(

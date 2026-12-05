@@ -44,7 +44,7 @@
 import { API_BASE_URL } from '@/api/client'
 import { CONTENT_SAFETY_ERROR_CODE } from '@/constants/errors'
 import { isRecord, isUuid } from '@/utils/guards'
-import type { SseEventName, SseWireEvent } from '@/types/api'
+import type { SseEventName, SseWireEvent, StageKey } from '@/types/api'
 
 /* =============================================================
  * 常量（值域出处：§3 契约 + streaming-buffer 技能参数表）
@@ -297,6 +297,12 @@ class TurnStream implements TurnStreamController {
   private watchdogArmed = false
   private readonly tokenChannel: ChannelBuffer
   private readonly thinkingChannel: ChannelBuffer
+  /**
+   * B23（v1.52）thinking 段感知合帧键：当前 thinking 队列内批次的 stage_key。
+   * null=通道空（无排队批次）；undefined=缺键批次（v1.52 前旧事件兼容形态自成一段）。
+   * 不变量：队列内批次恒同键——键切换前先冲刷（防跨段合并丢失归属锚）。
+   */
+  private thinkingPendingKey: StageKey | undefined | null = null
   private readonly visibilityListener: () => void
 
   constructor(opts: SubscribeTurnOptions) {
@@ -304,7 +310,11 @@ class TurnStream implements TurnStreamController {
     this.turnId = opts.turnId
     this.seqGate = Math.max(0, opts.fromSeq ?? 0)
     this.tokenChannel = new ChannelBuffer((merged, seq) => this.emitDelta('token', merged, seq), scheduleFrame)
-    this.thinkingChannel = new ChannelBuffer((merged, seq) => this.emitDelta('thinking', merged, seq), scheduleFrame)
+    this.thinkingChannel = new ChannelBuffer((merged, seq) => {
+      const key = this.thinkingPendingKey === null ? undefined : this.thinkingPendingKey
+      this.emitDelta('thinking', merged, seq, key)
+      if (this.thinkingChannel.pendingChars === 0) this.thinkingPendingKey = null
+    }, scheduleFrame)
     this.visibilityListener = () => {
       // L11：回前台（visible）恢复正常帧渲染并冲刷积压（streaming-buffer 规则 8 的 setTimeout
       // 兜底在后台标签页可能被浏览器重度节流，冲刷保证数据不滞留）
@@ -379,16 +389,36 @@ class TurnStream implements TurnStreamController {
     if (wireEvent.event === 'token') {
       this.tokenChannel.push(wireEvent.data.delta, wireEvent.id)
     } else if (wireEvent.event === 'thinking') {
-      this.thinkingChannel.push(wireEvent.data.delta, wireEvent.id)
-    } else if (wireEvent.event === 'done') {
-      // L4：终态先同步冲刷双通道（已收内容不丢，规则 10），再交付 done
+      const data = wireEvent.data
+      if ('delta' in data) {
+        // B23（v1.52）段感知合帧：键切换（含 ↔ 缺键旧形态互切）先冲刷既有批次——队列恒同键，
+        // 合帧产物携带正确段键（store 按 stage_key 归属该轮·该段；跨段合并不丢归属锚）
+        const key = data.stage_key
+        if (this.thinkingPendingKey !== null && this.thinkingPendingKey !== key) {
+          this.thinkingChannel.flushAll()
+        }
+        this.thinkingPendingKey = key
+        this.thinkingChannel.push(data.delta, wireEvent.id)
+      } else {
+        // 聚合帧（v1.52，payload 含 stage_key+content、无 delta）：权威整段替换——先冲刷同段
+        // 残留 delta（保序：聚合帧恒晚于同段全部 delta，api.md §7.1），再不经缓冲原样直交付
+        //（content 不可被合帧拼改；store 侧以 content 整体替换该段缓冲，重放幂等）
+        this.thinkingChannel.flushAll()
+        this.opts.callbacks.onEvent(wireEvent)
+      }
+    } else {
+      // F2（B23 修复轮 P2）：控制帧（stage/sources/images/context_compact/memory/done/
+      // followups/approval_*/error）同步直达而 delta 经缓冲异步交付——同帧窗内「旧 delta →
+      // 新控制帧」到达时旧 delta 会落到控制帧推进后的新段（stage 段序推进）或新渲染边界
+      //（stage(write,running) 清空重渲）之后，store 侧归段/归属漂移。控制帧处理前先同步冲刷
+      // 双通道（streaming-buffer 规则 10 同款：已收内容不丢 + 恢复「缓冲先于控制帧」相对序）；
+      // done 分支的原显式冲刷语义由此统一承接（L4 行为不变：终态先冲刷再交付）。
       this.tokenChannel.flushAll()
       this.thinkingChannel.flushAll()
       this.opts.callbacks.onEvent(wireEvent)
-      this.handleDone()
-    } else {
-      this.opts.callbacks.onEvent(wireEvent)
-      if (wireEvent.event === 'error') {
+      if (wireEvent.event === 'done') {
+        this.handleDone()
+      } else if (wireEvent.event === 'error') {
         this.errorSeen = true // error 非终态（§7.2）：照常交付；后续收口策略见 handleError
         if (wireEvent.data.code === CONTENT_SAFETY_ERROR_CODE) {
           this.refusalSeen = true // B13 拒答轮：等待服务端按契约关闭（无 done）；收口策略见 handleError/onWatchdogFire
@@ -417,10 +447,12 @@ class TurnStream implements TurnStreamController {
     }
   }
 
-  /** 合帧 flush → applyEvent 单入口（delta 通道承载批内最大 seq） */
-  private emitDelta(event: 'token' | 'thinking', delta: string, seq: number): void {
+  /** 合帧 flush → applyEvent 单入口（delta 通道承载批内最大 seq；thinking 批次带段键） */
+  private emitDelta(event: 'token' | 'thinking', delta: string, seq: number, stageKey?: StageKey): void {
     if (event === 'token') {
       this.opts.callbacks.onEvent({ id: seq, event: 'token', data: { seq, turn_id: this.turnId, ts: '', delta } })
+    } else if (stageKey !== undefined) {
+      this.opts.callbacks.onEvent({ id: seq, event: 'thinking', data: { seq, turn_id: this.turnId, ts: '', delta, stage_key: stageKey } })
     } else {
       this.opts.callbacks.onEvent({ id: seq, event: 'thinking', data: { seq, turn_id: this.turnId, ts: '', delta } })
     }

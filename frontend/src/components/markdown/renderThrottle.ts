@@ -4,7 +4,7 @@
  * 规则 14（markdown 增量渲染限频 60-80ms 一批）：源变更只置最新值，每 intervalMs 至多透传一次；
  *   leading（窗口外首变立即透传——流式首帧/静态回看零延迟）+ trailing（窗口内合批，尾帧取最新值
  *   ——终值不丢）。规则 17 面（避免逐字符触发 vdom diff 与 markdown 重解析）：AnswerRenderer /
- *   ThinkingPanel 以本限频源驱动 markdown 重解析，把「每帧全量重解析」收敛为「≤70ms 一批」。
+ *   AnswerRenderer / StageThinkingDisclosure 以本限频源驱动 markdown 重解析，把「每帧全量重解析」收敛为「≤70ms 一批」。
  *
  * 取舍（M1 范围）：未引入进阶层「冻结前缀 + 只重解析尾部」分块管线——fast 答案 ≤3000 字硬上限、
  * thinking 面板 max-height 280px，全量重解析限频后单次成本有界；deep 长报告（M4 评测线）如实测

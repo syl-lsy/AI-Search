@@ -259,6 +259,37 @@ def _create_reasoning_model_instance(
     return cls(**kwargs)
 
 
+def extract_reasoning_text(message: Any) -> str:
+    """从单条 AIMessage 提取思维链全文（B23/OQ-49，api.md §7.2 v1.54 节点内发射面）。
+
+    两形态兼容（与 `turn_service._extract_deltas` 同口径）：
+    - `additional_kwargs.reasoning_content`（上游原生字段形态——生产路径经本模块
+      `_create_chat_result` 覆写后通常已转为块；探针实证 kwargs 为空）；
+    - v1 content blocks `{type:"reasoning", reasoning}` / `{type:"thinking", thinking}`。
+
+    非流式节点（deep planner/reflect）在 `ainvoke` 返回后经本函数整块提取，以单条
+    delta 帧发射（`signals.emit_thinking`）——仅透传展示，**不进任何下游 prompt 装配**。
+    空/非字符串形态返回空串（调用方据此零发射）。
+    """
+    parts: list[str] = []
+    kwargs = getattr(message, "additional_kwargs", None) or {}
+    if isinstance(kwargs, Mapping):
+        reasoning = kwargs.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            parts.append(reasoning)
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "reasoning" and block.get("reasoning"):
+                parts.append(str(block["reasoning"]))
+            elif btype == "thinking" and block.get("thinking"):
+                parts.append(str(block["thinking"]))
+    return "".join(parts)
+
+
 # 注册（import 副作用，幂等）：init_chat_model(model_provider="openai_reasoning") 由此
 # 生效——消费方 import 本模块即完成注册；setdefault 防重复导入/热载下覆写。
 _lc_chat_models_base._BUILTIN_PROVIDERS.setdefault(
@@ -270,4 +301,4 @@ _lc_chat_models_base._BUILTIN_PROVIDERS.setdefault(
     ),
 )
 
-__all__ = ["ReasoningChatModel"]
+__all__ = ["ReasoningChatModel", "extract_reasoning_text"]

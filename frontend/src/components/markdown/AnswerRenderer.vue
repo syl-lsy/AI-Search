@@ -7,7 +7,8 @@
  * - 标题 id 由渲染器生成（renderer.ts postProcess，锚点定位目标保留）；headings 上抛事件已随
  *   「锚点只保留用户问题」（2026-11-14 修复项③）移除——renderer.ts 仍返回 headings（渲染器
  *   契约不变，仅组件层不再上抛）；
- * - thinking 折叠区（ThinkingPanel）是本组件上方独立区块（§5），不在本组件内部；
+ * - thinking 折叠区自 v1.49 起挂载于 Timeline 阶段行（StageThinkingDisclosure，§5——
+ *   「答案区上方独立区块 ThinkingPanel」形态作废），不在本组件内部；
  * - 渲染节奏（streaming-buffer 规则 14/17）：markdown 源经 70ms 限频批驱动重解析——流式期间
  *   「每帧全量重解析」收敛为「≤70ms 一批」，窗口内合批尾帧取最新值（终值不丢）；
  *   headingPrefix 变更不经限频（computed 直连 props，立即生效——多轮去重命名空间静态不变）。

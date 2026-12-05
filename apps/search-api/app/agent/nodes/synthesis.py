@@ -15,9 +15,10 @@ synthesis 节点放行，§6.1/R14③），节点只累积 text → answer_md。
   [n] 经越界剔除全量清空——nacos-config.md §1 v1.20）；verify/web 轮沿用 answerable
   两段切换（回滚态行为零变化）；
 - **回顾整理分支（v1.51）**：search_strategy=recall → 切「- 回顾整理路径」段（行级
-  第四段），`{{history_block}}` 注入 `history_recall` 骨架块（ARCH §6.5 双通道）——
-  **仅本变体非空**（direct/verify/web 恒空串，token 纪律）；零 sources 场景同 direct
-  （越界剔除全量清空 [n]）；模板缺该段时回落 direct 形态（灰度安全）；
+  第四段），`{{history_block}}` 注入短期记忆窗口块（批次 2a ADR-M3：原料=checkpointer
+  messages 沉淀窗口；REQ-017 parented 轮另注入 parent_block——渲染条件「recall ∨
+  parented」不变）——**direct/verify/web 非父轮恒空串**（token 纪律）；零 sources
+  场景同 direct（越界剔除全量清空 [n]）；模板缺该段时回落 direct 形态（灰度安全）；
 - **外部内容包裹**（§6.4.3 铁律）：来源逐条 `<external_content source="{url}" type="web">`
   包裹（声明行在提示词内）；历史块/memory_block 为**声明行软防线**（模型转述产物，
   低风险层级——P2 裁决）；memory_block M5 前恒空串；
@@ -61,11 +62,14 @@ from app.agent.guards import (
     llm_timeout_s,
     retry_policy_from_spec,
 )
-from app.agent.graphs.signals import emit_fallback_token, emit_stage
+from app.agent.graphs.signals import emit_fallback_token, emit_stage, emit_thinking_reset
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.tools.registry import SearchChainUnavailable
-from app.utils.history_recall import render_history_recall
+from app.agent.short_memory import (
+    recall_block_from_messages,
+    window_turns_from_spec,
+)
 
 __all__ = ["SynthesisError", "SynthesisFallback", "build_chat_model", "synthesis"]
 
@@ -524,22 +528,37 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
         bool(state.get("answerable_from_knowledge")),
         _resolve_strategy(state),
     )
+    # {{history_block}} 装配（批次 2a ADR-M3 迁移——原料两源）：
+    # ①recall 变体：B12 history_block 条目定界=messages 沉淀窗口经 assemble_history_
+    #   recall 既有配方（免检索直达/禁 [n]/时敏硬排除/空历史护栏四重压缩不松动——
+    #   均在渲染条件与提示词变体层，原料形态差=ADR-M3 许可面）；
+    # ②REQ-017 parented 轮：父轮摘要块+URL 表（state.parent_block，TurnRunner 装配+
+    #   脱敏——非 history 通道，独立键承载）。
+    # 注入条件自「仅 recall 变体」扩为「recall ∨ parented」（v1.38 契约既有口径零变）；
+    # **parented 非 recall 轮同样注入窗口 recall 块**（评审 P1-3 修复：api.md §2.4
+    # v1.28『附加条目并入 history 行集』=窗口骨架+父轮块并集——旧 recall_rows=窗口
+    # 行+父行末行，迁移不得缩窄）；direct/verify/web **非父轮**变体仍恒空串。
+    spec_mapping = spec if isinstance(spec, Mapping) else None
+    is_parented = bool(state.get("parent_turn_id"))
+    is_recall = _resolve_strategy(state) == "recall"
+    recall_block = (
+        recall_block_from_messages(
+            state.get("messages"), window_turns_from_spec(spec_mapping)
+        )
+        if (is_recall or is_parented)
+        else ""
+    )
+    parent_block = str(state.get("parent_block") or "") if is_parented else ""
+    history_block = "\n\n".join(
+        block for block in (recall_block, parent_block) if block
+    )
     prompt_text = render_prompt(
         template,
         {
             "max_answer_chars": str(max_chars),
             "query_lang": str(state.get("query_lang") or "en"),
             "cite_rules": resolve_prompt("common.citation_rules"),
-            # 回顾装配第二通道（ARCH §6.5 v1.51）：注入条件自「仅 recall 变体」扩为
-            # 「recall ∨ REQ-017 parented 轮」（api.md §2.4 v1.28 / nacos-config §1
-            # v1.38）——parented fast 轮的父轮摘要块+URL 表经本通道进提示词；
-            # direct/verify/web **非父轮**变体仍恒空串（token 纪律零变化）。
-            # 模板缺 recall 段时回落 direct 形态，历史仍注入（历史在场则可见——D4）。
-            "history_block": (
-                render_history_recall(state.get("history_recall"))
-                if (_resolve_strategy(state) == "recall" or state.get("parent_turn_id"))
-                else ""
-            ),
+            "history_block": history_block,
             "memory_block": "",  # M5 记忆→prompt 通道；启用前恒空（memory-api.md §2）
             "sources_block": _sources_block(fused_for_prompt),
             "query": query,
@@ -574,6 +593,12 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
     )
     while True:
         total_attempts += 1
+        if total_attempts > 1:
+            # B23 修复轮 F1：重试进入新物理尝试前清空 write 段思考缓冲——TurnRunner
+            # 侧 `thinking_reset` 控制信号（零 SSE 事件、不落库），聚合帧只保留最终
+            # 成功尝试的 reasoning。选择节点侧发射的理由：重试次数/边界只有本循环
+            # 知道（TurnRunner 只见单次 stage(write,running→done) 窗口，无尝试信号面）。
+            emit_thinking_reset("write")
         accumulated: list[str] = []
         try:
             # 单调用超时包络（决策 4）：min(llm_timeout_s, 剩余轮预算)

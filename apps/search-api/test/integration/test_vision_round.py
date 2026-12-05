@@ -386,12 +386,14 @@ async def test_vision_prestep_transcribes_persists_injects_and_g3_state_keys(
         )
         assert rewrite_extra["vision"] == vision
 
-        # G3-①：无图轮 initial_state 键集快照（无 vision_note 键）
+        # G3-①：无图轮 initial_state 快照（批次 2a ADR-M3 后键恒在——每轮通道
+        # 重置面注入 vision_note=""，前轮附图转写块不泄漏进无图轮；行为等价：
+        # 消费面 `or ""` 对缺键/空串同值，G3 语义=无图轮零转写块内容）
         graph.payloads.clear()
         _t2_thread, plain_turn = await _post_thread(async_client)
         await _wait_completed(async_client, uuid.UUID(plain_turn))
         plain_state = graph.payloads[0]
-        assert "vision_note" not in plain_state  # 无图轮键不存在（逐字节 G3）
+        assert plain_state["vision_note"] == ""  # 无图轮零转写块（空串=机制迁移后形态）
         assert plain_state["images"] == []
 
         # F4/T8：vision_note 已落库 + resume=None 重入 → 视觉调用 0 次 + 读回注入

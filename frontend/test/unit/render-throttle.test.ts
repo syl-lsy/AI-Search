@@ -5,7 +5,7 @@
  *   - 限频间隔 70ms（技能参数表值，规则 14 区间 60-80ms）；
  *   - leading：窗口外首变立即透传（首帧/静态回看零延迟）；
  *   - trailing：窗口内后续变化合批，定时器到期一次透传最新值（尾值不丢）；
- *   - 供 AnswerRenderer / ThinkingPanel 消费（每帧全量重解析 → ≤70ms 一批）。
+ *   - 供 AnswerRenderer / StageThinkingDisclosure 消费（每帧全量重解析 → ≤70ms 一批）。
  */
 import { describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'

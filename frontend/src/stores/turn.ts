@@ -2,7 +2,7 @@
  * src/stores/turn.ts — turnStore（frontend-api.md §4 核心 store；setup store，§8.2）。
  *
  * 职责：
- *   - 当前线程 turns 映射：每轮 question/answer_md/thinking_md/sources/images/stages/
+ *   - 当前线程 turns 映射：每轮 question/answer_md/thinkingByStage（v1.49 段归属，B23）/sources/images/stages/
  *     memory_hits/compactSeq/incognito/cancelReason/followups/feedbackHelpful/status/lastSeq
  *     （§4 逐字段），另附 errorMsg/errorCode/degradedReason/memorySaved/compactAt/
  *     refusalPendingClose 六个派生展示/流程字段
@@ -100,10 +100,26 @@ function toConnectionState(state: TurnStreamState): SseConnectionState {
 export interface TimelineStage {
   stage_key: StageKey
   status: StageStatus
+  /**
+   * 阶段段标识（B23 v1.49）：`${stage_key}#${段序}`——reflect 回路与 regenerate 追加段
+   * 同 stage_key 多段；thinkingByStage 以此为键、Timeline 折叠区按行锚定。
+   */
+  segId: string
   label?: string
   detail?: string
+  /** 2.5 stages[].thinking 透传（reconcile 对账面；渲染经 thinkingByStage[segId] 统一取值） */
+  thinking?: string
   progress?: { current: number; total?: number }
   extra?: StageExtra
+}
+
+/**
+ * 阶段段标识（B23 v1.49）：`stage_key#段序`。段序=该 stage_key 在时间线中的第 N 次出现
+ * （0 起）——SSE 侧 running 重入（既有段已终态）推进段序；2.5 对账按条目出现序重建，
+ * 与 api.md §2.5「第 N 个该 key 段 ↔ 第 N 条同 key 聚合行」一一对应。
+ */
+export function stageSegmentId(stageKey: StageKey, ordinal: number): string {
+  return `${stageKey}#${ordinal}`
 }
 
 /** decideApproval 决策结果（批次 3 评审 L7：ok=false 时 message=服务端/网络错误文案，供弹层内错误条呈现） */
@@ -132,8 +148,18 @@ export interface TurnState {
   status: TurnStatus
   /** 答案增量（token 通道；合帧后追加） */
   answer_md: string
-  /** 思考流增量（thinking 通道；独立缓冲不入 answer_md，§3 v1.4 双缓冲） */
-  thinking_md: string
+  /**
+   * 阶段思考链缓冲（v1.49 增，B23/REQ-070；frontend-api.md §4）：每轮
+   * `Record<段标识, string>`——delta 帧按 stage_key 归属「该轮·该 stage_key·当前段」累积、
+   * 聚合帧以 content 整体替换（重放幂等）、reconcile() 终态自 2.5 stages[].thinking 按
+   * (stage_key, 段序) 回填；缺键 delta 回退「当前 running 阶段段」时间窗（旧事件兼容）。
+   * 取代 v1.4 整轮单一 thinking_md 的数据归属（整轮字段随本批移除，§4 归实现裁量）。
+   */
+  thinkingByStage: Record<string, string>
+  /** 段序计数（内部簿记）：stage_key → 当前段序；running 重入已终态段时 +1 */
+  segSeq: Record<string, number>
+  /** 当前 running 阶段段标识（缺键 delta 的归属回退窗；无 running 段时 null） */
+  runningSeg: string | null
   sources: Source[]
   images: TurnImageItem[]
   stages: TimelineStage[]
@@ -187,7 +213,7 @@ export interface TurnState {
   /**
    * approval_requested 捕获的命中预览缓存（pending 形态 previews；回看折叠条「查看当时的
    * 知识库命中」展开数据源）。流式域字段——2.5 approved 形态无 previews 键，对账不清本地
-   * 缓存（沿 thinking_md/compactSeq「REST 无对应字段一律保留」先例）；2.5 pending 形态
+   * 缓存（沿 thinkingByStage/compactSeq「REST 无对应字段一律保留」先例）；2.5 pending 形态
    * previews 全量在 payload（刷新恢复弹层重开数据面），对账捕获覆盖。canceled 收口清 null
    * （取消轮不进历史、无折叠条）。
    */
@@ -229,7 +255,9 @@ function seedTurnState(init: {
     question: init.question,
     status: init.status,
     answer_md: '',
-    thinking_md: '',
+    thinkingByStage: {},
+    segSeq: {},
+    runningSeg: null,
     sources: [],
     images: [],
     stages: [],
@@ -256,13 +284,51 @@ function seedTurnState(init: {
   }
 }
 
-function stageFromRecord(record: TurnDetail['stages'][number]): TimelineStage {
-  return {
-    stage_key: record.stage_key,
-    status: record.status,
-    label: record.label,
-    ...(record.extra !== undefined ? { extra: record.extra } : {}),
+/**
+ * label 归一（B23 bug 修复核心，frontend-api.md §3「阶段行常驻编号+名称」对账修复义务）：
+ * 非空字符串才采用，空串/空白/非字符串一律归 undefined——渲染层回落 stage_key→i18n 静态名
+ * （服务端缺则省略键与前端归一双重保险、互不依赖；旧后端写死空串亦不出现空白行）。
+ */
+function normalizeLabel(label: unknown): string | undefined {
+  return typeof label === 'string' && label.trim() !== '' ? label : undefined
+}
+
+/**
+ * 2.5 stages[] → 时间线节点（reconcile 对账重建面；B23 v1.49 起按条目出现序分配段标识：
+ * 「第 N 个该 key 段 ↔ 第 N 条同 key 聚合行」）。label 归一 + detail/thinking/extra 全保留
+ * （progress 为 SSE 派发专用字段、2.5 stages[] 无此键——SSE 侧 upsertStage 保值既有行为）。
+ */
+function stagesFromRecords(records: TurnDetail['stages']): TimelineStage[] {
+  const counters = new Map<StageKey, number>()
+  return records.map((record) => {
+    const ordinal = counters.get(record.stage_key) ?? 0
+    counters.set(record.stage_key, ordinal + 1)
+    const label = normalizeLabel(record.label)
+    return {
+      stage_key: record.stage_key,
+      status: record.status,
+      segId: stageSegmentId(record.stage_key, ordinal),
+      ...(label !== undefined ? { label } : {}),
+      ...(record.detail !== undefined ? { detail: record.detail } : {}),
+      ...(record.thinking !== undefined ? { thinking: record.thinking } : {}),
+      ...(record.extra !== undefined ? { extra: record.extra } : {}),
+    }
+  })
+}
+
+/** 段序簿记确保：返回该 stage_key 当前段序（缺省 0，不推进） */
+function ensureSegment(turn: TurnState, stageKey: StageKey): string {
+  const ordinal = turn.segSeq[stageKey] ?? 0
+  turn.segSeq[stageKey] = ordinal
+  return stageSegmentId(stageKey, ordinal)
+}
+
+/** 该轮是否存在任何非空思考链段（生命周期 14 清空重渲边界条件；v1.49 取代 thinking_md 判据） */
+function hasThinkingContent(turn: TurnState): boolean {
+  for (const content of Object.values(turn.thinkingByStage)) {
+    if (content !== '') return true
   }
+  return false
 }
 
 export const useTurnStore = defineStore('turn', () => {
@@ -411,24 +477,64 @@ export const useTurnStore = defineStore('turn', () => {
 
   /* ---------- 派发表（§3：事件 → store 单一状态机；applyEvent 唯一入口） ---------- */
 
+  /**
+   * 该 stage_key 在时间线中的最新一行（B23 F1 修复：同 key 多段时 find 首行锚错——done/failed
+   * 帧与同段演进都应落最新段；倒序扫描避开 Array.prototype.findLast 的 ES2023 环境门槛）。
+   */
+  function lastStageOf(turn: TurnState, stageKey: StageKey): TimelineStage | undefined {
+    for (let i = turn.stages.length - 1; i >= 0; i -= 1) {
+      if (turn.stages[i]!.stage_key === stageKey) return turn.stages[i]
+    }
+    return undefined
+  }
+
   function upsertStage(turn: TurnState, data: SseStageEvent): void {
+    const existing = lastStageOf(turn, data.stage_key)
+    // 段序推进（B23 v1.49）：running 且该 key 既有段已终态（done/failed）→ 新段开启
+    // （reflect 回路 / regenerate 追加 write 段 / 纠错 rewrite 重发）；首个 running → 段 0；
+    // running→running 重入（防御形态）→ 维持原段。同帧记录缺键 delta 的归属回退窗。
+    let restarts = false
+    if (data.status === 'running') {
+      const prev = turn.segSeq[data.stage_key]
+      restarts = prev !== undefined && existing !== undefined && existing.status !== 'running'
+      const ordinal = restarts ? prev + 1 : (prev ?? 0)
+      turn.segSeq[data.stage_key] = ordinal
+      turn.runningSeg = stageSegmentId(data.stage_key, ordinal)
+    }
+    const label = normalizeLabel(data.label)
+    const segId =
+      data.status === 'running' && turn.runningSeg !== null
+        ? turn.runningSeg
+        : (existing?.segId ?? ensureSegment(turn, data.stage_key))
     const patch: TimelineStage = {
       stage_key: data.stage_key,
       status: data.status,
-      ...(data.label !== undefined ? { label: data.label } : {}),
+      segId,
+      ...(label !== undefined ? { label } : {}),
       ...(data.detail !== undefined ? { detail: data.detail } : {}),
       ...(data.progress !== undefined ? { progress: data.progress } : {}),
       ...(data.extra !== undefined ? { extra: data.extra } : {}),
     }
-    const existing = turn.stages.find((s) => s.stage_key === data.stage_key)
-    if (existing) Object.assign(existing, patch)
-    else turn.stages.push(patch)
+    // F1 修复（frontend-api §3「原时间线+追加段」）：段序推进=新段开启 → 追加新行（不 assign）
+    //——旧行原样保留（旧段思考链在实时视图的承载行不被夺走；2.5 对账按条目重建后同构）。
+    // 同段演进（首行出现 / running→running 重入 / 同段 done·failed 帧落最新行）→ 就地更新。
+    if (restarts || !existing) turn.stages.push(patch)
+    else Object.assign(existing, patch)
+  }
+
+  /** delta/聚合帧的段归属（B23 v1.49/v1.52）：带键=该 key 当前段（缺簿记时补段 0，不丢内容）；
+   * 缺键=当前 running 段（旧事件兼容回退窗）；两路皆缺（无 running 段的异常时序）→ 兜底 write 段 */
+  function resolveThinkingSeg(turn: TurnState, stageKey: StageKey | undefined): string {
+    if (stageKey !== undefined) return ensureSegment(turn, stageKey)
+    if (turn.runningSeg !== null) return turn.runningSeg
+    return ensureSegment(turn, 'write')
   }
 
   function markStageFailed(turn: TurnState, stageKey: StageKey): void {
-    const existing = turn.stages.find((s) => s.stage_key === stageKey)
+    // F1 同根因：failed 落该 key 最新段（同 key 多段时不锚首行）
+    const existing = lastStageOf(turn, stageKey)
     if (existing) existing.status = 'failed'
-    else turn.stages.push({ stage_key: stageKey, status: 'failed' })
+    else turn.stages.push({ stage_key: stageKey, status: 'failed', segId: ensureSegment(turn, stageKey) })
   }
 
   /** sources：批次追加按 ref_no 排序；同 ref_no 更新不重复插（§3 派发表） */
@@ -445,41 +551,51 @@ export const useTurnStore = defineStore('turn', () => {
     const turn = turns.value[turnId]
     if (!turn || event.data.turn_id !== turnId) return
     const seq = event.data.seq
-    // 控制事件幂等门：seq ≤ lastSeq 丢弃（重放去重）。token/thinking 豁免——合帧 flush
-    // 携带批内 maxSeq==lastSeq，其去重由传输层 seq 门承担（重复 push 已在源头消除）。
-    const isDelta = event.event === 'token' || event.event === 'thinking'
+    // 控制事件幂等门：seq ≤ lastSeq 丢弃（重放去重）。token/thinking delta 豁免——合帧 flush
+    // 携带批内 maxSeq==lastSeq，其去重由传输层 seq 门承担（重复 push 已在源头消除）；
+    // thinking 聚合帧（v1.52，无 delta）为整段替换的独立 seq 帧，按控制事件口径入门。
+    const isDelta =
+      event.event === 'token' || (event.event === 'thinking' && 'delta' in event.data)
     const isTerminalWrite = event.event === 'done' // 终态游标立即落（崩溃恢复不落后于终态）
     if (!isDelta && seq <= turn.lastSeq) return
     turn.lastSeq = Math.max(turn.lastSeq, seq)
     // P3 节流：控制事件/终态立即落，delta 事件 200ms 窗口内至多一次
     persistSeq(turnId, turn.lastSeq, { immediate: !isDelta || isTerminalWrite })
     switch (event.event) {
-      case 'stage':
-        // 生命周期 14 清空重渲边界（v1.26，REQ-063；双评审 P2 修复）：stage(write,running) 是
-        // 新一轮渲染边界——regenerate 重订阅的全量重放中旧 token/thinking 会先再累积（delta
-        // 通道豁免 seq 门，新标签页无落盘游标时可达），边界到达且答案区/思考流已有渲染态 →
-        // 两者同时清位重新累积。thinking 必清的语义依据：thinking 为持久渲染面（ThinkingPanel
-        // 终态后常驻、REST 无对应字段不对账），旧代+新代拼接即持久错 mixed。事件序安全性：
-        // thinking 仅与 token 同构交替、严格晚于 write-running（§7.2 v1.4 / §7.4 fixture——deep
-        // seq 13 write-running → seq 14 首个 thinking），故旧代 thinking 全部早于新边界 seq、
-        // 触发条件含 thinking_md 恒无误伤（常规首轮流 write 前两缓冲恒空，条件不成立零行为变化）。
-        if (
+      case 'stage': {
+        // 生命周期 14 清空重渲边界（v1.26，REQ-063；v1.49 thinkingByStage 扩）：stage(write,running)
+        // 是新一轮渲染边界——regenerate 重订阅的全量重放中旧内容先再累积（delta 通道豁免 seq 门，
+        // 新标签页无落盘游标时可达），边界到达且答案区/思考流已有渲染态 → 清答案区重新累积。
+        // thinking 侧按段归属（write#N 每段独立缓冲）：旧段内容保留（§2.5 regenerate 口径——
+        // 原时间线+追加段、各段思考链各自承载），清位对象=upsertStage 段序推进后的「当前（新）write 段」
+        //（正常流恒空缓冲、清位防御重放序差）；不再有旧代+新代同段拼接面（v1.4 整轮 thinking_md 判据随段归属作废）。
+        const boundary =
           event.data.stage_key === 'write' &&
           event.data.status === 'running' &&
-          (turn.answer_md !== '' || turn.thinking_md !== '')
-        ) {
-          turn.answer_md = ''
-          turn.thinking_md = ''
-        }
+          (turn.answer_md !== '' || hasThinkingContent(turn))
+        if (boundary) turn.answer_md = ''
         upsertStage(turn, event.data)
+        if (boundary && turn.runningSeg !== null) {
+          delete turn.thinkingByStage[turn.runningSeg]
+        }
         break
+      }
       case 'token':
         turn.answer_md += event.data.delta
         break
-      case 'thinking':
-        // 双缓冲（v1.4）：独立追加，绝不入 answer_md；默认折叠渲染的数据形态
-        turn.thinking_md += event.data.delta
+      case 'thinking': {
+        // B23（v1.49/v1.52）阶段思考链两形态：delta 帧按段归属追加（绝不入 answer_md）；
+        // 聚合帧以 content 整体替换该段缓冲（权威值，重放幂等——「先 delta 后聚合帧」与
+        // 「直接聚合帧」终态一致）；渲染载体 = Timeline 阶段行折叠区（§5 StageThinkingDisclosure）。
+        const data = event.data
+        if ('delta' in data) {
+          const segId = resolveThinkingSeg(turn, data.stage_key)
+          turn.thinkingByStage[segId] = (turn.thinkingByStage[segId] ?? '') + data.delta
+        } else {
+          turn.thinkingByStage[ensureSegment(turn, data.stage_key)] = data.content
+        }
         break
+      }
       case 'sources':
         mergeSources(turn, event.data.batch)
         break
@@ -679,7 +795,8 @@ export const useTurnStore = defineStore('turn', () => {
    * 「仅重新生成」——复用既有 sources 只重跑 synthesis（deep 重放起点=write，无
    * plan/search/read/reflect 段重跑；api.md §7.4 v1.28）。
    *   ① POST /api/v1/turns/{turnId}/regenerate（经 api/turns.ts 唯一出口；请求体空）；
-   *   ② 成功 → 状态置 running + 清空该轮渲染态：answer_md/thinking_md 缓冲与旧终态展示字段
+   *   ② 成功 → 状态置 running + 清空该轮渲染态：answer_md 缓冲（thinkingByStage 旧段保留、
+   *     当前段由 SSE stage(write,running) 边界清位——v1.49 段归属）与旧终态展示字段
    *     （errorMsg/degradedReason/durationMs——状态条/DegradedBanner 随 TurnBlock isLive
    *     既有分支接管，零改动）；sources/stages 保留（api.md §2.12：不重检索、时间线按
    *     stage(write,running) 就地重渲，第二次 done 对账时 REST 权威回填）；
@@ -705,7 +822,8 @@ export const useTurnStore = defineStore('turn', () => {
     }
     turn.status = 'running'
     turn.answer_md = ''
-    turn.thinking_md = ''
+    // thinkingByStage 不在此清位（v1.49 段归属）：旧段思考链保留（§2.5 regenerate 口径——
+    // 原时间线+追加段）；当前 write 段缓冲由 SSE stage(write,running) 清空重渲边界清位
     turn.errorMsg = null
     turn.errorCode = null
     turn.refusalPendingClose = false
@@ -898,7 +1016,16 @@ export const useTurnStore = defineStore('turn', () => {
     turn.status = detail.status
     turn.sources = [...detail.sources]
     turn.images = [...detail.images]
-    turn.stages = detail.stages.map(stageFromRecord)
+    turn.stages = stagesFromRecords(detail.stages)
+    // B23（v1.49，恢复三口径②——终态轮回看/刷新/缓冲过 TTL）：2.5 stages[].thinking 按
+    // (stage_key, 段序) 回填 thinkingByStage（REST 为准源取代 v1.4「回看态不渲染思考流」）。
+    // 仅键存在且非空才覆写：运行中对账（2.5 无 thinking 键）与崩溃 failed 轮（无聚合行，
+    // api.md §2.5 如实注记）不清空已收流式段缓冲（流式域保留先例同 compactSeq）。
+    for (const stage of turn.stages) {
+      if (stage.thinking !== undefined && stage.thinking !== '') {
+        turn.thinkingByStage[stage.segId] = stage.thinking
+      }
+    }
     turn.incognito = detail.incognito
     turn.cancelReason = detail.cancel_reason
     turn.followups = detail.followups
@@ -918,7 +1045,7 @@ export const useTurnStore = defineStore('turn', () => {
     // B22（v1.40）：approval 投影对账（2.5 为准源——刷新恢复只依赖 2.5 不依赖事件重放，§3
     // 生命周期 15）。非门轮/canceled 轮键整体省略（v1.41）→ null；pending 形态 previews 全量
     // 在 payload → 捕获预览缓存（弹层重开数据面）；approved 形态 2.5 无 previews → 保留本地
-    // 缓存（沿 thinking_md/compactSeq「REST 无对应字段一律保留」流式域先例——回看折叠条展开
+    // 缓存（沿 thinkingByStage/compactSeq「REST 无对应字段一律保留」流式域先例——回看折叠条展开
     // 数据源不被对账清空）；其余形态（no_hit/shadow/键省略）→ 对称清理陈旧缓存（批次 3 终轮
     // 评审 M，与 approval=null 同步）。awaiting_ms 非零才携带（键省略投影 null）。
     turn.approval = detail.approval ?? null
@@ -939,7 +1066,8 @@ export const useTurnStore = defineStore('turn', () => {
     // M4 批次 3（v1.49）：attached_images 对账回填（2.5 为唯一权威源，SSE 无对应事件）——
     // 无图轮键省略投影 null；带图轮四键数组按服务端 position 升序投影原样保留（数组序渲染）。
     turn.attachedImages = detail.attached_images ?? null
-    // lastSeq/compactSeq/thinking_md 为传输层/流式域：REST 无对应字段，一律保留
+    // lastSeq/compactSeq/thinkingByStage 为传输层/流式域：REST 无对应字段一律保留（thinking
+    // 仅自 2.5 stages[].thinking 键存在时回填——上方循环，键缺省不清空已收缓冲）
     markGenerating(turn.threadId, detail.status)
   }
 

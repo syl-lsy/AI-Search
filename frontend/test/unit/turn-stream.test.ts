@@ -560,6 +560,116 @@ describe('连接注册表（生命周期 11 防双连接：同一 turnId 至多�
   })
 })
 
+describe('B23 thinking 段感知合帧与聚合帧（v1.52 两形态传输面）', () => {
+  it('delta 帧携 stage_key：合帧发射带该段键（归属锚随传输层透传）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'thinking', { delta: 'a', stage_key: 'write' }))
+    vi.advanceTimersByTime(32)
+    const thinking = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(thinking).toHaveLength(1)
+    expect(thinking[0]![0].data).toMatchObject({ delta: 'a', stage_key: 'write' })
+  })
+
+  it('段键切换先冲刷既有队列（防跨段合帧归属丢失）：write 批先行，reflect 段入新队列', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'thinking', { delta: 'w1', stage_key: 'write' }))
+    es.dispatch(frame(2, 'thinking', { delta: 'w2', stage_key: 'write' }))
+    es.dispatch(frame(3, 'thinking', { delta: 'r1', stage_key: 'reflect' })) // 键切换 → write 批同步冲刷
+    const flushed = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(flushed).toHaveLength(1)
+    expect(flushed[0]![0].data).toMatchObject({ delta: 'w1w2', stage_key: 'write', seq: 2 })
+    vi.advanceTimersByTime(32)
+    const all = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(all).toHaveLength(2)
+    expect(all[1]![0].data).toMatchObject({ delta: 'r1', stage_key: 'reflect', seq: 3 })
+  })
+
+  it('缺键与带键异段隔离（旧事件兼容形态自成一段，互不合并）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'thinking', { delta: 'w1', stage_key: 'write' }))
+    es.dispatch(frame(2, 'thinking', { delta: 'legacy' })) // 无键 → 与 write 异段，先冲刷 write 批
+    const flushed = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(flushed).toHaveLength(1)
+    expect(flushed[0]![0].data).toMatchObject({ delta: 'w1', stage_key: 'write' })
+    vi.advanceTimersByTime(200) // 追赶清空（floor=2/帧——6 字符需多帧，流式-buffer 规则 9）
+    const all = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(all.length).toBeGreaterThanOrEqual(2)
+    // 缺键批次的多帧发射均不带 stage_key，拼接还原原文（store 侧追加语义天然吸收多帧）
+    const legacy = all.slice(1).filter((c) => c[0]!.data.seq === 2)
+    expect(legacy.length).toBeGreaterThanOrEqual(1)
+    expect(legacy.map((c) => (c[0]!.data as { delta: string }).delta).join('')).toBe('legacy')
+    expect(legacy.every((c) => !Object.hasOwn(c[0]!.data, 'stage_key'))).toBe(true)
+  })
+
+  it('聚合帧：先冲刷同段残留 delta（保序——聚合帧恒晚于同段全部 delta）再原样直交付（不进合帧缓冲）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'thinking', { delta: 'd1', stage_key: 'write' }))
+    es.dispatch(frame(2, 'thinking', { delta: 'd2', stage_key: 'write' }))
+    es.dispatch(frame(3, 'thinking', { stage_key: 'write', content: '权威全文' }))
+    const thinking = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')
+    expect(thinking).toHaveLength(2)
+    expect(thinking[0]![0].data).toMatchObject({ delta: 'd1d2', stage_key: 'write' })
+    expect(thinking[1]![0].data).toEqual({ seq: 3, turn_id: TURN_ID, ts: '2026-11-01T08:12:00Z', stage_key: 'write', content: '权威全文' })
+    // 直交付后通道空：随后 done 冲刷零残余 thinking 帧
+    es.dispatch(frame(4, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 1, source_count: 0 }))
+    const events = onEvent.mock.calls.map((c) => c[0]!.event)
+    expect(events.filter((e) => e === 'thinking')).toHaveLength(2)
+    expect(events.at(-1)).toBe('done')
+  })
+})
+
+describe('F2（B23 修复轮）：控制帧处理前先冲刷 delta 通道（相对序保证）', () => {
+  it('stage 帧到达先冲刷 thinking 通道：同帧窗「旧 write delta → 新 stage 帧」旧 delta 先于控制帧交付（store 侧归段不漂移的前提）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'stage', { stage_key: 'write', status: 'running' }))
+    es.dispatch(frame(2, 'thinking', { delta: '旧段增量', stage_key: 'write' })) // 入缓冲（异步交付）
+    // 不推进计时器：delta 尚在缓冲；stage 控制帧同步到达——修复后先冲刷缓冲再交付控制帧
+    es.dispatch(frame(3, 'stage', { stage_key: 'write', status: 'done' }))
+    const order = onEvent.mock.calls.map((c) => [c[0]!.event, c[0]!.id])
+    expect(order).toEqual([
+      ['stage', 1],
+      ['thinking', 2], // 缓冲内旧 delta 先于 stage(done) 控制帧交付（相对序）
+      ['stage', 3],
+    ])
+    // 冲刷产物带段键（归属锚不丢）：store 按 stage_key 归属当时段序
+    const thinking = onEvent.mock.calls.filter((c) => c[0]!.event === 'thinking')[0]!
+    expect(thinking[0].data).toMatchObject({ delta: '旧段增量', stage_key: 'write' })
+  })
+
+  it('stage 段序推进帧同款：旧段 delta 冲刷先于 stage(write,running) 段序推进交付（同窗归段不落新段的前提）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'stage', { stage_key: 'write', status: 'running' }))
+    es.dispatch(frame(2, 'thinking', { delta: 'write#0 增量', stage_key: 'write' }))
+    // regenerate 场景：stage(write,running) 再次到达（store 侧推进段序 write#1）——
+    // 传输层须先把缓冲中 write#0 的 delta 交付，store 才能按当时段序（write#0）归段
+    es.dispatch(frame(3, 'stage', { stage_key: 'write', status: 'running' }))
+    const order = onEvent.mock.calls.map((c) => [c[0]!.event, c[0]!.id])
+    expect(order).toEqual([
+      ['stage', 1],
+      ['thinking', 2],
+      ['stage', 3],
+    ])
+    expect(onEvent.mock.calls[1]![0].data).toMatchObject({ delta: 'write#0 增量', stage_key: 'write' })
+  })
+
+  it('error 等其余控制帧同款冲刷（与 done 同款语义，规则 10 相对序统一）', () => {
+    const { es, onEvent } = setup()
+    es.open()
+    es.dispatch(frame(1, 'thinking', { delta: '缓冲中增量', stage_key: 'write' }))
+    es.dispatch(frame(2, 'error', { code: '500101', message: 'x', stage_key: 'write' }))
+    expect(onEvent.mock.calls.map((c) => c[0]!.event)).toEqual(['thinking', 'error'])
+    // 冲刷后通道空：done 到达零残余 thinking 帧
+    es.dispatch(frame(3, 'done', { finish: 'degraded', degraded: true, degraded_reason: 'source_failure', duration_ms: 1, source_count: 0 }))
+    expect(onEvent.mock.calls.map((c) => c[0]!.event)).toEqual(['thinking', 'error', 'done'])
+  })
+})
+
 describe('具名事件派发（WHATWG SSE 语义；批次 8 P0「具名事件失明」修复锁死）', () => {
   it('openEventSource 对 api.md §7.2 全部 12 个事件名逐一 addEventListener 注册（v1.37 增 approval_requested/approval_resolved）', () => {
     const { es } = setup()

@@ -282,7 +282,7 @@ async def test_override_kb_only_end_to_end(migrated_db: Any, monkeypatch: pytest
     assert recorder.state_seen and recorder.state_seen[0]["hitl_scope_override"] == "kb_only"
     assert recorder.state_seen[0]["hitl_scope_override_present"] is True
     assert recorder.state_seen[0]["hitl_reselect_of"] == src_turn
-    assert recorder.state_seen[0]["approval_choice"] is None
+    assert not recorder.state_seen[0]["approval_choice"]  # falsy=无裁决（批次 2a 重置面空串）
     # 留痕双面①：turn_events stage 帧 payload.extra.hitl
     expected = {"gate": "override", "scope": "kb_only", "origin": "manual_reselect", "reselect_of": src_turn}
     assert expected in _hitl_frames(events)
@@ -388,7 +388,8 @@ async def test_absent_g3_gate_chain_unchanged(migrated_db: Any, monkeypatch: pyt
     events = _events(info, turn_id)
     assert [t for t, _ in events if t == "approval_requested"]
     # initial_state 无 override 键（键不存在——G3 逐字节）
-    assert recorder.state_seen and recorder.state_seen[0]["hitl_scope_override_present"] is False
+    assert recorder.state_seen and not recorder.state_seen[0]["hitl_scope_override"]
+    # 批次 2a：键恒在（逐轮重置面注入空串）——G3 语义=非 override 轮零作用，falsy 等价缺键
 
 
 # ---- deep override（评审修复轮 finding 2：deep KB 不可用回落集成面）----

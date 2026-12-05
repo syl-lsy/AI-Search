@@ -416,7 +416,8 @@ async def test_deep_no_hit_same_run_kb_stub_plan_wording(
     assert approval is not None
     assert approval["status"] == "no_hit" and approval["verdict"] == "no_hit"
     assert recorder.planner_calls == 1 and recorder.research_calls == 1
-    assert recorder.captured["approval_choice"] is None  # 阶段 1 无裁决键
+    assert not recorder.captured["approval_choice"]  # 阶段 1 无裁决值（批次 2a 逐轮
+    # 重置面注入空串=falsy 无裁决，语义与缺键等价——route_by_approval falsy 判据不变）
     assert recorder.captured["scope"] == "no_hit"  # 门动作解析面
     assert recorder.captured["kb"] == "（系统注：知识库无相关内容，请仅使用网络来源。）"
 

@@ -26,19 +26,30 @@ from app.config_center.defaults import MODEL_MAPPING_CONFIG
 from app.core.config import litellm_settings
 
 __all__ = [
+    "LOW_THINKING_EXTRA_BODY",
     "OFF_THINKING_EXTRA_BODY",
     "THINKING_MODES",
     "build_chat_model",
+    "low_thinking_extra_body",
     "off_thinking_extra_body",
     "resolve_chat_alias",
     "resolve_thinking",
 ]
 
-#: 思考档位枚举（nacos-config.md §3 v1.32；validator FastSpec/DeepSpec Literal 同源）
-THINKING_MODES: tuple[str, ...] = ("on", "off")
+#: 思考档位枚举全量（nacos-config.md §3 v1.32 / v1.58；validator FastSpec Literal
+#: 同源——**deep 不扩 low**，按模式白名单见 `_MODE_THINKING_VALUES`）
+THINKING_MODES: tuple[str, ...] = ("on", "off", "low")
 
-#: 键缺失/非法的档位回落（裁决值：快速模式不开思考 / 深度模式开思考——ARCH §6.7 v1.59）
-_DEFAULT_THINKING: dict[str, str] = {"fast": "off", "deep": "on"}
+#: 按模式允许的档位（v1.58：仅 fast 扩 `low`；deep 维持 on|off——validator 侧
+#: DeepSpec 同口径拒收 low，此处为第二道防线）
+_MODE_THINKING_VALUES: dict[str, tuple[str, ...]] = {
+    "fast": ("on", "off", "low"),
+    "deep": ("on", "off"),
+}
+
+#: 键缺失/非法的档位回落（裁决值：快速模式低深度思考〔v1.58 种子翻值 off→low〕/
+#: 深度模式开思考——ARCH §6.7 v1.98）
+_DEFAULT_THINKING: dict[str, str] = {"fast": "low", "deep": "on"}
 
 #: **off 档禁用键组**（三模型腿逐腿形态，2026-11-18 网关探针钉死——
 #: `scripts/probe_thinking_mode_params.py` 实测留档）：
@@ -61,6 +72,31 @@ OFF_THINKING_EXTRA_BODY: dict[str, Any] = {
     "extra_body": {"thinking": {"type": "disabled"}},
 }
 
+#: **low 档低深度思考键组**（v1.58，B23/REQ-070——2026-12-04 网关探针钉死，
+#: `scripts/probe_b23_thinking_low.py` 实测留档）：
+#:
+#: 目标与 off 档不同：off=不出思考流（qwen 关 / GLM low / deepseek 关 的混合体）；
+#: low=**三腿都尽量出低深度思考流**（用户要 fast 轮可见思考、又不回到 on 档思考时延）。
+#:
+#: - `enable_thinking: True` + `thinking_budget: 128`：百炼 qwen 腿低预算——探针两次
+#:   采样 reasoning_tokens 恒 =128（帽生效）、on 基线 377/425（显著高于帽）；budget=512
+#:   不构成约束（模型自然用量 261~421），故取 128 作为真低档帽；
+#: - `reasoning_effort: "low"`：智谱 GLM 腿最低档（与 off 档同键——GLM 无「关」，只有
+#:   档位；low 档思考流极小或为空，契约已如实钉注 api.md §7.2 v1.58 实测注记）；
+#: - `extra_body: {"thinking": {"type": "disabled"}}`：DeepSeek 腿——**上游仅
+#:   enabled/disabled 开关、无深度档**（探针：`thinking_budget` 被忽略 93 vs 93、
+#:   `reasoning_effort:low` 属单样本方差不可判），故 low 档下该腿维持禁用键
+#:   ＝**该腿 low 档不思考**（契约如实钉注口径）。
+#:
+#: 组合形态六别名实测：200 + 各自腿承接（qwen rtok=128 / glm rtok=0~1 / deepseek 0）。
+#: 未识别键由 litellm `drop_params=true` 静默丢弃（各腿只取自己的键）。
+LOW_THINKING_EXTRA_BODY: dict[str, Any] = {
+    "enable_thinking": True,
+    "thinking_budget": 128,
+    "reasoning_effort": "low",
+    "extra_body": {"thinking": {"type": "disabled"}},
+}
+
 
 def resolve_chat_alias(state: Mapping[str, Any], config: RunnableConfig | None) -> str:
     """chat 别名解析：chat_model_key → 轮内映射快照 chat.options（缺省 chat.default）。"""
@@ -77,17 +113,32 @@ def resolve_chat_alias(state: Mapping[str, Any], config: RunnableConfig | None) 
 
 
 def resolve_thinking(spec: Mapping[str, Any] | None, mode: str) -> str:
-    """模式思考档位：`spec.<mode>.thinking` ∈ {on, off}；键缺失/非法回落裁决值。
+    """模式思考档位：`spec.<mode>.thinking` ∈ fast{on,off,low} / deep{on,off}；
+    键缺失/非法回落裁决值。
 
-    回落口径 = fast=off / deep=on（nacos-config.md §3 v1.32「初值与代码缺省=裁决值」）
-    ——validator 拒收非法值之外的第二道防线（Studio 直跑/旧 spec 无键形态），沿
-    guards.llm_timeout_s 先例：guard 不抛、不阻塞主链路。
+    回落口径 = fast=low（v1.58 种子翻值）/ deep=on（nacos-config.md §3 v1.58「初值与
+    代码缺省=裁决值」）——validator 拒收非法值之外的第二道防线（Studio 直跑/旧 spec
+    无键形态），沿 guards.llm_timeout_s 先例：guard 不抛、不阻塞主链路。deep 档的
+    `low` 属越界值（deep 不扩 low）→ 走同一回落。
     """
     section = spec.get(mode) if isinstance(spec, Mapping) else None
     value = section.get("thinking") if isinstance(section, Mapping) else None
-    if isinstance(value, str) and value in THINKING_MODES:
+    allowed = _MODE_THINKING_VALUES.get(mode, THINKING_MODES)
+    if isinstance(value, str) and value in allowed:
         return value
     return _DEFAULT_THINKING.get(mode, "on")
+
+
+def low_thinking_extra_body() -> dict[str, Any]:
+    """low 档低深度键组的独立副本（嵌套 dict 深拷贝——调用方变异不得污染常量）。"""
+    return {
+        "enable_thinking": LOW_THINKING_EXTRA_BODY["enable_thinking"],
+        "thinking_budget": LOW_THINKING_EXTRA_BODY["thinking_budget"],
+        "reasoning_effort": LOW_THINKING_EXTRA_BODY["reasoning_effort"],
+        "extra_body": {
+            "thinking": dict(LOW_THINKING_EXTRA_BODY["extra_body"]["thinking"])
+        },
+    }
 
 
 def off_thinking_extra_body() -> dict[str, Any]:
@@ -114,12 +165,14 @@ def build_chat_model(alias: str, *, thinking: str = "on") -> Any:
     永不填充（done.usage 轮级累计、Langfuse GENERATION usage 同源此缺口）。网关两通道
     （chat-standard / qwen3.5-4b-ollama）流式透传已活体探针实证；非流式调用不受影响。
 
-    **`thinking` 按模式分档（v1.59 增量 C，ARCH §6.7）**：
-    - `thinking="off"`（fast synthesis / regenerate 微图 / deep degraded_writer；
+    **`thinking` 按模式分档（v1.59 增量 C / v1.58 B23，ARCH §6.7）**：
+    - `thinking="off"`（fast synthesis 于 off 档 / regenerate 微图 / deep degraded_writer；
       **deep writer 自 2026-11-26 用户裁决起强关 off 档**）→ 注入 `OFF_THINKING_EXTRA_BODY`
       三腿禁用键组（形态经网关注入探针钉死，见常量注释）；
+    - `thinking="low"`（v1.58，fast 档缺省；三腿低深度思考）→ 注入
+      `LOW_THINKING_EXTRA_BODY`（qwen 低预算 / GLM 最低档 / deepseek 维持禁用键）；
     - `thinking="on"`（deep planner/reflect）→ **零禁用键注入**（=v1.58 后现状）。
-    任何非 "off" 取值按 on 处理（防御：档位枚举由 validator 与 resolve_thinking 双重收口）。
+    任何未知取值按 on 处理（防御：档位枚举由 validator 与 resolve_thinking 双重收口）。
     """
     import app.utils.reasoning_chat_model  # noqa: F401 —— 注册副作用（幂等）
     from langchain.chat_models import init_chat_model
@@ -133,4 +186,6 @@ def build_chat_model(alias: str, *, thinking: str = "on") -> Any:
     }
     if thinking == "off":
         kwargs["extra_body"] = off_thinking_extra_body()
+    elif thinking == "low":
+        kwargs["extra_body"] = low_thinking_extra_body()
     return init_chat_model(**kwargs)

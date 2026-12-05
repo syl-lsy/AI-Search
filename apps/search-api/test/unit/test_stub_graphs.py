@@ -37,6 +37,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.graphs.main import DEFAULT_GRAPH, graph as main_graph, route_by_mode
 from app.agent.graphs.registry import GRAPH_REGISTRY
@@ -345,14 +346,16 @@ def test_registry_exposes_two_stub_graphs() -> None:
 
 
 def test_main_graph_topology_start_safety_check_then_route() -> None:
-    """拓扑契约（B13）：START→safety_check 普通边；route_by_mode 条件边原样后移至
-    safety_check（fast/deep 两目标 + conditional=True）；无 START 直达子图的旧边；
-    route_by_mode 函数与 targets 完全不动（双层兜底语义不变）。"""
-    assert {"safety_check", "fast", "deep"} <= set(main_graph.nodes)
+    """拓扑契约（B13 + 批次 2a ADR-M3）：START→safety_check 普通边；safety_check→
+    summarize 普通边（ADR-M3 摘要节点——未达阈值直通 {} 零信号）；route_by_mode
+    条件边归属 summarize（**函数与 targets 零改动**——fast/deep 两目标 +
+    conditional=True）；无 START 直达子图的旧边。"""
+    assert {"safety_check", "summarize", "fast", "deep"} <= set(main_graph.nodes)
     edges = {(e.source, e.target, e.conditional) for e in main_graph.get_graph().edges}
     assert ("__start__", "safety_check", False) in edges
-    assert ("safety_check", "fast", True) in edges
-    assert ("safety_check", "deep", True) in edges
+    assert ("safety_check", "summarize", False) in edges
+    assert ("summarize", "fast", True) in edges
+    assert ("summarize", "deep", True) in edges
     assert not any(
         source == "__start__" and target != "safety_check"
         for source, target, _ in edges
@@ -373,7 +376,7 @@ def test_main_graph_channels_include_safety_keys_only_on_main() -> None:
     assert "safety_category" not in DeepState.__annotations__
 
 
-#: FastState 输入字段（TurnRunner 注入面；ARCH §4.1）
+#: FastState 输入字段（TurnRunner 注入面；ARCH §4.1 + 批次 2a ADR-M3）
 _FAST_INPUT_KEYS = {
     "turn_id",
     "thread_id",
@@ -381,10 +384,12 @@ _FAST_INPUT_KEYS = {
     "mode",
     "query",
     "chat_model_key",
-    "history",
-    "history_recall",  # v1.51：回顾装配第二通道（recall 轮 synthesis 消费）
+    "messages",  # ADR-M3：checkpointer 短期记忆通道（add_messages；history/history_recall
+    #             两键已随 TurnRunner history 注入下线删除——MQ-2 不得并存）
+    "summary",  # ADR-M3：running summary（summarize 节点产出）
     "parent_turn_id",  # REQ-017：深度报告后的 fast 追问自动挂（§2.4）——synthesis 渲染条件扩容判定面
     "parent_sources",  # REQ-017：父轮 sources URL 表（引用映射供给面；仅 parented fast 轮注入）
+    "parent_block",  # REQ-017：父轮上下文块（批次 2a 新载体键——原 history_recall 末行搭车通道下线）
     "images",
     "vision_note",  # M4 批次 3（REQ-025）：附图转写成品块输入投影（注入链在 TurnRunner
     #                 前置步骤完成，state 值即图侧所见；仅附图且转写成功非空注入）
@@ -438,7 +443,10 @@ _DEEP_OUTPUT_KEYS = {
 #: 两侧形态有意不同（M2 批次 2：DeepState 改 Annotated[add] 扇出合流、MainState 保持
 #: 批次 1 普通类型零改动——deep 子图终态回填全量值，普通覆盖语义即正确投影）。
 #: errors 两侧自此同注解（M2 批次 2 DeepState 同步改 Annotated[add]——在对齐域内）。
-_DEEP_TYPE_ALIGNED_KEYS = _DEEP_OUTPUT_KEYS - {"degraded", "subagent_reports"}
+# 批次 2a ADR-M3：errors 移出对齐域——MainState 改普通类型（跨轮重置面，checkpointer
+# 挂根图后 add 无法经输入重置）、DeepState 保留 Annotated[add]（子图内扇出合流）；
+# degraded/subagent_reports 两键维持既有「有意不同型」排除。
+_DEEP_TYPE_ALIGNED_KEYS = _DEEP_OUTPUT_KEYS - {"degraded", "subagent_reports", "errors"}
 
 
 def test_main_state_projects_all_fast_inputs() -> None:
@@ -464,21 +472,36 @@ def test_vision_note_projected_on_all_three_states() -> None:
     assert "vision_note" in main_graph.channels
 
 
-def test_history_recall_projection_type_aligned_across_three_states() -> None:
-    """R14①（v1.51）：`history_recall` 在主图壳与两张子图**同注解**——投影映射零类型
-    漂移（键集归属已由上一条覆盖，本条补类型面：一处改注解另一处不跟 → 回填形态漂移）。
+def test_messages_projection_type_aligned_across_three_states() -> None:
+    """R14①（批次 2a ADR-M3）：`messages`/`summary` 在主图壳与两张子图**同注解**——
+    投影映射零类型漂移（messages=add_messages reducer 通道——checkpointer 跨轮持久面；
+    summary=LastValue 字符串）。history/history_recall 两键已删（MQ-2：不得并存两套
+    短期记忆机制）。"""
+    import typing as _typing
 
-    DeepState 侧为「输入字段同构」契约声明，deep 不消费（P1 裁决：navigational/recall
-    均只走 fast）。
-    """
-    annotations = {
-        "MainState": MainState.__annotations__["history_recall"],
-        "FastState": FastState.__annotations__["history_recall"],
-        "DeepState": DeepState.__annotations__["history_recall"],
-    }
+    from langgraph.graph.message import add_messages
 
-    assert len(set(annotations.values())) == 1, annotations
-    assert next(iter(annotations.values())) == list[dict[str, str]]  # HistoryItem 形态
+    for key, expected in (
+        ("messages", None),  # Annotated 面——metadata 断言
+        ("summary", str),
+    ):
+        annotations = {
+            "MainState": _typing.get_type_hints(MainState, include_extras=True)[key],
+            "FastState": _typing.get_type_hints(FastState, include_extras=True)[key],
+            "DeepState": _typing.get_type_hints(DeepState, include_extras=True)[key],
+        }
+        assert len(set(map(repr, annotations.values()))) == 1, annotations
+        if expected is not None:
+            assert next(iter(annotations.values())) == expected
+    assert "history" not in MainState.__annotations__
+    assert "history_recall" not in MainState.__annotations__
+    assert "history" not in FastState.__annotations__
+    assert "history_recall" not in DeepState.__annotations__
+    # messages 注解 = Annotated[list, add_messages]（metadata 面）
+    hints = _typing.get_type_hints(MainState, include_extras=True)
+    assert add_messages in getattr(hints["messages"], "__metadata__", ())
+    assert "messages" in main_graph.channels
+    assert "summary" in main_graph.channels
 
 
 def test_main_state_backfills_all_fast_outputs() -> None:
@@ -518,17 +541,21 @@ def test_main_state_deep_output_types_align_with_deep_state() -> None:
 
 
 def test_deep_state_fanout_reducers_batch2() -> None:
-    """M2 批次 2 reducer 改造（派单裁决）：DeepState.subagent_reports/errors 用
-    Annotated[list, add] 支持扇出合流（research 门控/后续 supplement 轮各自增量）；
-    degraded 维持普通布尔（批次 3 guards 再定）；MainState 投影零改动
-    （subagent_reports 仍为普通 list——子图终态回填全量值即正确投影）。"""
+    """M2 批次 2 reducer 改造（派单裁决）+ 批次 2a ADR-M3 修订：DeepState.subagent_
+    reports/errors 用 Annotated[list, add] 支持扇出合流（research 门控/后续 supplement
+    轮各自增量）；degraded 维持普通布尔；**MainState 侧 errors/degraded 改普通类型**
+    （checkpointer 挂根图后全通道跨轮持久——add/or_ 无法经输入重置，前轮 errors 会
+    污染后轮图内判据与 done.diagnostics；每轮子图恰一次回填写 → 普通 LastValue +
+    TurnRunner 逐轮重置等价旧每轮 fresh-channels 语义）；subagent_reports 保持普通
+    list（子图终态回填全量值即正确投影）。"""
     hints = typing.get_type_hints(DeepState, include_extras=True)
     assert operator.add in getattr(hints["subagent_reports"], "__metadata__", ())
     assert operator.add in getattr(hints["errors"], "__metadata__", ())
     assert getattr(hints["degraded"], "__metadata__", ()) == ()  # 普通布尔（无 reducer）
     main_hints = typing.get_type_hints(MainState, include_extras=True)
     assert getattr(main_hints["subagent_reports"], "__metadata__", ()) == ()  # 投影零改动
-    assert operator.add in getattr(main_hints["errors"], "__metadata__", ())  # 横切既有面
+    assert getattr(main_hints["errors"], "__metadata__", ()) == ()  # 批次 2a 改普通（跨轮重置面）
+    assert getattr(main_hints["degraded"], "__metadata__", ()) == ()  # 批次 2a 改普通
 
 
 def test_state_query_type_literal_matches_rewrite_node() -> None:
@@ -590,7 +617,8 @@ def test_compiled_graphs_expose_projected_channels() -> None:
 
 
 async def test_main_graph_accepts_full_fast_state_input() -> None:
-    """运行期投影：TurnRunner 形态的全量输入注入主图——注入键保留 + 产出回填。"""
+    """运行期投影：TurnRunner 形态的全量输入注入主图——注入键保留 + 产出回填
+    （批次 2a：history 键已删，messages 为 ADR-M3 注入形态）。"""
     payload: dict[str, Any] = {
         "mode": "fast",
         "query": "langgraph 状态投影",
@@ -599,7 +627,7 @@ async def test_main_graph_accepts_full_fast_state_input() -> None:
         "thread_id": "th-1",
         "user_id": "u-1",
         "chat_model_key": "qwen",
-        "history": [{"q": "上一问", "a_head": "上一答"}],
+        "messages": [HumanMessage("上一问", id="m-prev"), AIMessage("上一答", id="m-prev-a")],
         "query_lang": "zh",
         "images": [],
     }
@@ -608,7 +636,9 @@ async def test_main_graph_accepts_full_fast_state_input() -> None:
     assert final_state["turn_id"] == "t-1"
     assert final_state["thread_id"] == "th-1"
     assert final_state["query_lang"] == "zh"
-    assert final_state["history"] == [{"q": "上一问", "a_head": "上一答"}]
+    messages = final_state["messages"]
+    assert isinstance(messages, list) and len(messages) >= 2  # 注入保留（合成应答追加）
+    assert any(isinstance(m, HumanMessage) and m.content == "上一问" for m in messages)
     assert final_state["images"] == []
     assert final_state["spec"] == _ROUTING_SPEC
     assert final_state["answer_md"] == SYNTH_MOCK_ANSWER_MD

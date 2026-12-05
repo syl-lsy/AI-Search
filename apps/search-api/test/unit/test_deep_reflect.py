@@ -35,6 +35,7 @@ from typing import Any
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage
 
 from app.agent.guards import TurnCanceledSignal
 from app.agent.nodes import deep_reflect
@@ -119,12 +120,14 @@ class _FakeModel:
         self.schema_seen: Any = None
         self.method_seen: str | None = None
         self.thinking_seen: str | None = None
+        self.include_raw_seen: Any = None
 
     def with_structured_output(
         self, schema: Any, *, method: str | None = None, **kw: Any
-    ) -> _FakeChain:
+    ) -> Any:
         self.schema_seen = schema
         self.method_seen = method
+        self.include_raw_seen = kw.get("include_raw")
         return self._chain
 
 
@@ -837,3 +840,121 @@ def test_gate_topology_zero_change_router_table() -> None:
     graph_src = inspect.getsource(route_reflect)
     assert "kb" not in graph_src.lower()  # 门控不触路由面
     assert "_loop_continues" in graph_src or "gaps" in graph_src
+
+
+# ---- B23/OQ-49：节点内 thinking 一次性全文发射（api.md §7.2 v1.54 / ARCH R47）----
+
+
+class _IncludeRawChain:
+    """include_raw=True 返回形态假体：`{raw, parsed, parsing_error}` 逐次弹出。"""
+
+    def __init__(self, results: list[Any]) -> None:
+        self._results = list(results)
+
+    async def ainvoke(self, prompt: Any, config: Any = None) -> Any:
+        item = self._results.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _include_raw(parsed: Any, *, reasoning: str = "") -> dict[str, Any]:
+    """include_raw 结果假体（raw 为 ReasoningChatModel 块形态的 AIMessage）。"""
+    return {
+        "raw": AIMessage(
+            content=[
+                {"type": "reasoning", "reasoning": reasoning},
+                {"type": "text", "text": ""},
+            ]
+        ),
+        "parsed": parsed,
+        "parsing_error": None,
+    }
+
+
+def _install_thinking(
+    monkeypatch: pytest.MonkeyPatch, chain: Any
+) -> tuple[Any, list[tuple[str, str, str]]]:
+    """注入模型假体 + stage/thinking 统一顺序记录器（相对序断言面）。"""
+    model = _FakeModel(chain)
+    monkeypatch.setattr(deep_reflect, "build_chat_model", lambda alias, **kw: model)
+    order: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        deep_reflect,
+        "emit_stage",
+        lambda key, status, **kw: order.append(("stage", key, status)),
+    )
+    # 记录器镜像生产语义：空 delta 零发射（emit_thinking 内 early-return）
+    monkeypatch.setattr(
+        deep_reflect,
+        "emit_thinking",
+        lambda delta, stage_key: (
+            order.append(("thinking", str(stage_key), str(delta))) if delta else None
+        ),
+    )
+    return model, order
+
+
+async def test_reflect_exit_emits_thinking_just_before_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回路退出路径：reasoning 全文 delta 紧邻 stage(reflect,done) 之前（stage_key=reflect）。"""
+    from app.agent.nodes.deep_reflect import ReflectOutput
+
+    parsed = ReflectOutput.model_validate(_SUFFICIENT_OUTPUT)
+    chain = _IncludeRawChain([_include_raw(parsed, reasoning="材料已足够")])
+    model, order = _install_thinking(monkeypatch, chain)
+
+    update = await deep_reflect.reflect(_state_with(), _config())
+
+    assert update["gaps"] == []
+    assert model.include_raw_seen is True
+    assert order == [
+        ("thinking", "reflect", "材料已足够"),
+        ("stage", "reflect", "done"),
+    ]
+
+
+async def test_reflect_fallback_drops_rejected_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3（B23 修复轮）：主调用业务校验拒收 → 修复回喂仍拒收 → 兜底 sufficient：
+    被拒输出的 reasoning 不展示（reasoning_text 置空），零 thinking 发射。"""
+    bad = {"sufficient": "maybe", "gaps": []}
+    chain = _IncludeRawChain(
+        [
+            _include_raw(bad, reasoning="主调用被拒思考"),
+            _include_raw(bad, reasoning="修复被拒思考"),
+        ]
+    )
+    _, order = _install_thinking(monkeypatch, chain)
+
+    update = await deep_reflect.reflect(_state_with(reflect_round=1), _config())
+
+    assert update["errors"] == [
+        {"stage": "reflect", "reason": "structured_output_invalid"}
+    ]
+    assert order == [("stage", "reflect", "done")]  # 零 thinking 发射
+
+
+async def test_reflect_continue_emits_thinking_after_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回路继续路径：先 stage(reflect,running)（开启新段）再 delta——delta 归属该段
+    （段由 running 开启，先 delta 会落到上一段/无段）；done 由后续轮次收口。"""
+    from app.agent.nodes.deep_reflect import ReflectOutput
+
+    parsed = ReflectOutput.model_validate(
+        {
+            "sufficient": False,
+            "gaps": [{"gap": "缺成本对比", "query": "成本对比", "origin": "web"}],
+        }
+    )
+    chain = _IncludeRawChain([_include_raw(parsed, reasoning="还需要补搜成本")])
+    _, order = _install_thinking(monkeypatch, chain)
+
+    update = await deep_reflect.reflect(_state_with(), _config())
+
+    assert update["gaps"]
+    assert order[0][0] == "stage" and order[0][1:] == ("reflect", "running")
+    assert order[1] == ("thinking", "reflect", "还需要补搜成本")

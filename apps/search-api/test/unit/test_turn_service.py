@@ -37,13 +37,11 @@ from app.agent.tools.registry import SearchChainUnavailable, ToolRegistry
 from app.services import turn_service
 from app.services.event_bus import EventBus
 from app.services.turn_service import (
-    HISTORY_WINDOW_TURNS,
     QUEUE_DEPTH_LIMIT,
     SubmitDecision,
     ThreadScheduler,
     decide_on_submit,
     detect_query_lang,
-    history_statement,
     resolve_chat_model,
 )
 
@@ -445,6 +443,360 @@ async def test_execute_turn_messages_chunks_to_token_and_thinking() -> None:
     assert done.data["finish"] == "completed" and done.data["source_count"] == 0
 
 
+# ---- B23/REQ-070 思考链 stage_key + 阶段段聚合（api.md §7.1/§7.2 v1.52/v1.54）----
+
+
+class _DeepWriterGraph(_FakeGraph):
+    """deep 子图顶层 writer 帧图：messages namespace 单段 `('deep:run',)` + writer 节点。"""
+
+    def astream(self, payload: Any, config: Any = None, stream_mode: Any = None,
+                subgraphs: bool = False) -> Any:
+        self.payloads.append(payload)
+
+        async def gen():
+            try:
+                for stream, chunk in self._steps:
+                    if stream == "messages":
+                        yield (("deep:run",), stream, (chunk[0], {"langgraph_node": "writer"}))
+                    else:
+                        yield ((), stream, chunk)
+            finally:
+                self.closed = True
+
+        gen_stream = gen()
+        self.streams.append(gen_stream)
+        return gen_stream
+
+
+async def test_messages_thinking_delta_carries_write_stage_key_fast() -> None:
+    """v1.52：messages 帧 thinking delta 增 `stage_key`——fast synthesis 映射 `write`
+    （节点→stage_key 映射，不得透传 langgraph_node 原名）；token 帧零该键。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([_message("正文", reasoning="先想一步")])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    thinking = [e for e in published if e.event_type == "thinking"]
+    token = [e for e in published if e.event_type == "token"]
+    assert thinking[0].data == {"delta": "先想一步", "stage_key": "write"}
+    assert "stage_key" not in token[0].data
+    # delta 帧仍不落库
+    persisted_types = [obj.event_type for obj in session.added if isinstance(obj, TurnEvent)]
+    assert persisted_types == ["stage", "done"]
+
+
+async def test_messages_thinking_delta_stage_key_deep_writer() -> None:
+    """deep 子图顶层 writer 帧同映射 `write`（mode 无关——映射表唯一来源）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running", mode="deep")
+    session = _FakeSession(turn=turn)
+    graph = _DeepWriterGraph([_message("", reasoning="深想")])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    thinking = [e for e in published if e.event_type == "thinking"]
+    assert thinking[0].data == {"delta": "深想", "stage_key": "write"}
+
+
+async def test_thinking_segment_aggregate_flushed_before_done() -> None:
+    """v1.52 聚合帧：轮终态收口时按阶段段 flush 一条 `{stage_key, content}`——
+    占 seq、入 turn_events、晚于该段全部 delta、早于 done。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("正文增量", reasoning="先比较"),
+        _message("", reasoning="再定位"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    types = [e.event_type for e in published]
+    # 首个 stage=图前 rewrite；聚合帧在 done 之前、同段全部 delta 之后
+    assert types == ["stage", "stage", "thinking", "token", "thinking", "stage", "thinking", "done"]
+    aggregate = published[-2]
+    assert aggregate.data == {"stage_key": "write", "content": "先比较再定位"}
+    assert "delta" not in aggregate.data
+    assert published[-1].data["finish"] == "completed"
+    # 聚合帧占 seq 且落库（delta 帧不落库）
+    persisted = [obj for obj in session.added if isinstance(obj, TurnEvent)]
+    assert [obj.event_type for obj in persisted] == ["stage", "stage", "stage", "thinking", "done"]
+    thinking_row = next(obj for obj in persisted if obj.event_type == "thinking")
+    assert thinking_row.payload == {"stage_key": "write", "content": "先比较再定位"}
+    assert thinking_row.seq == aggregate.seq
+
+
+async def test_thinking_aggregate_omitted_when_no_reasoning() -> None:
+    """无思考链的阶段段零聚合帧（缓冲空不发——模型不产思考/思考档关的常态轮）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("只有正文"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    assert [e.event_type for e in published] == ["stage", "stage", "token", "stage", "done"]
+    persisted = [obj.event_type for obj in session.added if isinstance(obj, TurnEvent)]
+    assert "thinking" not in persisted
+
+
+async def test_multiple_write_segments_emit_ordered_aggregates() -> None:
+    """**契约外防御形态**（F5/2026-12-05 钉注）：单次运行内同一 stage_key 至多一个
+    思考段——regenerate 的多个 write 段是**独立运行**（段序顺延，api.md §7.2 聚合帧
+    契约钉注）；本用例构造「单运行同 key 两段」仅为防御性覆盖按段序 flush 与
+    `(stage_key, 段序)` 重建逻辑（防御路径单测，不代表图拓扑可产出该形态）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("", reasoning="第一段思考"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("", reasoning="第二段思考"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    aggregates = [
+        e.data
+        for e in await _drain_all(bus, str(turn.id))
+        if e.event_type == "thinking" and "content" in e.data
+    ]
+    assert aggregates == [
+        {"stage_key": "write", "content": "第一段思考"},
+        {"stage_key": "write", "content": "第二段思考"},
+    ]
+    # 聚合帧顺序保持段序（2.5 (stage_key, 段序) 对应面）
+    persisted = [
+        obj.payload
+        for obj in session.added
+        if isinstance(obj, TurnEvent) and obj.event_type == "thinking"
+    ]
+    assert [item["content"] for item in persisted] == ["第一段思考", "第二段思考"]
+
+
+async def test_custom_thinking_signal_translated_and_aggregated() -> None:
+    """v1.54（OQ-49）：节点内 custom `thinking` 信号 → SSE thinking delta（stage_key
+    plan/reflect，一次性全文）+ 进同一阶段段缓冲 → 段 done 收口聚合帧。"""
+    bus = _bus()
+    turn = _TurnRow(status="running", mode="deep")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "plan", "status": "running"}),
+        _custom({"type": "thinking", "delta": "规划思考全文", "stage_key": "plan"}),
+        _custom({"type": "stage", "stage_key": "plan", "status": "done"}),
+        _updates({"answer_md": "报告"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    thinking = [e for e in published if e.event_type == "thinking"]
+    assert thinking[0].data == {"delta": "规划思考全文", "stage_key": "plan"}
+    # 聚合帧恒早于 done、晚于 delta
+    assert published[-2].data == {"stage_key": "plan", "content": "规划思考全文"}
+    assert published[-1].event_type == "done"
+
+
+async def test_custom_thinking_unknown_stage_key_dropped() -> None:
+    """未知 stage_key 的 custom thinking 丢弃 + 告警（值域外不发事件、不入缓冲）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "thinking", "delta": "脏值", "stage_key": "bogus"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    assert [e.event_type for e in published] == ["stage", "done"]
+
+
+async def test_thinking_segment_truncated_at_cap(log_records) -> None:
+    """F1（B23 修复轮）：单阶段段思考链超 64 KiB 字符帽 → 聚合帧 content 截断到帽、
+    带 `truncated: True` 可选键（键可省口径：键仅在截断时出现）；落库 payload 同形态
+    + AgentLog WARNING 留痕（stage_key/帽值，零内容回显）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    cap = turn_service._THINKING_SEGMENT_MAX_CHARS
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("正文", reasoning="x" * (cap + 10)),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    aggregate = next(
+        e for e in published if e.event_type == "thinking" and "content" in e.data
+    )
+    assert aggregate.data["truncated"] is True
+    assert len(aggregate.data["content"]) == cap
+    assert aggregate.data["content"] == "x" * cap
+    persisted = next(
+        obj
+        for obj in session.added
+        if isinstance(obj, TurnEvent) and obj.event_type == "thinking"
+    )
+    assert persisted.payload["truncated"] is True
+    assert len(persisted.payload["content"]) == cap
+    warnings = [
+        r
+        for r in log_records
+        if r["level"].name == "WARNING" and "思考链阶段段超限截断" in str(r["message"])
+    ]
+    assert warnings, "截断发生须落 AgentLog WARNING 留痕"
+    assert all("stage_key=write" in str(r["message"]) for r in warnings)
+    assert all("x" * 32 not in str(r["message"]) for r in warnings)  # 零内容回显
+
+
+async def test_thinking_segment_within_cap_has_no_truncated_key() -> None:
+    """未超帽时聚合帧不携带 `truncated` 键（键可省——不置 null、不写 False）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("正文", reasoning="正常长度思考"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    aggregate = next(
+        e
+        for e in await _drain_all(bus, str(turn.id))
+        if e.event_type == "thinking" and "content" in e.data
+    )
+    assert aggregate.data == {"stage_key": "write", "content": "正常长度思考"}
+
+
+async def test_thinking_reset_signal_discards_retry_attempt_buffer() -> None:
+    """F1（B23 修复轮）：synthesis 重试新尝试开始发 `thinking_reset` 控制信号（不映射
+    SSE 事件）→ TurnRunner 丢弃该段当前缓冲，聚合帧只保留最终成功尝试的 reasoning。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("正文残段", reasoning="失败尝试的思考"),
+        _custom({"type": "thinking_reset", "stage_key": "write"}),
+        _message("正文", reasoning="成功尝试的思考"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    # 控制信号零 SSE 事件面（事件类型仅 stage/thinking(delta)/token/done）
+    assert "thinking_reset" not in [e.event_type for e in published]
+    aggregate = next(
+        e for e in published if e.event_type == "thinking" and "content" in e.data
+    )
+    assert aggregate.data == {"stage_key": "write", "content": "成功尝试的思考"}
+
+
+async def test_thinking_flush_failure_warns_and_done_still_published(
+    monkeypatch: pytest.MonkeyPatch, log_records
+) -> None:
+    """F2（B23 修复轮）：思考链聚合帧 flush 失败属增强层降级——WARN 留痕（stage_key +
+    异常类名、零内容回显）后继续收尾，done 照常发布、轮终态不受影响。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([
+        _custom({"type": "stage", "stage_key": "write", "status": "running"}),
+        _message("正文", reasoning="先比较再定位"),
+        _custom({"type": "stage", "stage_key": "write", "status": "done"}),
+        _updates({"answer_md": "答案"}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+    original = ThreadScheduler._publish_and_persist
+
+    async def _flaky(self: Any, ctx: Any, event_type: str, business: dict[str, Any],
+                     **kw: Any) -> Any:
+        if event_type == "thinking":
+            raise RuntimeError("事件落库失败")
+        return await original(self, ctx, event_type, business, **kw)
+
+    monkeypatch.setattr(ThreadScheduler, "_publish_and_persist", _flaky)
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    assert published[-1].event_type == "done"
+    assert published[-1].data["finish"] == "completed"
+    assert turn.status == "completed"
+    persisted = [obj.event_type for obj in session.added if isinstance(obj, TurnEvent)]
+    assert "thinking" not in persisted  # 聚合帧失败不落库、不阻断 done 落库
+    assert persisted[-1] == "done"
+    warnings = [
+        r
+        for r in log_records
+        if r["level"].name == "WARNING" and "思考链聚合帧发布失败" in str(r["message"])
+    ]
+    assert warnings, "flush 失败须落 AgentLog WARNING 留痕"
+    assert any("stage_key='write'" in str(r["message"]) for r in warnings)
+    assert any("RuntimeError" in str(r["message"]) for r in warnings)
+    assert all("先比较" not in str(r["message"]) for r in warnings)  # 零内容回显
+
+
+async def test_finish_canceled_flushes_closed_segment_aggregates() -> None:
+    """canceled 终态同样 flush 已收口阶段段（done 之前）；未收口段（无 done 帧）
+    无 stages 条目、不产聚合帧（同崩溃轮尾部不可恢复口径）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    scheduler = _scheduler(bus, _FakeSessionFactory(session))
+
+    await scheduler._finish_canceled(
+        str(turn.id),
+        turn.thread_id,
+        reason="user",
+        stages=[{"stage_key": "write", "status": "done"}],
+        thinking_segments=[{"stage_key": "write", "content": "取消前的思考"}],
+    )
+
+    published = await _drain_all(bus, str(turn.id))
+    assert [e.event_type for e in published] == ["thinking", "done"]
+    assert published[0].data == {"stage_key": "write", "content": "取消前的思考"}
+    assert published[1].data["finish"] == "canceled"
+
+
 async def test_stage_absorbs_progress_detail_extra() -> None:
     """stage 合档吸收 §7.2 可选 progress/detail/extra（评审 P2）：此前被丢弃，
     B3 图一发即静默丢失——现在 timing.stages 条目保留三键，extra 经
@@ -704,10 +1056,12 @@ async def test_search_chain_unavailable_short_circuits_500201() -> None:
 async def test_assembly_load_history_failure_fails_turn_closes_channel_nudges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """组装段 _load_history_rows DB 故障（此前位于 try 之外 → 异常外泄、turn 永卡 running：
-    无终态落库、无 SSE 终态、队头不被 nudge）：现须 failed 终态落库 + error 事件
-    （500001）+ close_channel（api.md §7.1 v1.10 零内容例外——error 后直接关闭、
-    无 done）+ thread 队列 nudge；异常不外泄（外泄即本用例在 await 行抛错变红）。"""
+    """组装段历史装配区 DB 故障（批次 2a 后装配面=_load_parent_context 短事务；
+    _load_history_rows 已随 ADR-M3 history 注入下线删除——故障面等价迁移）：
+    此前位于 try 之外 → 异常外泄、turn 永卡 running：无终态落库、无 SSE 终态、
+    队头不被 nudge：现须 failed 终态落库 + error 事件（500001）+ close_channel
+    （api.md §7.1 v1.10 零内容例外——error 后直接关闭、无 done）+ thread 队列
+    nudge；异常不外泄（外泄即本用例在 await 行抛错变红）。"""
     bus = _bus()
     turn = _TurnRow(status="running")
     session = _FakeSession(turn=turn)
@@ -715,10 +1069,10 @@ async def test_assembly_load_history_failure_fails_turn_closes_channel_nudges(
     thread_id = str(turn.thread_id)
     wake = scheduler._thread_events.setdefault(thread_id, asyncio.Event())
 
-    async def boom(thread_id: str, turn_id: str) -> list[dict[str, str]]:
+    async def boom(turn_row: Any) -> dict[str, Any] | None:
         raise RuntimeError("历史装配 DB 故障")
 
-    monkeypatch.setattr(scheduler, "_load_history_rows", boom)
+    monkeypatch.setattr(scheduler, "_load_parent_context", boom)
 
     await scheduler._execute_turn(turn)  # 异常不得外泄为未处理栈
 
@@ -1211,7 +1565,8 @@ async def test_parented_synthesis_fallback_persists_parent_extension_cards() -> 
         turn=turn,  # 行锁取回=本运行轮（非父轮行：父轮行 status=completed 会被终态判据拦下）
         parent=_parent_row(),
         execute_queue=[
-            [(_PARENT_QUERY, _PARENT_REPORT_MD)],  # history 行集（父轮即最近一轮）
+            # 批次 2a ADR-M3：history 行集查询已下线（checkpointer messages 供给），
+            # 装配区仅剩父轮 sources 行集一次 execute（parent_sources_statement）
             list(_PARENT_SOURCE_ROWS),  # 父轮 sources 行集（ref_no 序）
         ],
     )
@@ -1443,9 +1798,11 @@ class _FakeAssetCenter:
 
 
 async def test_execute_turn_injects_full_fast_state_input() -> None:
-    """astream 初始 state 注入 FastState 全量输入（ARCH §4.1）：OQ-11 spec 快照随 state
-    进图 + history（最近 6 轮 {q, a_head≤200}，时间正序）+ query_lang 前置纯代码判定
-    + chat_model_key 复用 resolve_chat_model；images 恒空（M4）。"""
+    """astream 初始 state 注入全量输入（ARCH §4.1 + 批次 2a ADR-M3）：OQ-11 spec
+    快照随 state 进图 + messages（本轮 HumanMessage 入口注入——PII 脱敏后）+
+    per-turn 通道重置面 + query_lang 前置纯代码判定 + chat_model_key 复用
+    resolve_chat_model；images 恒空（M4）；history/history_recall 两键不存在
+    （MQ-2：TurnRunner history 注入下线，短期记忆=checkpointer messages 通道）。"""
     bus = _bus()
     turn = _TurnRow(
         status="running",
@@ -1453,32 +1810,15 @@ async def test_execute_turn_injects_full_fast_state_input() -> None:
         query="今天的天气怎么样？最新消息",
         chat_model_key="qwen",
     )
-    session = _FakeSession(
-        turn=turn,
-        execute_rows=[  # 历史查询返回（created_at desc 形态：新→旧）
-            ("上一问二", "答" * 250),
-            ("上一问一", "更早答案"),
-        ],
-    )
+    session = _FakeSession(turn=turn)
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert set(payload) == {
-        "turn_id",
-        "thread_id",
-        "user_id",
-        "mode",
-        "query",
-        "chat_model_key",
-        "history",
-        "history_recall",  # v1.51：回顾装配第二通道（与 history 同 SQL、骨架形态）
-        "query_lang",
-        "spec",
-        "images",
-    }
+    assert "history" not in payload
+    assert "history_recall" not in payload
     assert payload["turn_id"] == str(turn.id)
     assert payload["thread_id"] == turn.thread_id
     assert payload["user_id"] == turn.user_id
@@ -1487,16 +1827,33 @@ async def test_execute_turn_injects_full_fast_state_input() -> None:
     assert payload["chat_model_key"] == "qwen"  # resolve_chat_model(turn.chat_model_key, mapping)
     assert payload["query_lang"] == "zh"  # CJK 占比 ≥30%（OQ-2，实现层常量不进 Nacos）
     assert payload["images"] == []
-    assert payload["history"] == [  # 时间正序（旧→新）；a_head 截 200
-        {"q": "上一问一", "a_head": "更早答案"},
-        {"q": "上一问二", "a_head": "答" * 200},
-    ]
+    # ADR-M3：本轮入口消息 = [HumanMessage(脱敏后 query)]（fresh 轮恰一条）
+    from langchain_core.messages import HumanMessage as _HM
+
+    messages = payload["messages"]
+    assert isinstance(messages, list) and len(messages) == 1
+    assert isinstance(messages[0], _HM)
+    assert messages[0].content == "今天的天气怎么样？最新消息"  # 无 PII 原样直通
+    # per-turn 通道重置面（checkpointer 挂根图后逐轮覆写回初值——跨轮污染防线）
+    assert payload["correction_round"] == 0
+    assert payload["candidates"] == []
+    assert payload["errors"] == []
+    assert payload["degraded"] is False
+    assert payload["approval_choice"] == ""
+    assert payload["parent_block"] == ""
+    assert payload["parent_sources"] == []
+    assert payload["vision_note"] == ""
     assert payload["spec"] == _SPEC_PAYLOAD  # 轮内快照（dict 化）随 state 进图
+    assert "summary" not in payload  # running summary 零重置（不在注入面）
     # configurable 注入：模型映射快照（rewrite/light 消费，OQ-11 同源）
     config = graph.configs[0]
     assert config["configurable"]["thread_id"] == turn.thread_id
     assert config["configurable"]["turn_id"] == str(turn.id)
     assert config["configurable"]["model_mapping"] == _MAPPING_PAYLOAD
+    # ADR-M3：无 checkpointer provider（单测缺省）→ configurable 零 checkpointer 键、
+    # checkpoint_ns 恒在（批次 0 钉版：必含）
+    assert "checkpointer" not in config["configurable"]
+    assert config["configurable"]["checkpoint_ns"] == ""
     # 观测注入随 LANGFUSE_ 配置形态（有键 → 1 个 handler；无键 → 空表）；
     # M2 批次 1 起轮级 UsageCollector 恒并列注入（usage 方案 A——fast/deep 通用）
     from app.core.config import langfuse_settings as _lf
@@ -1516,45 +1873,168 @@ async def test_execute_turn_injects_full_fast_state_input() -> None:
     assert config["metadata"]["langfuse_tags"] == [f"mode:{turn.mode}"]
 
 
-async def test_execute_turn_assembles_history_recall_skeleton_channel() -> None:
-    """v1.51 装配双通道：`history_recall` = 问题全文 + 答案首段/标题骨架（时间正序），
-    `history` 通道形态零变化（{q, a_head≤200}）——同一 statement 各自成形（ARCH §6.5）。
-
-    断言价值：`history_recall` 键存在≠装配正确——骨架配方（首段保结论 + 标题保「知道
-    丢了什么」+ 每节首句 + 中段细节不搬运）在 TurnRunner 装配层必须如实呈现，否则
-    synthesis recall 变体拿到的是全文或空块（R18 配方锁的装配侧锚点）。
-    """
+async def test_execute_turn_settles_answer_into_checkpointer() -> None:
+    """ADR-M3 终态沉淀：completed 有答案轮经 aupdate_state 把
+    AIMessage(answer_head≤500) 写回 messages 通道（provider 假体捕获调用面）；
+    脱敏管道与历史载体同源；无答案/failed 轮零沉淀。"""
     bus = _bus()
-    turn = _TurnRow(status="running", query="你之前聊了什么？")
-    answer_md = (
-        "先说结论：用 StateGraph 编排。\n\n"
-        "## 架构设计\n\n"
-        "节点即函数，边决定流转顺序。后续中段细节不应搬运。\n"
+    turn = _TurnRow(status="running", query="问一句")
+    session = _FakeSession(turn=turn)
+    updates_frame = _updates(
+        {"write": {"answer_md": "答" * 600, "query_type": "factoid"}}
     )
-    session = _FakeSession(
-        turn=turn,
-        execute_rows=[  # 历史查询返回（created_at desc 形态：新→旧）
-            ("最近一问", answer_md),
-            ("更早一问", "更早答案。"),
-        ],
-    )
-    graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
+    graph = _FakeGraph([updates_frame])
+    settled: list = []
+
+    async def fake_update_state(config: Any, values: Any, as_node: Any = None) -> Any:
+        settled.append((config, values, as_node))
+        return {"configurable": config["configurable"]}
+
+    async def provider() -> Any:
+        return object()  # 假 saver（仅判在/off 面）
+
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+    scheduler._checkpointer_provider = provider
+    monkeypatch_obj = scheduler._graph
+    monkeypatch_obj.aupdate_state = fake_update_state  # type: ignore[assignment]
 
     await scheduler._execute_turn(turn)
 
-    payload = graph.payloads[0]
-    assert [item["q"] for item in payload["history_recall"]] == ["更早一问", "最近一问"]  # 时间正序
-    recent = payload["history_recall"][-1]
-    assert recent["a"].startswith("先说结论：用 StateGraph 编排。")  # 首段（结论先行）
-    assert "## 架构设计" in recent["a"]  # 标题骨架
-    assert "节点即函数，边决定流转顺序。" in recent["a"]  # 每节首句
-    assert "后续中段细节不应搬运" not in recent["a"]  # 中段细节不搬运（骨架语义）
-    # 第一通道形态回归：键名与截断口径零变化（{q, a_head≤200}）
-    assert payload["history"] == [
-        {"q": "更早一问", "a_head": "更早答案。"},
-        {"q": "最近一问", "a_head": answer_md[:200]},
+    assert len(settled) == 1
+    config, values, _as_node = settled[0]
+    assert config["configurable"]["thread_id"] == str(turn.thread_id)
+    assert config["configurable"]["checkpoint_ns"] == ""
+    from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+
+    assert isinstance(config["configurable"][CONFIG_KEY_CHECKPOINTER], object)
+    messages = values["messages"]
+    assert len(messages) == 1
+    from langchain_core.messages import AIMessage as _AM
+
+    assert isinstance(messages[0], _AM)
+    assert len(messages[0].content) == 500  # ADR-M3 沉淀口径 answer_head ≤500
+
+
+async def test_settle_regenerate_replaces_old_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 红测试（评审 2）：regenerate 沉淀=替换语义——定位本轮原 HumanMessage 配对
+    的旧答案（RemoveMessage）+ 新 AIMessage 追加；绝不追加成第三条（否则历史窗
+    配对到被用户否决的旧答案、再生答案成孤儿）。"""
+    from langchain_core.messages import AIMessage as _AM
+    from langchain_core.messages import HumanMessage as _HM
+    from langchain_core.messages import RemoveMessage as _RM
+    from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+
+    from app.services.turn_service import _RunContext
+
+    bus = _bus()
+    scheduler = _scheduler(bus, _FakeSessionFactory(_FakeSession(turn=_TurnRow())), _FakeGraph([]))
+    scheduler._checkpointer_provider = lambda: None
+
+    async def provider() -> Any:
+        return object()
+
+    scheduler._checkpointer_provider = provider
+    existing = [
+        _HM("原问题", id="h-orig"),
+        _AM("被否决的旧答案", id="a-old"),
     ]
+
+    async def fake_aget_state(config: Any) -> Any:
+        import types
+
+        snap = types.SimpleNamespace(values={"messages": list(existing)})
+        return snap
+
+    settled: list = []
+
+    async def fake_update_state(config: Any, values: Any, as_node: Any = None) -> Any:
+        settled.append((config, values))
+        return {"configurable": config["configurable"]}
+
+    scheduler._graph.aget_state = fake_aget_state  # type: ignore[assignment]
+    scheduler._graph.aupdate_state = fake_update_state  # type: ignore[assignment]
+
+    ctx = _RunContext(
+        turn_id="t-reg",
+        thread_id="th-reg",
+        user_id="u",
+        mode="fast",
+        query="原问题",
+        regenerate=True,
+    )
+    await scheduler._settle_thread_answer(
+        ctx, answer_md="再生后的新答案", spec_payload=None
+    )
+
+    assert len(settled) == 1
+    _config, values = settled[0]
+    msgs = values["messages"]
+    assert isinstance(msgs[0], _RM) and msgs[0].id == "a-old"  # 旧答案删除
+    assert isinstance(msgs[1], _AM) and msgs[1].content == "再生后的新答案"  # 新答案落位
+
+
+async def test_settle_regenerate_falls_back_when_no_checkpoint_messages() -> None:
+    """regenerate 读回无 checkpoint 消息（读回失败/线程无 checkpoint）→ 降级为
+    追加语义（不抛、不阻塞终态）——与普通轮同形。"""
+    from langchain_core.messages import AIMessage as _AM
+    from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
+
+    from app.services.turn_service import _RunContext
+
+    bus = _bus()
+    scheduler = _scheduler(bus, _FakeSessionFactory(_FakeSession(turn=_TurnRow())), _FakeGraph([]))
+
+    async def provider() -> Any:
+        return object()
+
+    scheduler._checkpointer_provider = provider
+
+    async def fake_aget_state(config: Any) -> Any:
+        import types
+
+        return types.SimpleNamespace(values={})
+
+    settled: list = []
+
+    async def fake_update_state(config: Any, values: Any, as_node: Any = None) -> Any:
+        settled.append(values)
+
+    scheduler._graph.aget_state = fake_aget_state  # type: ignore[assignment]
+    scheduler._graph.aupdate_state = fake_update_state  # type: ignore[assignment]
+
+    ctx = _RunContext(
+        turn_id="t-reg2", thread_id="th-reg2", user_id="u", mode="fast",
+        query="q", regenerate=True,
+    )
+    await scheduler._settle_thread_answer(
+        ctx, answer_md="再生答案", spec_payload=None
+    )
+    assert len(settled) == 1 and len(settled[0]["messages"]) == 1  # 降级追加
+
+
+async def test_execute_turn_no_settle_without_answer() -> None:
+    """空答案轮零沉淀（旧历史纳入口径「failed/无答案轮不产 a_head」等价）——
+    aupdate_state 不被调用（provider 在 astream 借出路径照常触达，与沉淀无关）；
+    图无 aupdate_state 属性面同样不阻塞主链路（增强层降级 WARN）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running", query="问一句")
+    session = _FakeSession(turn=turn)
+    graph = _FakeGraph([_updates({"write": {"answer_md": ""}})])  # 空答案
+    settled: list = []
+
+    async def fake_update_state(config: Any, values: Any, as_node: Any = None) -> Any:
+        settled.append((config, values))
+
+    async def provider() -> Any:
+        return object()
+
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+    scheduler._checkpointer_provider = provider
+    scheduler._graph.aupdate_state = fake_update_state  # type: ignore[assignment]
+
+    await scheduler._execute_turn(turn)
+
+    assert settled == []  # 空答案 → 沉淀入口短路（aupdate_state 不触达）
 
 
 @pytest.mark.parametrize(
@@ -1665,20 +2145,16 @@ async def test_resolve_captures_spec_snapshot_once_from_asset_center(
     assert center.calls[turn_service._SPEC_DATA_ID] == 1
 
 
-def test_history_statement_filters_and_binds_params() -> None:
-    """历史装配查询口径：状态窗口/回退排除/无答案排除 + 参数绑定（无字符串拼接）+ LIMIT 6。"""
-    stmt = history_statement(str(uuid.uuid4()), str(uuid.uuid4()))
-    compiled = stmt.compile()
-    sql = str(compiled)
-    bound_values = [str(v) for v in compiled.params.values()]
-
-    assert "IS NOT NULL" in sql  # 无答案轮不产 a_head，自然排除
-    assert any("rolled_back" in v for v in bound_values)  # 回退轮排除（内容回退语义）
-    assert "'rolled_back'" not in sql  # 绑定参数承载，无字符串拼接
-    assert any("completed" in v for v in bound_values)
-    assert any("degraded" in v for v in bound_values)
-    assert any("canceled" in v for v in bound_values)
-    assert str(HISTORY_WINDOW_TURNS) in [v for v in bound_values]  # LIMIT 6
+def test_history_statement_removed_adr_m3() -> None:
+    """批次 2a（ADR-M3/MQ-2）：`history_statement` SQL 与 `_HISTORY_STATUSES`/
+    `HISTORY_WINDOW_TURNS`/`HISTORY_ANSWER_HEAD_CHARS` 常量已删——短期记忆改由
+    checkpointer messages 通道管理，TurnRunner 零历史 SQL（模块级存在性锁死）。"""
+    assert not hasattr(turn_service, "history_statement")
+    assert not hasattr(turn_service, "_HISTORY_STATUSES")
+    assert not hasattr(turn_service, "HISTORY_WINDOW_TURNS")
+    assert not hasattr(turn_service, "HISTORY_ANSWER_HEAD_CHARS")
+    # 存留面：parent_sources_statement（REQ-017）不受影响
+    assert hasattr(turn_service, "parent_sources_statement")
 
 
 # ---- M2 批次 1（TurnRunner deep 化五件）----
@@ -1975,60 +2451,39 @@ async def test_emit_context_compact_helper_payload_shape(monkeypatch: pytest.Mon
 # ---- 历史装配单查合一 + deep 轮门控（评审 P2-2）----
 
 
-async def test_assembly_history_rows_loaded_once_for_two_channels() -> None:
-    """双通道共用一次 SQL：`_load_history_rows` 每轮查一次，两通道进程内各自成形。
-
-    修复前 `_load_history` / `_load_history_recall` 各执行一遍逐字相同的 statement
-    （同一窗口/同一纳入口径）——白付一次往返与一次全量 answer_md 传输。
-    """
+async def test_assembly_no_history_sql_turn_runner_side() -> None:
+    """批次 2a（ADR-M3/MQ-2）：TurnRunner history 装配 SQL 下线——常规轮零历史
+    行集查询（execute 假体收不到调用即证）；历史供给完全在图内（checkpointer
+    messages 通道），TurnRunner 只注入本轮 HumanMessage 与父轮块。"""
     bus = _bus()
     turn = _TurnRow(status="running", mode="fast", query="回顾一下")
-    session = _FakeSession(
-        turn=turn,
-        execute_rows=[("上一问二", "答" * 250), ("上一问一", "更早答案")],
-    )
+    session = _FakeSession(turn=turn, execute_rows=[])
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
 
-    calls: list[tuple[str, str]] = []
-    original = scheduler._load_history_rows
-
-    async def _spy(thread_id: str, turn_id: str) -> list[Any]:
-        calls.append((thread_id, turn_id))
-        return await original(thread_id, turn_id)
-
-    scheduler._load_history_rows = _spy  # type: ignore[method-assign]
-
     await scheduler._execute_turn(turn)
 
-    assert len(calls) == 1, f"历史装配应只查一次，实测 {len(calls)} 次"
     payload = graph.payloads[0]
-    # 通道一（rewrite 消费）：{q, a_head≤200}，时间正序
-    assert payload["history"] == [
-        {"q": "上一问一", "a_head": "更早答案"},
-        {"q": "上一问二", "a_head": "答" * 200},
-    ]
-    # 通道二（recall 消费）：{q, a(骨架)}，时间正序
-    assert [item["q"] for item in payload["history_recall"]] == ["上一问一", "上一问二"]
+    assert "history" not in payload
+    assert "history_recall" not in payload
+    assert isinstance(payload["messages"], list) and len(payload["messages"]) == 1
 
 
-async def test_assembly_deep_turn_skips_recall_channel() -> None:
-    """deep 轮不装配 history_recall（DeepState 不消费；total=False 缺键合法）。
-
-    门控意义：骨架解析与 character 预算属纯 CPU 成本，deep 轮白付无收益
-    （deep 上下文由 planner/子代理摘要管理，ARCH §4.2/§6.5）。
-    """
+async def test_assembly_deep_turn_same_messages_injection() -> None:
+    """deep 轮与 fast 轮同一 messages 注入形态（ADR-M3：两图短期记忆机制统一——
+    planner 指代消解经同一 messages 窗口；history/history_recall 键两模式均不存在）。"""
     bus = _bus()
     turn = _TurnRow(status="running", mode="deep", query="深度研究题")
-    session = _FakeSession(turn=turn, execute_rows=[("上一问", "答案")])
+    session = _FakeSession(turn=turn, execute_rows=[])
     graph = _FakeGraph([_updates({"write": {"answer_md": "报告"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert "history" in payload  # 通道一照旧（planner 指代消解）
-    assert "history_recall" not in payload  # 通道二 deep 轮不装配
+    assert "history" not in payload  # 通道一已下线（MQ-2）
+    assert "history_recall" not in payload  # 通道二随通道一下线
+    assert len(payload["messages"]) == 1  # deep 同一入口注入形态
 
 
 # ---- 内容安全拒绝轮收束 + regenerate 复净（B13，api.md §0 v1.23 错误码 403002）----
@@ -2308,44 +2763,22 @@ _HISTORY_PII_ANSWER = "记录显示：手机号 13812345678，邮箱 alice@examp
 _HISTORY_PII_ANSWER_SANITIZED = "记录显示：手机号 [手机号]，邮箱 [邮箱]。"
 
 
-async def test_assembly_sanitizes_pii_in_both_history_channels() -> None:
-    """safety 开 → 两通道的历史 Q 行与答案在装配前脱敏，前轮 PII 原文零出域。
-
-    断言价值：脱敏必须发生在**行集层**（两通道共用同一行集）——只改一个 formatter
-    会留下另一条出域路径；且 Q 与答案两个元素同等处理（答案头/骨架同样进提示词）。
-    """
+async def test_assembly_sanitizes_pii_in_messages_injection() -> None:
+    """批次 2a（ADR-M3）：safety 开 → 本轮入口 HumanMessage 脱敏——PII 原文零进
+    messages 通道（messages 即新的历史载体，前轮 PII 出域缺口修复语义在沉淀入口
+    延续；state["query"] 原文口径不变——2.5 事实源与 Stage A 图内脱敏面分离）。"""
     bus = _bus()
-    turn = _TurnRow(status="running", mode="fast", query="刚才那个号码还能查吗？")
-    session = _FakeSession(
-        turn=turn,
-        execute_rows=[
-            (_HISTORY_PII_QUERY, _HISTORY_PII_ANSWER),
-            ("更早一问", "更早答案。"),
-        ],
-    )
+    turn = _TurnRow(status="running", mode="fast", query=_PII_QUERY)
+    session = _FakeSession(turn=turn)
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph, spec=_SAFETY_ON_SPEC)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    # 通道一（rewrite/planner 消费）：形态与时间正序零变化，仅命中区间被替换
-    assert payload["history"] == [
-        {"q": "更早一问", "a_head": "更早答案。"},
-        {"q": _HISTORY_PII_QUERY_SANITIZED, "a_head": _HISTORY_PII_ANSWER_SANITIZED},
-    ]
-    # 通道二（recall 轮 synthesis 消费）：Q 行与骨架答案同样脱敏
-    recall_latest = payload["history_recall"][-1]
-    assert recall_latest["q"] == _HISTORY_PII_QUERY_SANITIZED
-    assert "[手机号]" in recall_latest["a"]
-    assert "[邮箱]" in recall_latest["a"]
-    # 出域面终检：序列化后的两通道字段零原文号码/邮箱
-    serialized = json.dumps(
-        {"history": payload["history"], "history_recall": payload["history_recall"]},
-        ensure_ascii=False,
-    )
-    assert "13812345678" not in serialized
-    assert "alice@example.com" not in serialized
+    assert payload["query"] == _PII_QUERY  # state["query"] 原文口径不变（Stage A 图内脱敏）
+    assert payload["messages"][0].content == _PII_QUERY_SANITIZED  # messages 通道脱敏
+    assert "13812345678" not in payload["messages"][0].content
 
 
 @pytest.mark.parametrize(
@@ -2357,52 +2790,39 @@ async def test_assembly_sanitizes_pii_in_both_history_channels() -> None:
         ),  # 回退门合法直通（§1 v1.30：单键热更即全链直通）
     ],
 )
-async def test_assembly_keeps_raw_history_when_safety_off(
+async def test_assembly_keeps_raw_query_in_messages_when_safety_off(
     spec: dict[str, Any] | None,
 ) -> None:
-    """kill switch：safety 关（节缺失 / enabled=false）→ history 原样保留。
+    """kill switch：safety 关（节缺失 / enabled=false）→ messages 注入原文直通。
 
-    意义：修复不得做成无条件脱敏——enabled=false 是契约允许的回退门，届时历史
-    必须逐字直通（与当前轮 query 的 fail-open 口径一致）。
+    意义：修复不得做成无条件脱敏——enabled=false 是契约允许的回退门，届时
+    messages 通道必须逐字直通（与当前轮 query 的 fail-open 口径一致）。
     """
     bus = _bus()
-    turn = _TurnRow(status="running", mode="fast", query="刚才那个号码还能查吗？")
-    session = _FakeSession(
-        turn=turn, execute_rows=[(_HISTORY_PII_QUERY, _HISTORY_PII_ANSWER)]
-    )
+    turn = _TurnRow(status="running", mode="fast", query=_PII_QUERY)
+    session = _FakeSession(turn=turn)
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph, spec=spec)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert payload["history"] == [
-        {"q": _HISTORY_PII_QUERY, "a_head": _HISTORY_PII_ANSWER[:200]}
-    ]
-    assert payload["history_recall"][0]["q"] == _HISTORY_PII_QUERY
-    assert "[手机号]" not in json.dumps(payload["history"], ensure_ascii=False)
-    # recall 通道同向对称（评审 P3）：序列化终检手法与 safety-on 用例同款，方向相反
-    # ——kill switch 的语义是原文直通，故断言原文仍在、占位词零出现（两通道一致）。
-    serialized_recall = json.dumps(payload["history_recall"], ensure_ascii=False)
-    assert "13812345678" in serialized_recall
-    assert "alice@example.com" in serialized_recall
-    assert "[手机号]" not in serialized_recall
-    assert "[邮箱]" not in serialized_recall
+    assert payload["messages"][0].content == _PII_QUERY  # 原文直通（回退门语义）
+    assert "[手机号]" not in payload["messages"][0].content
 
 
-async def test_assembly_keeps_history_unchanged_without_pii() -> None:
-    """safety 开但历史无 PII → 内容零改写（sanitize 空命中返回原文）。"""
+async def test_assembly_keeps_query_unchanged_without_pii() -> None:
+    """safety 开但 query 无 PII → 内容零改写（sanitize 空命中返回原文）。"""
     bus = _bus()
     turn = _TurnRow(status="running", mode="fast", query="接着上次说")
-    session = _FakeSession(turn=turn, execute_rows=[("上一问", "普通答案。")])
+    session = _FakeSession(turn=turn)
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph, spec=_SAFETY_ON_SPEC)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert payload["history"] == [{"q": "上一问", "a_head": "普通答案。"}]
-    assert payload["history_recall"] == [{"q": "上一问", "a": "普通答案。"}]
+    assert payload["messages"][0].content == "接着上次说"
 
 
 def test_sanitize_history_rows_sanitizes_query_and_answer_elements() -> None:
@@ -2469,19 +2889,19 @@ def _parented_turn() -> Any:
 
 
 async def test_parented_turn_injects_parent_context_into_history_channels() -> None:
-    """父轮上下文消费面：parented fast 轮 initial_state 装配三面。
+    """父轮上下文消费面：parented fast 轮 initial_state 装配三面（批次 2a ADR-M3 后
+    载体=独立键 parent_block——原 history_recall 末行搭车通道随 history 下线删除）。
 
-    断言价值：① state 注入 parent_turn_id + parent_sources（仅 parented 轮）；② 父轮块
-    作为**附加条目**进通道一 {{history}}（a_head≤200 既有口径）；③ 通道二 history_recall
-    末行=父轮块**原样**（不二次骨架化——块自带摘要形态+URL 表，超 200 字头的摘要块形态
-    +URL 表供 [n] 引用，api.md §2.4 v1.28）。
+    断言价值：① state 注入 parent_turn_id + parent_sources + parent_block（仅 parented
+    轮非空）；② parent_block=父轮摘要块+URL 表**原样**（不二次骨架化——块自带摘要
+    形态+URL 表供 [n] 引用，api.md §2.4 v1.28；装配仍归 TurnRunner——非 history
+    通道，契约依据 MainState.parent_block 注）；③ history/history_recall 两键不存在。
     """
     bus = _bus()
     turn = _parented_turn()
     session = _QueuedFakeSession(
         turn=_parent_row(),
         execute_queue=[
-            [(_PARENT_QUERY, _PARENT_REPORT_MD)],  # history 行集（父轮即最近一轮：窗口内自然行）
             list(_PARENT_SOURCE_ROWS),  # 父轮 sources 行集（ref_no 序）
         ],
     )
@@ -2491,6 +2911,8 @@ async def test_parented_turn_injects_parent_context_into_history_channels() -> N
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
+    assert "history" not in payload
+    assert "history_recall" not in payload
     assert payload["parent_turn_id"] == _PARENT_ID
     assert payload["parent_sources"] == [
         {
@@ -2508,27 +2930,16 @@ async def test_parented_turn_injects_parent_context_into_history_channels() -> N
             "score": 0.87,
         },
     ]
-    # 通道一：窗口自然行形态零变化 + 父轮块附加条目（同 q 双条目=附加条目语义）
-    assert payload["history"][0] == {
-        "q": _PARENT_QUERY,
-        "a_head": _PARENT_REPORT_MD[:200],
-    }
-    block_entry = payload["history"][-1]
-    assert block_entry["q"] == _PARENT_QUERY
-    assert block_entry["a_head"].startswith("（上一轮深度报告")  # 块头标注（身份框定）
-    assert "先说结论：RAG 检索用混合方案。" in block_entry["a_head"]  # 摘要块=骨架形态
-    # 通道二：窗口行仍走骨架配方（中段细节不搬运）+ 父轮块原样进末行
-    assert "此处中段细节不应搬运进摘要" not in payload["history_recall"][0]["a"]
-    parent_block = payload["history_recall"][-1]  # 父轮块行（已脱敏，原样进通道二）
-    assert parent_block["q"] == _PARENT_QUERY
-    assert "先说结论：RAG 检索用混合方案。" in parent_block["a"]  # 首段（结论先行）
-    assert "## 评测结论" in parent_block["a"]  # 标题骨架在场
-    assert "召回率提升 18%。" in parent_block["a"]  # 每节首句
-    assert "此处中段细节不应搬运进摘要" not in parent_block["a"]  # 中段细节不搬运
+    parent_block = payload["parent_block"]
+    assert parent_block.startswith("（上一轮深度报告")  # 块头标注（身份框定）
+    assert "先说结论：RAG 检索用混合方案。" in parent_block  # 摘要块=骨架形态
+    assert "## 评测结论" in parent_block  # 标题骨架在场
+    assert "召回率提升 18%。" in parent_block  # 每节首句
+    assert "此处中段细节不应搬运进摘要" not in parent_block  # 中段细节不搬运
     # URL 表仅列 URL 供核对（v1.70 修复后不呈现任何父轮编号锚点形态）
-    assert "https://docs.example.com/hybrid" in parent_block["a"]
-    assert "混合检索综述" in parent_block["a"]
-    assert not re.search(r"[\[［]\s*\d{1,3}\s*[\]］]", parent_block["a"])
+    assert "https://docs.example.com/hybrid" in parent_block
+    assert "混合检索综述" in parent_block
+    assert not re.search(r"[\[［]\s*\d{1,3}\s*[\]］]", parent_block)
 
 
 # ---- REQ-017 父轮块「去引用锚点形态」修复（ARCH §6.5 v1.70 / api.md §2.4 v1.28）----
@@ -2561,7 +2972,6 @@ async def test_parent_block_strips_parent_citation_anchors_and_guides_to_turn_nu
     session = _QueuedFakeSession(
         turn=_parent_row(answer_md=_PARENT_CITED_REPORT_MD),
         execute_queue=[
-            [(_PARENT_QUERY, _PARENT_CITED_REPORT_MD)],
             list(_PARENT_SOURCE_ROWS),
         ],
     )
@@ -2570,7 +2980,7 @@ async def test_parent_block_strips_parent_citation_anchors_and_guides_to_turn_nu
 
     await scheduler._execute_turn(turn)
 
-    block = graph.payloads[0]["history_recall"][-1]["a"]
+    block = graph.payloads[0]["parent_block"]
     # ① 父轮 ref_no 锚点一律不呈现（正文数字不受影响）
     assert not re.search(r"[\[［]\s*\d{1,3}\s*[\]］]", block)
     assert "18%" in block  # 非引用数字保留
@@ -2702,7 +3112,7 @@ async def test_parent_block_passes_through_history_pipeline_unchanged() -> None:
     """父轮块经 _sanitize_history_rows 管道原样透传（safety 关=直通，v1.70 装配面语义）。
 
     断言价值：修复只改装配（`_load_parent_context` 产出的块形态），不得在管道里二次骨架化/
-    二次改写——通道二末行与装配函数直产块逐字相等。
+    二次改写——parent_block 注入值与装配函数直产块逐字相等。
     """
     bus = _bus()
     turn = _parented_turn()
@@ -2710,14 +3120,13 @@ async def test_parent_block_passes_through_history_pipeline_unchanged() -> None:
     session = _QueuedFakeSession(
         turn=parent,
         execute_queue=[
-            [(_PARENT_QUERY, _PARENT_CITED_REPORT_MD)],
             list(_PARENT_SOURCE_ROWS),
         ],
     )
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
     await scheduler._execute_turn(turn)
-    piped = graph.payloads[0]["history_recall"][-1]["a"]
+    piped = graph.payloads[0]["parent_block"]
 
     direct_scheduler = _scheduler(
         _bus(),
@@ -2739,43 +3148,44 @@ async def test_parent_block_summary_budget_unchanged_and_no_table_without_source
     # 形态一：有父轮来源 → 块 = 块头 + 摘要（≤预算）+ 指引与表
     session = _QueuedFakeSession(
         turn=_parent_row(answer_md=long_answer),
-        execute_queue=[[(_PARENT_QUERY, long_answer)], list(_PARENT_SOURCE_ROWS)],
+        execute_queue=[list(_PARENT_SOURCE_ROWS)],
     )
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
     await scheduler._execute_turn(turn)
-    block_with_table = graph.payloads[0]["history_recall"][-1]["a"]
+    block_with_table = graph.payloads[0]["parent_block"]
     assert len(block_with_table) < turn_service.PARENT_CONTEXT_SUMMARY_CHARS + 400
 
     # 形态二：父轮零来源 → 仅摘要块（无表无指引句）
     session = _QueuedFakeSession(
         turn=_parent_row(answer_md=long_answer),
-        execute_queue=[[(_PARENT_QUERY, long_answer)], []],
+        execute_queue=[[]],
     )
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
     await scheduler._execute_turn(turn)
-    block_no_table = graph.payloads[0]["history_recall"][-1]["a"]
+    block_no_table = graph.payloads[0]["parent_block"]
     assert block_no_table.startswith("（上一轮深度报告")
     assert "父轮来源已并入本轮来源列表" not in block_no_table
     assert len(block_no_table) <= turn_service.PARENT_CONTEXT_SUMMARY_CHARS + 60
 
 
 async def test_non_parented_turn_state_has_zero_parent_keys() -> None:
-    """无父轮轮零波及：parent 两键不出现，既有键集与值形态零变化。"""
+    """无父轮轮零波及：parent 三键=重置中性值（批次 2a 逐轮重置面），历史键不存在。"""
     bus = _bus()
     turn = _TurnRow(status="running", mode="fast", query="普通追问")
-    session = _FakeSession(turn=turn, execute_rows=[("上一问", "上一答。")])
+    session = _FakeSession(turn=turn)
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
 
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert "parent_turn_id" not in payload
-    assert "parent_sources" not in payload
-    assert payload["history"] == [{"q": "上一问", "a_head": "上一答。"}]
-    assert payload["history_recall"] == [{"q": "上一问", "a": "上一答。"}]
+    assert payload["parent_turn_id"] == ""  # 逐轮重置中性值
+    assert payload["parent_sources"] == []
+    assert payload["parent_block"] == ""
+    assert "history" not in payload
+    assert "history_recall" not in payload
 
 
 @pytest.mark.parametrize(
@@ -2790,13 +3200,13 @@ async def test_non_parented_turn_state_has_zero_parent_keys() -> None:
 async def test_parent_context_unavailable_falls_back_cleanly(
     parent_kwargs: dict[str, Any], reason: str
 ) -> None:
-    """父轮上下文不可得（父轮行缺失/非终态/空答案）→ 零注入零波及，轮照常启动。"""
+    """父轮上下文不可得（父轮行缺失/非终态/空答案）→ 重置中性值零波及，轮照常启动。"""
     bus = _bus()
     turn = _parented_turn()
     parent = None if reason == "parent_missing" else _parent_row(**parent_kwargs)
     session = _QueuedFakeSession(
         turn=parent,
-        execute_queue=[[("上一问", "上一答。")], []],
+        execute_queue=[[]],
     )
     graph = _FakeGraph([_updates({"write": {"answer_md": "答案"}})])
     scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
@@ -2804,26 +3214,25 @@ async def test_parent_context_unavailable_falls_back_cleanly(
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    assert "parent_turn_id" not in payload
-    assert "parent_sources" not in payload
-    assert payload["history"] == [{"q": "上一问", "a_head": "上一答。"}]
-    assert payload["history_recall"] == [{"q": "上一问", "a": "上一答。"}]
+    assert payload["parent_turn_id"] == ""
+    assert payload["parent_sources"] == []
+    assert payload["parent_block"] == ""
+    assert "history" not in payload
+    assert "history_recall" not in payload
 
 
 async def test_parented_turn_block_sanitized_through_history_pipeline() -> None:
-    """父轮块经 history 既有脱敏管道（api.md §2.4 v1.28）：safety 开 → 父轮 q/块 PII 占位化。
+    """父轮块经既有脱敏管道（api.md §2.4 v1.28）：safety 开 → parent_block PII 占位化。
 
-    断言价值：父轮块并入行集必须发生在 sanitize **之前**（与线程历史行同一管道）——
-    父轮报告/查询里的 PII 不得经 {{history}}/{{history_block}} 出域 LLM。
+    断言价值：父轮块脱敏发生在注入**之前**（与历史载体同一管道）——父轮报告/查询里的
+    PII 不得经 {{history_block}}（messages 通道父轮块）出域 LLM。
     """
     bus = _bus()
     turn = _parented_turn()
     parent = _parent_row(answer_md="报告结论：手机号 13812345678 的查询记录已归档。")
-    parent.query = "我的手机号 13812345678 能查到什么？"  # 父轮 query 自带 PII（块条目 q 面）
     session = _QueuedFakeSession(
         turn=parent,
         execute_queue=[
-            [("更早一问", "更早答案。")],  # 窗口行零 PII（隔离父轮侧断言面）
             [(1, "存证页", "https://docs.example.com/e", "alice@example.com 索引", "web", 0.9)],
         ],
     )
@@ -2833,17 +3242,10 @@ async def test_parented_turn_block_sanitized_through_history_pipeline() -> None:
     await scheduler._execute_turn(turn)
 
     payload = graph.payloads[0]
-    # 通道一附加条目（末行）：q=父轮 query 脱敏、块=父轮答案脱敏
-    assert payload["history"][-1]["q"] == "我的手机号 [手机号] 能查到什么？"
-    assert "[手机号]" in payload["history"][-1]["a_head"]
-    # 通道二末行（原样块）：同样脱敏
-    assert payload["history_recall"][-1]["q"] == "我的手机号 [手机号] 能查到什么？"
-    assert "[手机号]" in payload["history_recall"][-1]["a"]
-    # 出域面终检：两通道序列化后零原文号码/邮箱（URL 表 title/snippet 同管道覆盖）
-    serialized = json.dumps(
-        {"history": payload["history"], "history_recall": payload["history_recall"]},
-        ensure_ascii=False,
-    )
+    block = payload["parent_block"]
+    assert "[手机号]" in block  # 块内父轮答案 PII 占位化
+    # 出域面终检：parent_block 序列化后零原文号码/邮箱（URL 表 snippet 同管道覆盖）
+    serialized = json.dumps(payload["parent_block"], ensure_ascii=False)
     assert "13812345678" not in serialized
     assert "alice@example.com" not in serialized
 
@@ -3213,3 +3615,97 @@ async def test_vision_prestep_cancel_deducts_awaiting_ms(monkeypatch) -> None:
     assert captured["reason"] == "user"
     # 缺席=0 缺省 → 阶段 1 awaiting 等待段混入 canceled duration_ms（api.md §2.5 违约）
     assert captured["duration_offset_ms"] == 120000
+
+
+# ---- §2.5 stages[].thinking 重建 + label 缺则省略（B23 v1.52/v1.54）----
+
+
+def _detail_session_with_thinking(
+    turn: Any, thinking_rows: list[Any]
+) -> _DetailSession:
+    """按 get_turn_detail 查询序出列：turn → sources → images → done → feedback →
+    approval → turn_images → thinking 聚合行。"""
+    return _DetailSession([[turn], [], [], [], [], [], [], thinking_rows])
+
+
+def _event_row(payload: dict[str, Any], seq: int) -> Any:
+    """turn_events 行假体（只需 payload/seq——重建面读取字段）。"""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(payload=payload, seq=seq)
+
+
+def _thinking_row(stage_key: str, content: str, seq: int) -> Any:
+    return _event_row({"stage_key": stage_key, "content": content}, seq)
+
+
+async def test_get_turn_detail_rebuilds_stage_thinking_by_segment_order() -> None:
+    """stages[].thinking 自 thinking 聚合行按 (stage_key, 段序) 重建（v1.54 泛化）：
+    同 key 第 N 个段 ↔ 第 N 条同 key 聚合行；无思考链段省略键（不置 null）。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([
+        {"stage_key": "plan", "status": "done", "label": "规划", "duration_ms": 10},
+        {"stage_key": "write", "status": "done", "duration_ms": 20},
+        {"stage_key": "write", "status": "done", "duration_ms": 30},
+    ])
+    session = _detail_session_with_thinking(
+        turn,
+        [
+            _thinking_row("plan", "规划思考", 10),
+            _thinking_row("write", "第一段写作思考", 11),
+            _thinking_row("write", "第二段写作思考", 12),
+        ],
+    )
+
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    plan, write1, write2 = detail.stages
+    assert plan.thinking == "规划思考"
+    assert write1.thinking == "第一段写作思考"
+    assert write2.thinking == "第二段写作思考"
+    payload = detail.model_dump(mode="json")
+    assert payload["stages"][0]["thinking"] == "规划思考"
+
+
+async def test_get_turn_detail_omits_thinking_for_stages_without_segment() -> None:
+    """无思考链的阶段段省略 thinking 键；聚合行多于/少于段时按序对应、余量忽略。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([
+        {"stage_key": "search", "status": "done", "duration_ms": 5},
+        {"stage_key": "write", "status": "done", "duration_ms": 20},
+    ])
+    # 只有 write 一条聚合行（search 无思考链）；另一条脏键（缺 content）应被忽略
+    session = _detail_session_with_thinking(
+        turn,
+        [
+            _event_row({"stage_key": "write", "content": "写作思考"}, 9),
+            _event_row({"stage_key": "write", "delta": "脏 delta"}, 10),
+        ],
+    )
+
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    payload = detail.model_dump(mode="json")
+    assert "thinking" not in payload["stages"][0]  # search 段
+    assert payload["stages"][1]["thinking"] == "写作思考"
+
+
+async def test_get_turn_detail_omits_label_key_when_absent() -> None:
+    """v1.52 钉正（bug 根因面）：缺 label 的阶段段**省略键**（不写空串、不置 null）——
+    此前 `label=str(entry.get("label") or "")` 恒产空串，绕过前端 `?? stage_key` 兜底。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([
+        {"stage_key": "plan", "status": "done", "duration_ms": 10},  # 无 label
+        {"stage_key": "write", "status": "done", "label": "综合中", "duration_ms": 20},
+    ])
+    session = _detail_session_with_thinking(turn, [])
+
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    payload = detail.model_dump(mode="json")
+    assert "label" not in payload["stages"][0]
+    assert payload["stages"][1]["label"] == "综合中"
+    assert detail.stages[0].label is None

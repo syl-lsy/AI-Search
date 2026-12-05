@@ -98,9 +98,34 @@ describe('renderAnswerMarkdown（answer 通道）', () => {
     expect((html.match(/rel="noopener noreferrer"/g) ?? []).length).toBe(2)
   })
 
-  it('thinking 通道同样补 rel（同净化底线共用 hook）', () => {
-    const { html } = renderPlainMarkdown('[链接](https://example.com)')
-    expect(html).toContain('rel="noopener noreferrer"')
+  it('F3 收窄：thinking 通道链接剥壳保文案（a 不在思考链白名单——钓鱼外链面摘除；正文通道不受影响）', () => {
+    const { html } = renderPlainMarkdown('模型引用了 [点此查看](https://evil.example) 一段内容')
+    expect(html).not.toContain('<a ')
+    expect(html).not.toContain('href')
+    expect(html).toContain('点此查看') // 链接文案保留为纯文本（DOMPurify unwrap 保子节点）
+    // 正文通道不动（对照）：a 仍可渲染
+    expect(renderAnswerMarkdown('[正常链接](https://example.com)').html).toContain('<a ')
+  })
+
+  it('F3 收窄：thinking 通道不产 img（外链图片 = IP 追踪面；正文通道 img 保留不变）', () => {
+    const { html } = renderPlainMarkdown('网页里有 ![](https://evil.example/x.png) 一张图')
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain('https://evil.example')
+    // 正文通道不动（对照）：img 仍可渲染
+    expect(renderAnswerMarkdown('![](https://example.com/ok.png)').html).toContain('<img')
+  })
+
+  it('F3：javascript: 协议载荷在思考链通道中和（无 a 无 href；markdown-it validateLink 拒后落转义文本）', () => {
+    const { html } = renderPlainMarkdown('[x](javascript:alert(1))')
+    expect(html).not.toContain('<a')
+    expect(html).not.toContain('href=')
+    expect(html).not.toContain('<script')
+  })
+
+  it('F3：onerror 载荷在思考链通道中和（html:false 转义 + 白名单收窄双层防线）', () => {
+    const { html } = renderPlainMarkdown('<img src=x onerror=alert(1)>')
+    expect(html).not.toContain('<img')
+    expect(html).toContain('&lt;img') // 原始 HTML 被转义为纯文本（第一道防线 html:false）
   })
 
   it('ALLOWED_TAGS 显式收敛：文本级标签白名单（markdown 输出无 svg/mathml 需求，剥除）', () => {

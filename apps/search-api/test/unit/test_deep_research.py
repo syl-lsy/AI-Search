@@ -335,18 +335,46 @@ async def test_subagent_visible_face_is_contract_tools_plus_readonly_fs() -> Non
 
 async def test_subagent_spec_carries_readonly_fs_middleware_and_response_format() -> None:
     """SubAgent spec 携带只读 FS 中间件（read_file 必含）与 response_format=SummarySchema；
-    read_min/read_max 引导提示（ARCH §4.2）进系统提示词。"""
+    read_min/read_max 引导提示（ARCH §4.2）进系统提示词；批次 2a OQ-45：占位符化中间件
+    尾插（缺省 spec 无 compact.tool_placeholder 节 → 契约缺省 enabled=true）。"""
     spec = deep_research.subagent_spec(
         "课题A", index=0, model=_ScriptedModel(messages=iter([AIMessage(content="ok")])), deps=_make_deps()
     )
     middleware = spec["middleware"]
-    assert len(middleware) == 1
+    assert len(middleware) == 2
     assert middleware[0].name == "FilesystemMiddleware"
     fs_tools = {t.name for t in middleware[0].tools}
     assert fs_tools == {"ls", "read_file", "glob", "grep"}  # 只读白名单（read_file 必含）
+    from app.agent.tool_placeholder import ToolResultPlaceholderMiddleware
+
+    assert isinstance(middleware[1], ToolResultPlaceholderMiddleware)  # OQ-45 尾插
     assert spec["response_format"] is SummarySchema
     assert "课题A" in spec["system_prompt"]
     assert "2" in spec["system_prompt"] and "5" in spec["system_prompt"]  # read_min/read_max
+
+
+def test_subagent_spec_placeholder_disabled_when_spec_off() -> None:
+    """OQ-45 热更回落：spec.deep.compact.tool_placeholder.enabled=false → 中间件不装配
+    （middleware 面回到只读 FS 单件——逐字节现状）。"""
+    base = _spec()
+    deps = _make_deps(
+        spec={
+            **base,
+            "deep": {
+                **(base.get("deep") or {}),
+                "compact": {
+                    **((base.get("deep") or {}).get("compact") or {}),
+                    "tool_placeholder": {"enabled": False, "keep_recent": 4},
+                },
+            },
+        }
+    )
+    spec = deep_research.subagent_spec(
+        "课题A", index=0, model=_ScriptedModel(messages=iter([AIMessage(content="ok")])), deps=deps
+    )
+    middleware = spec["middleware"]
+    assert len(middleware) == 1
+    assert middleware[0].name == "FilesystemMiddleware"
 
 
 def test_subagent_prompt_carries_hard_read_quota_guidance() -> None:
