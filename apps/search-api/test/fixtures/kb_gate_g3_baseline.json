@@ -1,0 +1,267 @@
+{
+  "deep_enforce_no_hit": {
+    "errors": [
+      {
+        "code": "hitl_no_hit",
+        "detail": {
+          "subqueries": [
+            {
+              "query_index": 0,
+              "top_k_count": 0
+            },
+            {
+              "query_index": 1,
+              "top_k_count": 0
+            }
+          ]
+        }
+      }
+    ],
+    "kb_gate_action": "web_only",
+    "kb_gate_audit": {
+      "form": "audit",
+      "gate": "triggered",
+      "gate_ms": 0,
+      "mode": "deep",
+      "noise_floor": {
+        "enabled": false,
+        "rerank_top1_min": 0.0,
+        "vector_sim_min": 0.0
+      },
+      "query_type": "multi_facet",
+      "schema_version": 1,
+      "subqueries": [
+        {
+          "query_index": 0,
+          "top_k_count": 0
+        },
+        {
+          "query_index": 1,
+          "top_k_count": 0
+        }
+      ],
+      "verdict": "no_hit"
+    },
+    "kb_gate_ms": 0,
+    "kb_gate_payload": null,
+    "kb_gate_previews": [],
+    "kb_gate_subqueries": [
+      {
+        "query_index": 0,
+        "top_k_count": 0
+      },
+      {
+        "query_index": 1,
+        "top_k_count": 0
+      }
+    ],
+    "kb_gate_verdict": "no_hit"
+  },
+  "fast_enforce_has_hit": {
+    "kb_gate_action": "await",
+    "kb_gate_audit": {
+      "form": "audit",
+      "gate": "triggered",
+      "gate_ms": 0,
+      "mode": "fast",
+      "noise_floor": {
+        "enabled": false,
+        "rerank_top1_min": 0.0,
+        "vector_sim_min": 0.0
+      },
+      "query_type": "factoid",
+      "schema_version": 1,
+      "subqueries": [
+        {
+          "query_index": 0,
+          "top1_score": 0.633,
+          "top1_vector_sim": 0.49,
+          "top_k_count": 1
+        },
+        {
+          "query_index": 1,
+          "top_k_count": 0
+        }
+      ],
+      "verdict": "has_hit"
+    },
+    "kb_gate_ms": 0,
+    "kb_gate_payload": {
+      "kb_candidates": [
+        {
+          "channel": "bm25",
+          "channel_rank": 1,
+          "chunk_id": "geo",
+          "content": "内容",
+          "heading_path": [
+            "文档geo",
+            "Redis GEO 面试题"
+          ],
+          "kb_doc_id": "dgeo",
+          "node_id": null,
+          "origin": "kb",
+          "score": 0.016393442622950817,
+          "search_query_index": 0,
+          "snippet": "内容",
+          "title": "Redis GEO 面试题"
+        }
+      ],
+      "query_lang": "zh",
+      "query_type": "factoid",
+      "rewritten_queries": [
+        "AI-Geo 是什么",
+        "AI-Geo 的定义"
+      ],
+      "schema_version": 1,
+      "time_range": null
+    },
+    "kb_gate_previews": [
+      {
+        "chunk_id": "geo",
+        "excerpt": "内容",
+        "heading_path": [
+          "文档geo",
+          "Redis GEO 面试题"
+        ],
+        "kb_doc_id": "dgeo",
+        "query_index": 0,
+        "title": "Redis GEO 面试题"
+      }
+    ],
+    "kb_gate_subqueries": [
+      {
+        "query_index": 0,
+        "top1_score": 0.633,
+        "top1_vector_sim": 0.49,
+        "top_k_count": 1
+      },
+      {
+        "query_index": 1,
+        "top_k_count": 0
+      }
+    ],
+    "kb_gate_verdict": "has_hit"
+  },
+  "fast_enforce_no_hit": {
+    "errors": [
+      {
+        "code": "hitl_no_hit",
+        "detail": {
+          "subqueries": [
+            {
+              "query_index": 0,
+              "top_k_count": 0
+            }
+          ]
+        }
+      }
+    ],
+    "kb_gate_action": "web_only",
+    "kb_gate_audit": {
+      "form": "audit",
+      "gate": "triggered",
+      "gate_ms": 0,
+      "mode": "fast",
+      "noise_floor": {
+        "enabled": false,
+        "rerank_top1_min": 0.0,
+        "vector_sim_min": 0.0
+      },
+      "query_type": "factoid",
+      "schema_version": 1,
+      "subqueries": [
+        {
+          "query_index": 0,
+          "top_k_count": 0
+        }
+      ],
+      "verdict": "no_hit"
+    },
+    "kb_gate_ms": 0,
+    "kb_gate_payload": null,
+    "kb_gate_previews": [],
+    "kb_gate_subqueries": [
+      {
+        "query_index": 0,
+        "top_k_count": 0
+      }
+    ],
+    "kb_gate_verdict": "no_hit"
+  },
+  "fast_shadow_has_hit": {
+    "kb_gate_action": "hybrid",
+    "kb_gate_audit": {
+      "form": "audit",
+      "gate": "shadow",
+      "gate_ms": 0,
+      "mode": "fast",
+      "noise_floor": {
+        "enabled": false,
+        "rerank_top1_min": 0.0,
+        "vector_sim_min": 0.0
+      },
+      "query_type": "factoid",
+      "schema_version": 1,
+      "subqueries": [
+        {
+          "query_index": 0,
+          "top1_score": 0.7,
+          "top1_vector_sim": 0.66,
+          "top_k_count": 1
+        }
+      ],
+      "verdict": "has_hit"
+    },
+    "kb_gate_ms": 0,
+    "kb_gate_payload": {
+      "kb_candidates": [
+        {
+          "channel": "bm25",
+          "channel_rank": 1,
+          "chunk_id": "x",
+          "content": "内容",
+          "heading_path": [
+            "文档x",
+            "命中X"
+          ],
+          "kb_doc_id": "dx",
+          "node_id": null,
+          "origin": "kb",
+          "score": 0.016393442622950817,
+          "search_query_index": 0,
+          "snippet": "内容",
+          "title": "命中X"
+        }
+      ],
+      "query_lang": "zh",
+      "query_type": "factoid",
+      "rewritten_queries": [
+        "问题一"
+      ],
+      "schema_version": 1,
+      "time_range": null
+    },
+    "kb_gate_previews": [
+      {
+        "chunk_id": "x",
+        "excerpt": "内容",
+        "heading_path": [
+          "文档x",
+          "命中X"
+        ],
+        "kb_doc_id": "dx",
+        "query_index": 0,
+        "title": "命中X"
+      }
+    ],
+    "kb_gate_subqueries": [
+      {
+        "query_index": 0,
+        "top1_score": 0.7,
+        "top1_vector_sim": 0.66,
+        "top_k_count": 1
+      }
+    ],
+    "kb_gate_verdict": "has_hit"
+  }
+}

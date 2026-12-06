@@ -1249,6 +1249,10 @@ class _RunContext:
     memory_saved: int = 0
     memory_pii_rejected: bool = False
     memory_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    # REQ-071：rerank 分内部信号暂存（fuse_rerank emit_rerank_scores → 紧随的 sources
+    # 批次消费后清空）——分值与 batch 条目 index 对位，仅落库 sources.rerank_score
+    # （sources 事件 payload 零字段变更）。
+    pending_rerank_scores: list[Any] | None = None
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -1258,6 +1262,17 @@ class _RunContext:
 #: 与 Python len(str) 同口径。
 _SOURCE_TYPE_MAX_LEN = 8
 _SOURCE_TITLE_MAX_LEN = 512
+
+
+def _decimal_or_none(value: Any) -> Decimal | None:
+    """数值 → Decimal（numeric 列）；None/布尔/非数值 → None（无分不伪造）。
+
+    REQ-071：sources.rerank_score 落库面（data-model §1.5 v1.32——rerank 未跑/失败
+    兜底/单条无分=null）；score 列既有转换口径不变。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return Decimal(str(value))
 
 
 def _clamp_source_item(item: Mapping[str, Any], *, face: str) -> dict[str, Any]:
@@ -3288,6 +3303,9 @@ class ThreadScheduler:
                         url=card.get("url"),
                         snippet=card.get("snippet"),
                         score=Decimal(str(score)) if score is not None else None,
+                        # REQ-071：rerank 分无条件写（PRD A57 GWT#6——不受
+                        # supply_floor.enabled 门控；无分/未跑=null）
+                        rerank_score=_decimal_or_none(card.get("rerank_score")),
                         # B19 KB 来源回链（供给面补行同口径——引用供给编号恒等）
                         kb_doc_id=card.get("kb_doc_id"),
                         kb_chunk_ids=(
@@ -3312,6 +3330,7 @@ class ThreadScheduler:
         business: dict[str, Any],
         *,
         sources_batch: list[dict[str, Any]] | None = None,
+        rerank_scores: list[Any] | None = None,
     ) -> SseEvent:
         """发布（EventBus 盖章线程级 seq）→ 同 seq 落 turn_events（同一短事务）。
 
@@ -3321,6 +3340,11 @@ class ThreadScheduler:
         先建行定 id、以行 id 回写事件 batch 后再发布——§7.2 sources 事件 /
         turn_events payload / §2.5 sources[] 三面同 id 可对账（评审 P2）；
         回写为拷贝重写，不改图侧入参 dict。
+
+        `rerank_scores`（REQ-071）：fuse_rerank 内部信号分值与 batch 条目 index 对位
+        ——仅写 sources.rerank_score 列，**不进事件 payload**（api.md v1.53 零字段变更）；
+        无分/未跑/对位缺失=None。**长度不齐=对位失配证据 → 整批全 null**（错位分值
+        比无分更危险——不猜测对位，P1-2 修复轮）。
         """
         source_rows: list[Source] = []
         if sources_batch:
@@ -3329,8 +3353,16 @@ class ThreadScheduler:
             clamped_batch = [
                 _clamp_source_item(item, face="sources_event") for item in sources_batch
             ]
-            for item in clamped_batch:
+            aligned_scores = (
+                rerank_scores
+                if isinstance(rerank_scores, list) and len(rerank_scores) == len(clamped_batch)
+                else None
+            )
+            for index, item in enumerate(clamped_batch):
                 score = item.get("score")
+                # REQ-071：rerank 分无条件写（PRD A57 GWT#6——不受 supply_floor.enabled
+                # 门控；无分/未跑=null）——分值来自内部信号（按 index 对位）
+                rerank_score = aligned_scores[index] if aligned_scores is not None else None
                 source_rows.append(
                     Source(
                         id=uuid.uuid4(),
@@ -3342,6 +3374,7 @@ class ThreadScheduler:
                         url=item.get("url"),
                         snippet=item.get("snippet"),
                         score=Decimal(str(score)) if score is not None else None,
+                        rerank_score=_decimal_or_none(rerank_score),
                         # B19 KB 来源回链（0013 列接线——plan B5）：web 卡两列 None
                         kb_doc_id=item.get("kb_doc_id"),
                         kb_chunk_ids=(
@@ -5375,7 +5408,9 @@ class ThreadScheduler:
         delta——非流式节点 reasoning 在节点返回后整块发射；publish-only 同 messages
         流 delta 口径，进同一阶段段缓冲，轮终态聚合帧照常）**+
         **thinking_reset（B23 修复轮 F1：内部控制信号——synthesis 重试新尝试开始即
-        丢弃该段缓冲；零 SSE 事件、不落库）**。
+        丢弃该段缓冲；零 SSE 事件、不落库）**+
+        **rerank_scores（REQ-071：内部控制信号——fuse_rerank 分值与紧随的 sources
+        批次 index 对位，仅落库 sources.rerank_score；零 SSE 事件、不落库）**。
         """
         ptype = payload.get("type")
         business = {k: v for k, v in payload.items() if k != "type"}
@@ -5385,11 +5420,21 @@ class ThreadScheduler:
             _merge_vision_stage_extra(ctx, business)
             self._absorb_stage(ctx, business)
             await self._publish_and_persist(ctx, "stage", business)
+        elif ptype == "rerank_scores":
+            # REQ-071：内部信号（零 SSE、不落库）——暂存待紧随的 sources 批次消费；
+            # 畸形载荷丢弃（无分=null，不阻断轮）
+            scores = business.get("scores")
+            ctx.pending_rerank_scores = scores if isinstance(scores, list) else None
         elif ptype == "sources":
             batch = business.get("batch") or []
             await self._publish_and_persist(
-                ctx, "sources", business, sources_batch=batch
+                ctx,
+                "sources",
+                business,
+                sources_batch=batch,
+                rerank_scores=ctx.pending_rerank_scores,
             )
+            ctx.pending_rerank_scores = None
             ctx.sources_count += len(batch)
         elif ptype == "images":
             await self._publish_and_persist(ctx, "images", business)  # B2 桩不发；翻译面预留

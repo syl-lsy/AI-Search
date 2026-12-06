@@ -16,6 +16,16 @@
 kb.rerank_timeout_s（缺省 2s）；模型别名 = 轮内映射快照 model.mapping.rerank（缺省回落
 内置默认）。snippet 截断 ≤500 chars（§4.3 TTFT 手段，M1 冻结现值）。
 
+**REQ-071 KB 供给硬底线（plan §3.2，v1.53）**：rerank 成功后**先 `[:top_n]` 截断、
+后过滤**；生效三条件=enabled=true ∧ min_rerank_score>0 ∧ rerank 实际跑成功（未跑/
+失败/超时/单条无分→不过滤——「检索失败不是零命中」）；仅 KB 卡受控（web 卡零触碰）；
+`action=drop` 剔除（不进 fused/不进 sources）、`action=flag` 不剔除 + errors[]
+`kb_low_relevance`（`{code, stage:"search", count}`，count=低分 KB 卡数，不置
+degraded；**无 extra.supply_floor 键**）；kb_only 全 drop 沿既有
+`kb_only_fallback_web` 留痕与纠错回边。rerank 分经内部键 `rerank_score` 挂载
+（不改变排序）供底线判断，并单独经内部信号 `emit_rerank_scores` 交 TurnRunner 落库
+（sources 事件 payload 零字段变更）。
+
 sources 事件发射点 = 本节点（最终集经 topN 截断/rerank 重排定序后 ref_no 首现冻结——
 §7.2「ref_no 首次出现即冻结」；merge_dedupe 产出的去重集是本节点输入）。
 **images 事件发射点 = 本节点尾部（A6，REQ-004）**：选图沿 fused 序取前 ≤IMAGES_MAX_COUNT
@@ -29,6 +39,7 @@ stage(write,running) 之间。节点纯函数：rerank 客户端可 mock，零 D
 
 import asyncio
 import json
+import math
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -37,7 +48,12 @@ from urllib.parse import urlparse
 import httpx
 from langchain_core.runnables import RunnableConfig
 
-from app.agent.graphs.signals import emit_images, emit_sources, emit_stage
+from app.agent.graphs.signals import (
+    emit_images,
+    emit_rerank_scores,
+    emit_sources,
+    emit_stage,
+)
 from app.agent.guards import ensure_not_canceled
 from app.agent.nodes.kb_route import kb_supply_verdict, resolve_kb_route
 from app.agent.nodes.merge_dedupe import _is_kb_candidate, image_descriptor_from_candidate
@@ -108,6 +124,32 @@ def _sort_by_score(candidates: list[Candidate]) -> list[Candidate]:
     return sorted(candidates, key=lambda item: float(item.get("score") or 0.0), reverse=True)
 
 
+#: rerank 分合法值域（relevance 分类分 [0,1] 闭区间——P1-1 修复轮：NaN/±inf/越界
+#: 分经挂载 → 内部信号 → `_decimal_or_none` → `sources.rerank_score numeric(6,4)`
+#: 落库；越界触发 numeric overflow 且与事件发布同事务=整轮失败，NaN 污染标定数据）
+_RERANK_SCORE_MIN = 0.0
+_RERANK_SCORE_MAX = 1.0
+
+
+def _rerank_score_issue(value: Any) -> str | None:
+    """rerank 分值合法性分类（P1-1；None=合法可落 float）。
+
+    类别串仅用于 warning（**零 payload 原文**——不记具体分值）：`non_numeric`
+    （字符串/None/布尔等形态漂移）、`nan`、`inf`/`-inf`、`out_of_range`（[0,1]
+    之外）。合法域=有限浮点且 0.0 ≤ x ≤ 1.0。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "non_numeric"
+    score = float(value)
+    if math.isnan(score):
+        return "nan"
+    if math.isinf(score):
+        return "inf" if score > 0 else "-inf"
+    if score < _RERANK_SCORE_MIN or score > _RERANK_SCORE_MAX:
+        return "out_of_range"
+    return None
+
+
 async def rerank_via_gateway(
     query: str,
     documents: list[str],
@@ -117,8 +159,11 @@ async def rerank_via_gateway(
 ) -> list[float | None]:
     """LiteLLM 网关 /rerank 透传（Cohere 兼容形态）→ 按 docs index 对位的 relevance 分。
 
-    非 2xx / 响应形态异常 → RuntimeError（节点兜底路径触发面）；凭证经网关组
-    settings 单例读取，值不进日志/断言。
+    非 2xx / 响应形态异常（含 index 越界）→ RuntimeError（节点兜底路径触发面）——
+    但**单条分值非法不是形态异常**：NaN/±inf/越界/非数值按「无分」置 None + AgentLog
+    warning（无分不过滤、落库 null，与既有「rerank 未跑/失败=None」语义一致——
+    P1-1 修复轮：越界分直落 numeric(6,4) 会 overflow 且与事件发布同事务=整轮失败）。
+    凭证经网关组 settings 单例读取，值不进日志/断言。
     """
     async with asyncio.timeout(timeout_s):
         async with httpx.AsyncClient(timeout=timeout_s) as client:
@@ -138,22 +183,99 @@ async def rerank_via_gateway(
         scores: list[float | None] = [None] * len(documents)
         for entry in results:
             index = int(entry["index"])
-            scores[index] = float(entry["relevance_score"])
+            if not 0 <= index < len(documents):
+                # index 越界=出参形态异常（错位挂分比无分更危险）→ 节点兜底路径
+                raise ValueError(f"rerank results index 越界：{index}")
+            raw_score = entry["relevance_score"]
+            issue = _rerank_score_issue(raw_score)
+            if issue is not None:
+                scores[index] = None
+                AgentLog(
+                    message=(
+                        "rerank 分值非法置 None（无分不过滤、落库 null）："
+                        f"type={type(raw_score).__name__} class={issue}"
+                    ),
+                    node="rerank_via_gateway",
+                ).warning()
+                continue
+            scores[index] = float(raw_score)
         return scores
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (KeyError, TypeError, ValueError, IndexError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"rerank 出参形态异常：{exc}") from exc
+
+
+def _rerank_order_indices(
+    scores: list[float | None], candidates: list[Candidate]
+) -> list[int]:
+    """按 relevance 降序的 index 序（None 分视为最低；稳定排序保同分原序）。"""
+    return sorted(
+        range(len(candidates)),
+        key=lambda i: (scores[i] is not None, scores[i] if scores[i] is not None else 0.0),
+        reverse=True,
+    )
 
 
 def _rerank_order(
     scores: list[float | None], candidates: list[Candidate]
 ) -> list[Candidate]:
     """按 relevance 降序重排（None 分视为最低；稳定排序保同分原序）。"""
-    order = sorted(
-        range(len(candidates)),
-        key=lambda i: (scores[i] is not None, scores[i] if scores[i] is not None else 0.0),
-        reverse=True,
-    )
-    return [candidates[i] for i in order]
+    return [candidates[i] for i in _rerank_order_indices(scores, candidates)]
+
+
+def _mount_rerank_scores(
+    scores: list[float | None], candidates: list[Candidate]
+) -> list[Candidate]:
+    """rerank 分挂载（REQ-071）：沿用 `_rerank_order` 全序逐项拷贝并挂 `rerank_score`。
+
+    **挂载不得改变排序**——index 序与 `_rerank_order` 同一谓词（同 helper），条目
+    另存分值为内部键（供供给底线判断与 TurnRunner 落库）；返回拷贝，不改入参 dict。
+    """
+    return [
+        {**candidates[i], "rerank_score": scores[i]}
+        for i in _rerank_order_indices(scores, candidates)
+    ]
+
+
+def _supply_floor_params(kb_section: Any) -> tuple[bool, float, str]:
+    """`kb.supply_floor` 读取（REQ-071，nacos-config §3 v1.59；缺省=不生效）。
+
+    返回 (enabled, min_rerank_score, action)：`enabled` 严格布尔（`is True`）；`min`
+    仅接受数字且钳制到 [0,1]（布尔/畸形回落 0.0=门条件关闭）；`action` 枚举
+    `flag|drop`（非法回落 flag=只留痕不剔除）。spec 快照来自校验过的配置，本函数
+    只做防御式回落。
+    """
+    floor = kb_section.get("supply_floor") if isinstance(kb_section, Mapping) else None
+    if not isinstance(floor, Mapping):
+        return (False, 0.0, "flag")
+    enabled = floor.get("enabled") is True
+    raw_min = floor.get("min_rerank_score")
+    if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)):
+        min_score = 0.0
+    else:
+        min_score = min(max(float(raw_min), 0.0), 1.0)
+    raw_action = floor.get("action")
+    action = raw_action if raw_action in ("flag", "drop") else "flag"
+    return (enabled, min_score, action)
+
+
+def _below_supply_floor(candidate: Candidate, min_score: float) -> bool:
+    """KB 卡 rerank 分低于阈值判定（**单条无分不过滤**——无分不是不相关的证据）。"""
+    raw = candidate.get("rerank_score")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return False
+    return float(raw) < min_score
+
+
+def _rerank_score_of(candidate: Candidate) -> float | None:
+    """候选的 rerank 分（内部键）→ float|None（畸形/缺省=None——落库 null）。
+
+    P1-1 纵深防御：与网关出口同一值域谓词（`_rerank_score_issue`）——NaN/±inf/
+    越界/非数值一律 None（numeric(6,4) 不接 inf、NaN 污染标定数据）。
+    """
+    raw = candidate.get("rerank_score")
+    if _rerank_score_issue(raw) is not None or not isinstance(raw, (int, float)):
+        return None
+    return float(raw)
 
 
 def cap_rerank_candidates(
@@ -187,6 +309,10 @@ def _source_item(candidate: Candidate, ref_no: int) -> dict[str, Any]:
     尾段（kb_search 已投影）、score=RRF 分、snapshot_available 恒 False（KB 无快照）。
     web 卡形状零变化（kb_chunk_id 键可省——§7.2 v1.30「存量轮无此键按缺省 null 消费」
     可选键口径）。
+
+    `rerank_score`（REQ-071）**不进本条目**（sources 事件/§2.5 sources[] 零字段变更，
+    api.md v1.53）：rerank 分经独立内部信号 `emit_rerank_scores`（fuse_rerank 发射、
+    TurnRunner 随同批 sources 落库 `sources.rerank_score`）。
     """
     score = candidate.get("score")
     if _is_kb_candidate(candidate):
@@ -318,6 +444,7 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
         else _DEFAULT_MAX_RERANK_CANDIDATES
     )
     fused_input = cap_rerank_candidates(fused_input, max_candidates=max_candidates)
+    rerank_ok = False
     if has_kb_hit(fused_input):
         configurable = (config or {}).get("configurable") or {}
         mapping = configurable.get("model_mapping")
@@ -330,7 +457,10 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
             scores = await rerank_via_gateway(
                 query, documents, model_alias=alias, timeout_s=rerank_timeout
             )
-            fused = _rerank_order(scores, fused_input)[:top_n]
+            # REQ-071：rerank 分挂载（内部键 rerank_score）——**不改变排序**（同一
+            # index 序谓词），供供给底线与 TurnRunner 落库使用
+            fused = _mount_rerank_scores(scores, fused_input)[:top_n]
+            rerank_ok = True
         except Exception as exc:
             # 兜底：按 origin 得分降序（不终止）；**不置 FastState.degraded**（§6.2 v1.41
             # 二分口径：机制兜底不属 api.md §7.2 degraded_reason 枚举任一语义，置位会被
@@ -351,6 +481,50 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
     else:
         fused = fused_input[:top_n]  # 常态直通（零 KB 卡零 rerank 调用——门控保持）
 
+    # ---- REQ-071 KB 供给硬底线（plan §3.2；先截断后过滤，仅 KB 卡受控）----
+    # 生效三条件：enabled=true ∧ min_rerank_score>0 ∧ **本轮 rerank 实际跑成功**；
+    # rerank 未跑/失败/超时/单条无分 → 不过滤（「检索失败不是零命中」，无分不是
+    # 不相关的证据）。web 卡零触碰。flag 档唯一留痕=errors[] kb_low_relevance
+    # （api.md v1.53：载荷 {code, stage:"search", count}，count=低于阈值 KB 卡数；
+    # **契约无 extra.supply_floor 键，不新增**；不置 degraded）。drop 档剔除的卡
+    # 不进 fused/不进 sources（ref_no 编号一致性同 B15 drop 先例）。
+    dropped_kb_count = 0
+    floor_enabled, floor_min, floor_action = _supply_floor_params(kb_section)
+    if rerank_ok and floor_enabled and floor_min > 0:
+        low_indices = [
+            index
+            for index, item in enumerate(fused)
+            if _is_kb_candidate(item) and _below_supply_floor(item, floor_min)
+        ]
+        if low_indices and floor_action == "drop":
+            dropped = set(low_indices)
+            fused = [item for index, item in enumerate(fused) if index not in dropped]
+            dropped_kb_count = len(low_indices)
+            AgentLog(
+                message=(
+                    f"KB 供给底线 drop：剔除 {dropped_kb_count} 张低于阈值的 KB 卡"
+                    f"（min_rerank_score={floor_min}）"
+                ),
+                graph="fast",
+                node="fuse_rerank",
+            ).warning()
+        elif low_indices:
+            # flag 档：一条/低分 KB 卡——aggregate_diagnostics 按 (code, stage) 出现
+            # 次数聚合，最终 done.diagnostics/REST errors 形态 =
+            # {code:"kb_low_relevance", stage:"search", count:低分卡数}
+            errors.extend(
+                {"code": "kb_low_relevance", "detail": {"stage": "search"}}
+                for _ in low_indices
+            )
+            AgentLog(
+                message=(
+                    f"KB 供给底线 flag：{len(low_indices)} 张 KB 卡低于阈值"
+                    f"（min_rerank_score={floor_min}，不剔除仅留痕）"
+                ),
+                graph="fast",
+                node="fuse_rerank",
+            ).warning()
+
     # B19 kb_only 零候选兜底留痕（plan §4.4）：确定性 gate 判不足且路由 kb_only 且
     # 纠错将触发 → errors kb_only_fallback_web（纠错回边补 web；不置 degraded——
     # kb_only 零源 500101 对显式指令不友好，安全侧兜底转 web）
@@ -363,7 +537,34 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
                 node="fuse_rerank",
             ).warning()
 
+    # REQ-071：供给底线 drop 使 kb_only 轮 KB 卡全灭（plan §3.2(c) 显式边界）——
+    # 沿既有 kb_only_fallback_web 留痕与纠错回边（不新造终止态、不走 500101）。
+    # **前提（P2-5 评审降调）**：纠错回边受 route_after_fuse→kb_supply_verdict 的
+    # `correction_enabled` 与轮帽约束——`correction_enabled=true` ∧ correction_round==0
+    # 时 resolve_kb_route 才保留 kb_only 并触发本留痕/回边；**纠错关闭（缺省灰度）或
+    # 轮帽命中时 kb_only 已被降级 hybrid**（本块不触发、无 kb_only_fallback_web），
+    # 若单 KB 供给且全部被 drop，零源直达 synthesis 走 500101（SynthesisError 零源
+    # 收束——既有语义，非本过滤新造终止态）。
+    # 既有判定基于 rerank 前输入不感知本过滤，此处按过滤后 fused 补判；去重防双条。
+    if dropped_kb_count and resolve_kb_route(state, spec) == "kb_only":
+        remaining_kb = any(_is_kb_candidate(item) for item in fused)
+        already_traced = any(
+            entry.get("reason") == "kb_only_fallback_web" for entry in errors
+        )
+        if not remaining_kb and not already_traced:
+            errors.append({"stage": "search", "reason": "kb_only_fallback_web"})
+            AgentLog(
+                message="kb_only 路由 KB 卡全被供给底线剔除——纠错回边补 web",
+                graph="fast",
+                node="fuse_rerank",
+            ).warning()
+
     fused = truncate_snippets(fused)
+    # REQ-071：rerank 分内部信号（零 SSE）——分值与紧随其后的 sources batch 按 index
+    # 对位；仅 rerank 成功轮发射（未跑/失败=无信号 → 落库 null）。sources 事件 payload
+    # 零字段变更（api.md v1.53：rerank_score 仅库内不暴露）。
+    if rerank_ok:
+        emit_rerank_scores([_rerank_score_of(item) for item in fused])
     emit_sources(
         batch=[_source_item(candidate, ref_no) for ref_no, candidate in enumerate(fused, start=1)],
         total=len(fused),

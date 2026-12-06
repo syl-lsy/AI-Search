@@ -3709,3 +3709,100 @@ async def test_get_turn_detail_omits_label_key_when_absent() -> None:
     assert "label" not in payload["stages"][0]
     assert payload["stages"][1]["label"] == "综合中"
     assert detail.stages[0].label is None
+
+
+# ---- REQ-071 rerank 分消费侧（P1-2 修复轮：sources.rerank_score 对位落库）----
+
+
+def _two_source_batch() -> list[dict[str, Any]]:
+    second = {**_SRC, "ref_no": 2, "url": "https://example.com/second"}
+    return [dict(_SRC), second]
+
+
+async def _publish_sources(
+    *,
+    batch: list[dict[str, Any]],
+    rerank_scores: list[Any] | None,
+) -> list[Any]:
+    """直驱 `_publish_and_persist` 的 sources 落库面（假会话，真行构造 + 真 Decimal 化）。"""
+    from app.services.turn_service import _RunContext
+
+    bus = _bus()
+    session = _FakeSession(turn=_TurnRow(status="running"))
+    scheduler = _scheduler(bus, _FakeSessionFactory(session))
+    ctx = _RunContext(
+        turn_id=str(uuid.uuid4()),
+        thread_id=str(uuid.uuid4()),
+        user_id=uuid.uuid4(),
+    )
+    await scheduler._publish_and_persist(
+        ctx,
+        "sources",
+        {"batch": batch, "total": len(batch)},
+        sources_batch=batch,
+        rerank_scores=rerank_scores,
+    )
+    return [obj for obj in session.added if isinstance(obj, Source)]
+
+
+async def test_rerank_scores_signal_writes_aligned_source_column() -> None:
+    """① 内部信号按 batch index 对位写 `sources.rerank_score`（无分位=None；Decimal 化）。"""
+    rows = await _publish_sources(
+        batch=_two_source_batch(), rerank_scores=[0.9, None]
+    )
+
+    assert [row.ref_no for row in rows] == [1, 2]
+    assert rows[0].rerank_score == Decimal("0.9")
+    assert rows[1].rerank_score is None  # 单条无分不伪造
+
+
+async def test_rerank_scores_missing_or_misaligned_yields_all_null() -> None:
+    """② 无信号（None）或长度不齐 → 全 null（错位分值比无分更危险，不猜测对位）。"""
+    no_signal = await _publish_sources(
+        batch=_two_source_batch(), rerank_scores=None
+    )
+    assert [row.rerank_score for row in no_signal] == [None, None]
+
+    short = await _publish_sources(
+        batch=_two_source_batch(), rerank_scores=[0.9]
+    )
+    assert [row.rerank_score for row in short] == [None, None]
+
+    long = await _publish_sources(
+        batch=_two_source_batch(), rerank_scores=[0.9, 0.8, 0.7]
+    )
+    assert [row.rerank_score for row in long] == [None, None]
+
+
+async def test_rerank_scores_consumed_then_cleared_between_batches() -> None:
+    """③ 消费后清空：同轮第二批 sources 不得串上一批的 rerank 分。"""
+    bus = _bus()
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    second = {**_SRC, "ref_no": 2, "url": "https://example.com/second"}
+    graph = _FakeGraph([
+        _custom({"type": "rerank_scores", "scores": [0.8]}),
+        _custom({"type": "sources", "batch": [dict(_SRC)], "total": 1}),
+        _custom({"type": "sources", "batch": [dict(second)], "total": 1}),
+        _updates({"write": {"answer_md": "答案", "sources": [dict(_SRC)]}}),
+    ])
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), graph)
+
+    await scheduler._execute_turn(turn)
+
+    rows = [obj for obj in session.added if isinstance(obj, Source)]
+    assert [row.ref_no for row in rows] == [1, 2]
+    assert rows[0].rerank_score == Decimal("0.8")
+    assert rows[1].rerank_score is None  # 信号已消费清空，第二批不串分
+
+
+async def test_rerank_scores_bool_and_non_numeric_elements_yield_null() -> None:
+    """④ 布尔/非数值元素 → null（`_decimal_or_none` 同一口径；数组成员合法值照写）。"""
+    rows = await _publish_sources(
+        batch=[{**_SRC, "ref_no": i + 1, "url": f"https://example.com/{i}"} for i in range(3)],
+        rerank_scores=[True, "0.5", 0.7],
+    )
+
+    assert rows[0].rerank_score is None  # 布尔不是分
+    assert rows[1].rerank_score is None  # 字符串数字不猜测
+    assert rows[2].rerank_score == Decimal("0.7")

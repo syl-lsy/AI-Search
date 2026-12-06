@@ -1,10 +1,11 @@
 """integration 层：迁移链（0001_m1_core → 0008_m1_turn_scheduler → 0009_m1_turn_followups
 → 0010_m2_turn_feedback → 0011_m2_thread_mgmt → 0012_m2_deep → 0013_m3_kb
 → 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
-→ 0017_m4_eval → 0018_m4_turn_images）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0017_m4_eval → 0018_m4_turn_images → 0019_m5_memory → 0020_kb_rerank_score
+→ 0021_kb_literal_trgm）真库验证（requires_db；跑在 .env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0018) + vector 扩展；downgrade
-base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
+链路：upgrade head → 断言核心表 + alembic_version=head(0021) + vector/pg_trgm 扩展；
+downgrade base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
 
@@ -89,11 +90,14 @@ CORE_TABLES = (
 
 #: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate →
 #: 0015 b22_turn_query_type → 0016 decision_divergence_samples → 0017 m4_eval
-#: → 0018 m4_turn_images → 0019 m5_memory——契约逻辑名占位沿 0002/0003 先例：
-#: 0005_m5_memory 为 memory-data-model.md §8 迁移表逻辑名占位，0019 为其实建
-#: （M5 批次 1 MB1 落地补链；实施前 make db-current 核实链头，契约 §8 注；
-#: 0004_m4_eval_sandbox 为 §4 迁移表逻辑名占位，0017 为其实建——M4 批次 2 s0））
-CHAIN_HEAD = "0019"
+#: → 0018 m4_turn_images → 0019 m5_memory → 0020 kb_rerank_score →
+#: 0021 kb_literal_trgm——契约逻辑名占位沿 0002/0003 先例：0005_m5_memory 为
+#: memory-data-model.md §8 迁移表逻辑名占位，0019 为其实建（M5 批次 1 MB1 落地补链；
+#: 实施前 make db-current 核实链头，契约 §8 注；0004_m4_eval_sandbox 为 §4 迁移表
+#: 逻辑名占位，0017 为其实建——M4 批次 2 s0；00XX_kb_rerank_score 为 data-model.md
+#: §4 逻辑名占位，0020 为其实建——REQ-071；0021 非契约面〔索引不进 data-model〕，
+#: 批 1.5 ARCH §10 R49 治本迁移实测实建）
+CHAIN_HEAD = "0021"
 
 
 def _connect(info):
@@ -1285,4 +1289,115 @@ def test_0018_turn_images_upgrade_downgrade_upgrade(alembic, test_db, db_truncat
     alembic(["upgrade", "head"])
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _table_columns(cursor, "turn_images")[0] == ("id", "uuid", None, "NO", None)
+    alembic(["check"])
+
+
+# ---- 0020（REQ-071，0020_kb_rerank_score——§1.5 v1.32 sources.rerank_score）----
+
+
+def _sources_rerank_score_column(cursor) -> list[tuple]:
+    """sources.rerank_score 列事实（information_schema 参数化查询）。"""
+    cursor.execute(
+        "SELECT column_name, data_type, numeric_precision, numeric_scale, "
+        "is_nullable, column_default FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = %s AND column_name = %s",
+        ("sources", "rerank_score"),
+    )
+    return list(cursor.fetchall())
+
+
+def test_0020_kb_rerank_score_upgrade_downgrade_upgrade(alembic, test_db, db_truncate):
+    """0020（sources.rerank_score，§1.5 v1.32 REQ-071 KB 底线标定载体）三段真库验证。
+
+    段 1：upgrade head（0019→0020）增列 numeric(6,4) nullable 无默认无索引、零回填
+    （web/KB 行均写、rerank 未跑/失败/单条无分=null）；段 2：downgrade 0020→0019
+    列消失；段 3：再 upgrade head 可重复 + `alembic check` 零漂移（Source ORM
+    rerank_score 声明与迁移同型——app/db/models/source.py）。
+    """
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [(CHAIN_HEAD,)]
+        # 列形态：numeric(6,4) nullable 无默认（不回填、无 CHECK）
+        assert _sources_rerank_score_column(cursor) == [
+            ("rerank_score", "numeric", 6, 4, "YES", None)
+        ]
+        cursor.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND tablename = 'sources' AND indexdef LIKE %s",
+            ("%rerank_score%",),
+        )
+        assert cursor.fetchall() == []  # 契约：无索引
+
+    # ── 段 2：downgrade 0020→0019 全量可逆 ──
+    alembic(["downgrade", "0019"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0019",)]
+        assert _sources_rerank_score_column(cursor) == []  # 列消失
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert _sources_rerank_score_column(cursor) == [
+            ("rerank_score", "numeric", 6, 4, "YES", None)
+        ]
+    alembic(["check"])
+
+
+# ---- 0021（REQ-071，0021_kb_literal_trgm——ARCH §10 R49 字面腿代价治本）----
+
+_TRGM_INDEX_NAMES = (
+    "idx_kb_chunks_content_trgm",
+    "idx_kb_docs_title_trgm",
+)
+
+
+def _kb_trgm_index_defs(cursor) -> dict[str, str]:
+    """两 trgm GIN 索引的实际 DDL（pg_indexes 口径，参数化查询）。"""
+    cursor.execute(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' "
+        "AND indexname = ANY(%s)",
+        (list(_TRGM_INDEX_NAMES),),
+    )
+    return dict(cursor.fetchall())
+
+
+def test_0021_kb_literal_trgm_upgrade_downgrade_upgrade(
+    alembic, test_db, db_truncate
+) -> None:
+    """0021（pg_trgm GIN 两索引，ARCH §10 R49）三段真库验证。
+
+    段 1：upgrade head（0020→0021）装 pg_trgm + 两索引均 `USING gin` 且 opclass
+    `gin_trgm_ops`（content/title 各一；SQL 语义零变更，物理层治本）；段 2：
+    downgrade 0021→0020 索引消失、**extension 保留**（drop extension 有连带风险）；
+    段 3：再 upgrade head 可重复 + `alembic check` 零漂移（KbChunk/KbDocument ORM
+    `__table_args__` 声明与迁移同型——app/db/models/kb.py）。
+    """
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [(CHAIN_HEAD,)]
+        assert "pg_trgm" in _extensions(cursor)
+        defs = _kb_trgm_index_defs(cursor)
+        assert set(defs) == set(_TRGM_INDEX_NAMES)
+        assert "USING gin" in defs["idx_kb_chunks_content_trgm"]
+        assert "gin_trgm_ops" in defs["idx_kb_chunks_content_trgm"]
+        assert "(content gin_trgm_ops)" in defs["idx_kb_chunks_content_trgm"]
+        assert "USING gin" in defs["idx_kb_docs_title_trgm"]
+        assert "gin_trgm_ops" in defs["idx_kb_docs_title_trgm"]
+        assert "(title gin_trgm_ops)" in defs["idx_kb_docs_title_trgm"]
+
+    # ── 段 2：downgrade 0021→0020 索引消失、extension 保留 ──
+    alembic(["downgrade", "0020"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0020",)]
+        assert _kb_trgm_index_defs(cursor) == {}
+        assert "pg_trgm" in _extensions(cursor)  # 契约：downgrade 不删 extension
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert set(_kb_trgm_index_defs(cursor)) == set(_TRGM_INDEX_NAMES)
     alembic(["check"])

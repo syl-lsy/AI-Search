@@ -58,6 +58,10 @@
       <symbol id="i-scan" viewBox="0 0 24 24"><path class="stroke" d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M3 12h18" /></symbol>
       <symbol id="i-layers" viewBox="0 0 24 24"><path class="stroke" d="M12 2L2 7l10 5 10-5-10-5z" /><path class="stroke" d="M2 17l10 5 10-5M2 12l10 5 10-5" /></symbol>
       <symbol id="i-box" viewBox="0 0 24 24"><path class="stroke" d="M21 8l-9-5-9 5v8l9 5 9-5V8z" /><path class="stroke" d="M3 8l9 5 9-5M12 13v8" /></symbol>
+      <!-- M5/M6 批次 3（设计稿 07-memory.html defs 收编，path 原文复制）：记忆/无痕/画像 -->
+      <symbol id="i-memory" viewBox="0 0 24 24"><rect class="stroke" x="7" y="7" width="10" height="10" rx="2" /><path class="stroke" d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4" /></symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24"><path class="stroke" d="M17.9 17.9A10.4 10.4 0 0 1 12 19.5C7.2 19.5 3 16.4 1.3 12c.8-2.1 2.2-4 4-5.4M10 4.7A10.4 10.4 0 0 1 12 4.5c4.8 0 9 3.1 10.7 7.5-.6 1.5-1.5 2.9-2.6 4.1" /><path class="stroke" d="M9.9 9.9a3 3 0 0 0 4.2 4.2" /><path class="stroke" d="M3 3l18 18" /></symbol>
+      <symbol id="i-spark" viewBox="0 0 24 24"><path class="stroke" d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" /><path class="stroke" d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z" /></symbol>
     </defs>
   </svg>
 </template>

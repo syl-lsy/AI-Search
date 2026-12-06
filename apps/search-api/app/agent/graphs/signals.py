@@ -24,6 +24,11 @@ dict 信号；TurnRunner 统一 `main_graph.astream(stream_mode=["messages","upd
 - `thinking_reset`（B23 修复轮 F1）→ **内部控制信号，零 SSE 事件**：synthesis 重试
   新尝试开始时发射，TurnRunner 丢弃该段当前思考缓冲（只保留最终成功尝试的 reasoning
   进聚合帧）；不落 turn_events、不入 EventBus。
+- `rerank_scores`（REQ-071）→ **内部控制信号，零 SSE 事件**：fuse_rerank 在 rerank
+  成功后、sources 信号之前发射（分值与最终 fused 序对位）；TurnRunner 暂存后随同批
+  sources 落库 `sources.rerank_score`（web/KB 行均写）——sources 事件 payload 与
+  §2.5 `sources[]` 零字段变更（api.md v1.53：rerank_score 仅库内不暴露）；不落
+  turn_events、不入 EventBus。
 
 演进边界（B3/B4）：done 由 TurnRunner 落库终态后自发布（图不发 done）；
 B4 接真模型后 synthesis/writer 的 token/thinking 增量改经 messages 流
@@ -51,6 +56,10 @@ THINKING = "thinking"
 #: 重试的新尝试开始时发射（聚合帧只保留最终成功尝试的 reasoning）；TurnRunner 收到后
 #: 丢弃该 stage_key 当前缓冲（已发出的 delta 帧不可撤回，聚合帧为终态权威值）
 THINKING_RESET = "thinking_reset"
+#: rerank 分内部传输控制信号（REQ-071）——**内部信号零 SSE 事件**：fuse_rerank 在
+#: sources 之前发射（分值与最终 fused 序对位），TurnRunner 随同批 sources 落库
+#: sources.rerank_score 列；发布/落库的 sources payload 零字段变更
+RERANK_SCORES = "rerank_scores"
 
 
 def emit_stage(
@@ -83,6 +92,15 @@ def emit_stage(
 def emit_sources(batch: list[dict[str, Any]], total: int) -> None:
     """发射 sources 信号（batch 条目结构与 api.md §7.2 sources 事件一致）。"""
     get_stream_writer()({"type": SOURCES, "batch": batch, "total": total})
+
+
+def emit_rerank_scores(scores: list[float | None]) -> None:
+    """发射 rerank 分内部信号（REQ-071——零 SSE 事件，TurnRunner 随 sources 落库）。
+
+    分值与紧随其后 emitted 的 sources batch 条目**按 index 对位**；sources 事件
+    payload 与 §2.5 `sources[]` 零字段变更（rerank_score 仅库内不暴露）。
+    """
+    get_stream_writer()({"type": RERANK_SCORES, "scores": scores})
 
 
 def emit_images(images: list[dict[str, Any]]) -> None:

@@ -27,6 +27,8 @@ import UiIcon from '@/components/icons/UiIcon.vue'
 import ModelSelect from '@/components/search/ModelSelect.vue'
 import CommandPalette from '@/components/common/CommandPalette.vue'
 import ThemeSwitcher from '@/components/common/ThemeSwitcher.vue'
+import IncognitoToggle from '@/components/common/IncognitoToggle.vue'
+import IncognitoBanner from '@/components/common/IncognitoBanner.vue'
 import ThreadActionMenu from '@/components/threads/ThreadActionMenu.vue'
 import ToastHost from '@/components/common/ToastHost.vue'
 import UiTooltip from '@/components/common/UiTooltip.vue'
@@ -426,6 +428,11 @@ onUnmounted(() => {
         <RouterLink class="nav-item" to="/threads" data-testid="nav-threads" @click="sidebarOpen = false">
           <UiIcon name="i-clock" />{{ $t('nav.threads') }}
         </RouterLink>
+        <!-- 「记忆」入口（M5/M6 批次 3，§1 MemoryView 行 v1.51；设计稿 D1 侧栏体系采纳——
+            置于历史之后，i-memory 图标） -->
+        <RouterLink class="nav-item" to="/memory" data-testid="nav-memory" @click="sidebarOpen = false">
+          <UiIcon name="i-memory" />{{ $t('nav.memory') }}
+        </RouterLink>
 
         <!-- 已置顶分区（v1.25 对标 Perplexity）：置顶项独立成区（区头行样式与「最近」区头同款，
             无筛选钮）；无置顶项整区不渲染（template v-if 单点包控区头+列表）；折叠与「最近」
@@ -657,6 +664,9 @@ onUnmounted(() => {
           <span v-else-if="isHome" class="top-pill">{{ $t('common.planFree') }}</span>
         </div>
         <div class="tb-right">
+          <!-- 无痕常驻开关（M5/M6 批次 3，REQ-036 入口侧载体；MQ-9/D11 顶栏常驻 toggle——
+              语言 seg 左侧，激活 accent 高亮；切换即时持久化、对下一轮生效） -->
+          <IncognitoToggle />
           <template v-if="isAnswer">
             <!-- 导出 Markdown = 整线程前端本地 .md 下载（utils/exportThread.ts 共享实现，零网络） -->
             <UiTooltip :label="$t('answer.exportMd')">
@@ -700,6 +710,9 @@ onUnmounted(() => {
           <ModelSelect />
         </div>
       </header>
+
+      <!-- 无痕常驻条（v1.3/REQ-036：开关激活期间全站渲染，契约钉文案——顶栏下方） -->
+      <IncognitoBanner />
 
       <main class="page-host">
         <RouterView />

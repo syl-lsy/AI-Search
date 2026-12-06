@@ -71,6 +71,8 @@ wf-gate: contract
 
 归一化：NFKC 后 casefold；每个 term 派生两个匹配形——原形（连字符保留）与压扁形（连字符/空格删除），任一命中即视为字面存在（覆盖 `AI-Geo` / `AI Geo` / `AIGeo`）。
 
+> **修复轮 4.5 钉注（2026-12-05，探针实证后）**：上述「两个匹配形」实为**三形**——补派生**空格形**（连字符转空格 / 驼峰边界插空格，`Deep-Learning`→`deep learning`、`DeepLearning`→`deep learning`，去重保序），修复「题面连字符/驼峰写、语料空格写」的 3/3 假 absent（`docs/evals/kb_oov-probe-dev-fix45-20261205.json`：control_all 误压 3→0）。只修这一向：题面空格形（`AI Geo`）仍走零 term→unknown 的保守 fail-safe（R1~R4 探测面不动）。
+
 误伤面评估：
 - `AI Agent`：含空格，四条规则均不触发——不受影响。
 - `A200`：R3 触发，它本来就是专名，属正确覆盖。

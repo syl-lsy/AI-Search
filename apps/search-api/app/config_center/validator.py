@@ -1164,19 +1164,60 @@ class KbNormalizerSpec(BaseModel):
         return _strict_bool_or_raise(value)
 
 
+class KbSupplyFloorSpec(BaseModel):
+    """§3 kb.supply_floor（v1.59 REQ-071——KB 相关性硬底线；HitlNoiseFloorSpec 形态先例）。
+
+    缺省态=行为等价「不设」：`enabled=false`（G3 现状逐字节）+ `min_rerank_score=0.0`
+    （语义=底线门条件关闭，不做阈值比较）+ `action=flag`（只留痕不剔除）。
+    - `enabled`：严格布尔（kill switch 防形态漂移）；
+    - `min_rerank_score`：number 且 0 ≤ x ≤ 1，**布尔形态拒收**（bool 是 int 子类，
+      pydantic lax 会 coerce 成 1.0，阈值门被反向打开）；缺省 0.0=不启用，具体阈值
+      「评测数据标定后调」（批 4 标定报告给建议值带后用户热更）；
+    - `action`：枚举 `flag | drop`（flag=只留痕/不置 degraded；drop=真剔除、不占
+      ref_no，编号一致性沿 B15 drop 先例）。
+    量纲注（§3 v1.59）：本键是 reranker 相关性分，**与 `kb.route.min_top1_score`
+    〔RRF 序数分，Σ w/(rrf_k+rank)〕正交不复用、不可互相折算**。过滤面仅对已跑
+    rerank 且得分有效的 KB 卡生效（rerank 未跑/失败兜底/单条无分=null 不过滤——
+    没有分数≠不相关的证据）。子节缺失=合法（灰度安全）。
+    键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    min_rerank_score: float = Field(default=0.0, ge=0, le=1)
+    action: Literal["flag", "drop"] = "flag"
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @field_validator("min_rerank_score", mode="before")
+    @classmethod
+    def _check_min_rerank_score_not_bool(cls, value: Any) -> Any:
+        """布尔形态拒收（bool 是 int 子类，lax 会 coerce 成 1.0/0.0——阈值门
+        反向打开/静默关断，与整数键 _reject_non_int_forms 同一纪律）。"""
+        if isinstance(value, bool):
+            raise ValueError(
+                "kb.supply_floor.min_rerank_score：须为数字（布尔形态拒收）"
+            )
+        return value
+
+
 class KbSpec(BaseModel):
     """§3 kb 节（v1.43 M3 混合检索扩容，ADR-017）。
 
-    13 键：现行两键保留（top_k_per_query 弃用迁移沿 type_query_map 先例——告警 +
-    批次 4 切 per_query_top_k 后可删）+ 11 新键全部 Optional（**键缺失合法回落代码
-    缺省并告警，extra=allow 灰度安全**——契约校验规则条款；存量 Nacos 运行值 = 旧
-    2 键形态必须继续通过校验）。键在场时范围/形态越界拒收：
+    13 键基线（v1.46→15 键、v1.59 增 supply_floor→16 键）：现行两键保留（top_k_per_query
+    弃用迁移沿 type_query_map 先例——告警 + 批次 4 切 per_query_top_k 后可删）+ 新键全部
+    Optional（**键缺失合法回落代码缺省并告警，extra=allow 灰度安全**——契约校验规则条款；
+    存量 Nacos 运行值 = 旧 2 键形态必须继续通过校验）。键在场时范围/形态越界拒收：
     - 漏斗键正整数 + 范围（契约「已批准建议范围」+ 实现侧上界，见 KB_* 常量注）；
     - max_rerank_candidates ≥ kb_fuse_top_k（契约交叉约束）；
     - es_enabled / ocr_enabled 严格布尔（kill switch 防形态漂移）；
     - pdf_engine / ocr_engine 枚举（枚举外拒收）；
     - type_weights 8 值键全覆盖（QUERY_TYPES 同源）且各 [bm25_w, vec_w] 恰两数字 ≥0；
-    - chunk_size ≥ chunk_overlap ≥ 0（契约）；chunking 各值正整数 + 上界。
+    - chunk_size ≥ chunk_overlap ≥ 0（契约）；chunking 各值正整数 + 上界；
+    - supply_floor 子节（v1.59，KbSupplyFloorSpec——三键形态/值域/枚举）。
     键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
     """
 
@@ -1204,6 +1245,8 @@ class KbSpec(BaseModel):
     type_weights: dict[str, list[float]] | None = None
     chunking: KbChunkingSpec | None = None
     normalizer: KbNormalizerSpec | None = None
+    #: §3 v1.59（REQ-071）：KB 相关性硬底线子节（缺失回落代码缺省——G3 灰度安全）
+    supply_floor: KbSupplyFloorSpec | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1303,6 +1346,43 @@ class HitlNoiseFloorSpec(BaseModel):
         return _strict_bool_or_raise(value)
 
 
+class HitlLiteralVetSpec(BaseModel):
+    """§3 hitl.literal_vet（v1.59 REQ-071——专名字面验证；HitlNoiseFloorSpec 形态先例）。
+
+    - `enabled`：严格布尔（kill switch 防形态漂移；缺省 false=现状逐字节，不做字面
+      验证）；
+    - `stoplist`：字符串数组、**元素长度 2~64**、空数组合法——运营可扩充停用词，
+      与代码常量停用词表**并集**（Nacos 削不掉代码种子）；用于压掉 `fine-tuning`/
+      `zero-shot` 等连字符复合词误判。
+    判定语义（契约注，批 1 实施）：仅当该子问题探测出的**全部**专名 term 在 KB 语料
+    中字面全缺席时才判该子问题空（any present→不判空）；通道失败/超时/零 term 为
+    unknown 不判空（安全侧）；零 LLM（不引入判定模型键/提示词键）。局限：中文无
+    引号专名不在覆盖内。子节缺失=合法（灰度安全）。
+    键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    stoplist: list[str] = Field(default_factory=list)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @field_validator("stoplist")
+    @classmethod
+    def _check_stoplist_terms(cls, value: list[str]) -> list[str]:
+        """元素长度 2~64 字符（§3 v1.59 校验规则；空数组合法）。类型面由
+        `list[str]` 字段承担（非字符串元素 pydantic 即拒收）。"""
+        for term in value:
+            if not 2 <= len(term) <= 64:
+                raise ValueError(
+                    "hitl.literal_vet.stoplist：元素长度须 2~64 字符"
+                )
+        return value
+
+
 class HitlSpec(BaseModel):
     """§3 hitl 节（v1.50 B22 HITL 审批门；REQ-069/A54；ADR-019）。
 
@@ -1319,7 +1399,9 @@ class HitlSpec(BaseModel):
       不进门题型走现状 hybrid（「不进门」≠web 直达，hitl-OQ-15）；
     - 两个「动作」键语义区分（§3 v1.50 注）：`no_hit_action`=**门判零命中**后的
       去向（已裁决=web）；`on_timeout`=**弹窗后用户未回应**时的去向（hybrid=按
-      两者都要继续 / cancel=静默收尾 canceled）。
+      两者都要继续 / cancel=静默收尾 canceled）；
+    - `literal_vet` 子节（v1.59 REQ-071 专名字面验证，HitlLiteralVetSpec——enabled
+      严格布尔 + stoplist 字符串数组元素 2~64，缺失回落 enabled=false G3）。
     键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
     """
 
@@ -1337,6 +1419,8 @@ class HitlSpec(BaseModel):
     on_timeout: Literal["hybrid", "cancel"] = "hybrid"
     note_max_chars: int = Field(default=500, ge=100, le=1000)
     noise_floor: HitlNoiseFloorSpec | None = None
+    #: §3 v1.59（REQ-071）：专名字面验证子节（缺失回落代码缺省——G3 灰度安全）
+    literal_vet: HitlLiteralVetSpec | None = None
 
     @field_validator("enabled", "deep_enabled", "shadow", mode="before")
     @classmethod

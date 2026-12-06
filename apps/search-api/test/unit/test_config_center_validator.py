@@ -2001,11 +2001,220 @@ class TestKbSpecRules:
             assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), (
                 field
             )
-        for section in ("type_weights", "chunking", "normalizer"):
+        for section in ("type_weights", "chunking", "normalizer", "supply_floor"):
             for field in kb[section]:
                 assert not re.search(
                     r"key|secret|token|password", field, re.IGNORECASE
                 ), field
+
+
+class TestKbSupplyFloorSpecRules:
+    """§3 kb.supply_floor 子节（v1.59 REQ-071，KB 相关性硬底线）校验规则。
+
+    契约口径（nacos-config.md §3 v1.59）：`enabled` 严格布尔（kill switch 防形态
+    漂移，缺省 false=现状逐字节）；`min_rerank_score` number 且 0 ≤ x ≤ 1（为 0
+    不过滤，**布尔形态拒收**——bool 是 int 子类，防 True 被 lax coerce 成 1.0）；
+    `action` 枚举 flag|drop（枚举外拒收）；子节缺失=合法（回落代码缺省）。
+    """
+
+    # ---- 缺失与灰度兼容面 ----
+
+    def test_supply_floor_subsection_missing_allowed(self):
+        """supply_floor 子节缺失=合法（None——消费面回落 enabled=false G3）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["kb"].pop("supply_floor"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_supply_floor_partial_keys_accepted(self):
+        """部分键在场合法（缺键回落代码缺省；如只热更 enabled）。"""
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["kb"].update({"supply_floor": {"enabled": True}})
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_supply_floor_unknown_key_accepted_extra_allow(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["kb"]["supply_floor"].update({"future_key": 1}),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    # ---- 三键合法形态 ----
+
+    @pytest.mark.parametrize("action", ["flag", "drop"])
+    def test_supply_floor_full_form_accepted(self, action: str):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, a=action: p["kb"].update(
+                {
+                    "supply_floor": {
+                        "enabled": True,
+                        "min_rerank_score": 0.42,
+                        "action": a,
+                    }
+                }
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    # ---- enabled 严格布尔 ----
+
+    @pytest.mark.parametrize("bad", ["true", 1, "false", 0, None])
+    def test_supply_floor_enabled_non_bool_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["kb"]["supply_floor"].update({"enabled": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    # ---- min_rerank_score 值域与形态 ----
+
+    @pytest.mark.parametrize(
+        "value, legal",
+        [(0.0, True), (1.0, True), (0.42, True), (-0.1, False), (1.5, False)],
+    )
+    def test_supply_floor_min_rerank_score_bounds(self, value: Any, legal: bool):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, v=value: p["kb"]["supply_floor"].update({"min_rerank_score": v}),
+        )
+        if legal:
+            assert validate_asset(SPEC_DATA_ID, payload) == payload
+        else:
+            with pytest.raises(AssetValidationError):
+                validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize("bad", [True, False])
+    def test_supply_floor_min_rerank_score_bool_rejected(self, bad: bool):
+        """布尔形态拒收（bool 是 int 子类，pydantic lax 会 coerce 成 1.0/0.0）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["kb"]["supply_floor"].update({"min_rerank_score": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    # ---- action 枚举 ----
+
+    @pytest.mark.parametrize("bad", ["keep", "DROP", "", "both"])
+    def test_supply_floor_action_enum_rejected(self, bad: str):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["kb"]["supply_floor"].update({"action": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_supply_floor_non_object_rejected(self):
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["kb"].update({"supply_floor": "drop"})
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+
+class TestHitlLiteralVetSpecRules:
+    """§3 hitl.literal_vet 子节（v1.59 REQ-071，专名字面验证）校验规则。
+
+    契约口径（nacos-config.md §3 v1.59）：`enabled` 严格布尔（缺省 false=现状
+    逐字节）；`stoplist` 字符串数组、**元素长度 2~64**、空数组合法；子节缺失=
+    合法（灰度安全）。
+    """
+
+    # ---- 缺失与灰度兼容面 ----
+
+    def test_literal_vet_subsection_missing_allowed(self):
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["hitl"].pop("literal_vet"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_literal_vet_partial_keys_accepted(self):
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["hitl"].update({"literal_vet": {"enabled": True}})
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_literal_vet_unknown_key_accepted_extra_allow(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["hitl"]["literal_vet"].update({"future_key": 1}),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    # ---- 合法形态 ----
+
+    def test_literal_vet_full_form_accepted(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["hitl"].update(
+                {
+                    "literal_vet": {
+                        "enabled": True,
+                        "stoplist": ["fine-tuning", "zero-shot"],
+                    }
+                }
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_literal_vet_empty_stoplist_accepted(self):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["hitl"].update({"literal_vet": {"stoplist": []}}),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    # ---- enabled 严格布尔 ----
+
+    @pytest.mark.parametrize("bad", ["true", 1, "false", 0, None])
+    def test_literal_vet_enabled_non_bool_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["hitl"]["literal_vet"].update({"enabled": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    # ---- stoplist 形态与元素长度 ----
+
+    @pytest.mark.parametrize("bad", ["fine-tuning", {"term": "x"}, 1, None])
+    def test_literal_vet_stoplist_non_list_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["hitl"]["literal_vet"].update({"stoplist": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize("bad", [1, None, ["ok", 2], [True]])
+    def test_literal_vet_stoplist_non_string_element_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["hitl"]["literal_vet"].update({"stoplist": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize(
+        "term, legal",
+        [("a", False), ("ab", True), ("x" * 64, True), ("x" * 65, False), ("", False)],
+    )
+    def test_literal_vet_stoplist_element_length_bounds(self, term: str, legal: bool):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, t=term: p["hitl"]["literal_vet"].update({"stoplist": [t]}),
+        )
+        if legal:
+            assert validate_asset(SPEC_DATA_ID, payload) == payload
+        else:
+            with pytest.raises(AssetValidationError):
+                validate_asset(SPEC_DATA_ID, payload)
+
+    def test_literal_vet_non_object_rejected(self):
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["hitl"].update({"literal_vet": []})
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
 
 
 class TestHitlSpecRules:

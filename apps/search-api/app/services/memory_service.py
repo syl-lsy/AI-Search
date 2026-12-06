@@ -34,17 +34,19 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from langgraph.store.postgres.aio import AsyncPostgresStore
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.safety.sanitizer import PII_PLACEHOLDERS, PiiFinding, detect_pii
 from app.config_center import get_asset_center
 from app.config_center.validator import check_regex_rule
 from app.core.logger import AgentLog
-from app.db.models import MemoryEvent, UserMemorySettings
+from app.db.models import MemoryArchive, MemoryEvent, UserMemorySettings
 from app.exception import BadRequestException, MemoryDisabledException, NotFoundException
 from app.schemas.memory import (
     MemoryItem,
     MemoryItemValue,
+    MemoryProfileResponse,
     MemorySettingsResponse,
     MemorySettingsUpdateRequest,
 )
@@ -647,9 +649,19 @@ class MemoryService(BaseService):
         """记忆列表（memory-api.md §4.3；§3.4 内存排序分页——≤5k 全量取回）。
 
         q 存在 → 语义检索（asearch query 按 score desc）；缺省 → updated_at desc；
-        total 由内存计数。validity 缺省 current、传 all 取全部状态；category/origin
-        精确枚举过滤。
+        total 由内存计数。validity 缺省 current、传 all 取全部状态（store 侧无
+        validity 过滤——pending_review 亦是 store value 态，天然随 all 返回）；
+        category/origin 精确枚举过滤。
+
+        validity="archived"（v1.5 虚拟态）：memory_archive 归档表联表返回（§4.4
+        ——归档行不在 store、无向量列，q 语义检索不覆盖归档态，q 参数在本分支
+        忽略）；投影 validity="archived"（虚拟态与过滤面同义——value 内留存的是
+        归档时点失效态 stale/superseded/expired，非 API 虚拟态）。
         """
+        if validity == "archived":
+            return await self._list_archived_items(
+                user_id=user_id, category=category, origin=origin, limit=limit, offset=offset
+            )
         store_filter: dict[str, Any] = {}
         if validity != "all":
             store_filter["validity"] = validity
@@ -682,6 +694,79 @@ class MemoryService(BaseService):
         total = len(entries)
         page = entries[offset : offset + limit]
         return [entry[0] for entry in page], total
+
+    async def _list_archived_items(
+        self,
+        *,
+        user_id: str,
+        category: str | None,
+        origin: str | None,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[MemoryItem], int]:
+        """归档虚拟态列表（§4.4 联表展示）：user_id 归属过滤（ORM 表达式参数绑定，
+        零裸 SQL）+ category/origin 值内过滤 + updated_at desc + 内存分页。"""
+        rows = (
+            await self.db.scalars(
+                select(MemoryArchive).where(MemoryArchive.user_id == uuid_module.UUID(user_id))
+            )
+        ).all()
+        entries: list[MemoryItem] = []
+        for row in rows:
+            value = MemoryItemValue.model_validate(dict(row.value))
+            if category and value.category != category:
+                continue
+            if origin and value.origin != origin:
+                continue
+            entries.append(
+                MemoryItem(
+                    memory_id=str(row.memory_key),
+                    text=value.text,
+                    category=value.category,
+                    origin=value.origin,
+                    confidence=value.confidence,
+                    importance=value.importance,
+                    score_eff=None,
+                    validity="archived",
+                    superseded_by=str(value.superseded_by) if value.superseded_by else None,
+                    thread_id=str(value.thread_id) if value.thread_id else None,
+                    turn_id=str(value.turn_id) if value.turn_id else None,
+                    effective_at=value.effective_at,
+                    expires_at=value.expires_at,
+                    usage_count=value.usage_count,
+                    last_accessed_at=row.last_accessed_at,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                )
+            )
+        entries.sort(key=lambda item: item.updated_at, reverse=True)
+        return entries[offset : offset + limit], len(entries)
+
+    async def get_profile(self, user_id: str) -> MemoryProfileResponse:
+        """profile 卡查看（§4.10 P0）：单文档 ("users",uid,"profile")/"main"。
+
+        **读端点零开关门控**（不读 settings——§4.10「profile_enabled=false 时照常
+        返回既有文档」+ §0a 控制面照常可用）；未生成过/被清空 → 空文档占位
+        （markdown=""、updated_at=null）；updated_at 优先取 value 内契约列（§3.3），
+        缺失/非法回落 store item.updated_at 列。
+        """
+        item = await self._store.aget(self._profile_namespace(user_id), _PROFILE_KEY)
+        if item is None:
+            return MemoryProfileResponse(markdown="", updated_at=None)
+        value_dict = dict(item.value)
+        markdown = str(value_dict.get("markdown") or "")
+        updated_at: datetime | None = None
+        raw_updated = value_dict.get("updated_at")
+        if isinstance(raw_updated, datetime):
+            updated_at = raw_updated
+        elif isinstance(raw_updated, str) and raw_updated:
+            try:
+                updated_at = datetime.fromisoformat(raw_updated)
+            except ValueError:
+                updated_at = None
+        if updated_at is None:
+            updated_at = item.updated_at
+        return MemoryProfileResponse(markdown=markdown, updated_at=updated_at)
 
     async def get_item(self, *, user_id: str, memory_id: str) -> MemoryItem:
         """单条读取（§4.4：不存在或不属于当前用户→404001——namespace 归属即隔离）。"""

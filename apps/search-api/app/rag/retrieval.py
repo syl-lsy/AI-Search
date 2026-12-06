@@ -21,17 +21,27 @@ fast kb_search 节点与 deep 子代理 kb_search 工具共用同一封装（供
   embedding_enabled`（任一通道开启即 KB 可用）——**禁用 ∧ 组合**（「ES 已回填 25979
   chunks 但 embedding 未回填」的现实状态不得整腿误判不可用）；各腿按自身开关独立
   短路（短路判定在消费面 kb_search 节点，本模块提供矩阵读取纯函数）。
+- **专名字面验证器（REQ-071 A 段；plan §3.1(b) OQ-1 裁决=pg ILIKE）**：
+  `literal_exists/ literal_exists_batch` 是**子串语义**确定性原语（不受 ES jieba 分词
+  影响），事实源=pg：`kb_documents.title` ∪ `kb_chunks.content`（JOIN 带 **ready 门**
+  + **user_id 恒携带**——SA-4 用户域收口）；`%`/`_`/`\\` 在 term 侧转义（LIKE 缺省
+  转义符为反斜杠）；**单轮多子问题合并为一次查询**（VALUES + GROUP BY sq_index——
+  一轮一条往返）；独立短超时 1s，超时/失败异常上抛（调用方映射 unknown，不判空）。
 
 装配纪律：ES 走 get_es_client、DB 走 get_session_factory、embed 走 app.rag.embedding
 ——与生产路径同一工厂零分叉；凭据零打印（es_settings/litellm_settings 单例出口）；
 单测经构造参数注入假体（test_kb_retrieval / test_kb_search_node 零网络）。
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Callable
+
+import asyncio
 
 from sqlalchemy import text as sql_text
 
+from app.agent.nodes.kb_literal_vet import LITERAL_VET_TIMEOUT_S, literal_match_forms
 from app.db.session import get_session_factory
 from app.rag.embedding import embed_texts
 from app.rag.indexers.es_client import get_es_client
@@ -39,6 +49,7 @@ from app.rag.indexers.es_mapping import index_name
 
 __all__ = [
     "KbRetriever",
+    "LiteralCheck",
     "kb_available",
     "kb_channels_enabled",
     "get_kb_retriever",
@@ -56,7 +67,83 @@ _BM25_FIELDS: tuple[str, ...] = ("content", "heading_path^2", "content.en")
 #: ——两通道统一 ready 门。门值走绑定参数 :doc_status，非字面拼接（绑定纪律）
 _READY_STATUS = "ready"
 
+#: 字面验证短超时（与 agent/nodes/kb_literal_vet.LITERAL_VET_TIMEOUT_S 同值——
+#: 保留模块级别名便于测试注入与单点调整；R49 已知代价：ILIKE 全量扫描语料增长
+#: 后变慢，超阈值再上 pg_trgm GIN 索引（另开迁移））
+_LITERAL_VET_QUERY_TIMEOUT_S: float = LITERAL_VET_TIMEOUT_S
+
 _kb_retriever_instance: "KbRetriever | None" = None
+
+
+@dataclass(frozen=True)
+class LiteralCheck:
+    """单子问题字面验证结果（plan §3.1(b) `literal_exists` 返回形态）。
+
+    status = `ok`（查询完成，present 有语义）；调用方在**零 term** 场景不应调用本
+    方法（零 term 语义为 unknown，由探测侧判定）。通道失败/超时以异常上抛（不落
+    `present=False` 被解释成 absent——「检索失败不是零命中」）。
+    """
+
+    status: str
+    present: bool
+
+
+def _escape_like(value: str) -> str:
+    """LIKE/ILIKE 通配符转义：反斜杠先转义（防二次解释），再 `%`/`_`。
+
+    PostgreSQL LIKE 缺省转义符为反斜杠（standard_conforming_strings 下绑定值内的
+    反斜杠是字面字符，由 LIKE 模式解释层消费）——故显式 ESCAPE 子句不必要，但
+    必须在值侧把通配符转义；term 侧 `50%` 不得匹配任意串。
+    """
+    return (
+        value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+
+
+def _build_literal_exists_sql(
+    rows: Sequence[tuple[int, str]], *, user_id: Any
+) -> tuple[Any, dict[str, Any]]:
+    """字面验证合并查询（一轮一条 SQL）：VALUES(sq_index, pattern) + GROUP BY。
+
+    动态部分只有**占位符编号**（代码生成），term/pattern 全部走绑定参数（绑定纪律）；
+    两条命中腿：`kb_chunks.content`（JOIN kb_documents 过 ready 门）∪
+    `kb_documents.title`——任一命中该子问题即 present 面（bool_or）。
+    """
+    placeholders: list[str] = []
+    if user_id is None:
+        # P2-4：user_id 缺失不得退化成 str(None)="None" 的查询——退化查询查不到
+        # 任何行 → 被解释成 absent → 误判 no_hit；直接 raise（调用方既有异常
+        # 回落=unknown，不判空）
+        raise ValueError("literal_exists 需要 user_id（缺失不得退化为 str(None) 查询）")
+    params: dict[str, Any] = {"uid": str(user_id), "doc_status": _READY_STATUS}
+    for index, (sq_index, pattern) in enumerate(rows):
+        key = f"p{index}"
+        placeholders.append(f"({int(sq_index)}, CAST(:{key} AS text))")
+        # 子串语义 = 两侧锚定通配 + term 侧转义（`50%` 只找字面 `50%`，不做任意串）
+        params[key] = f"%{_escape_like(pattern)}%"
+    values_sql = ", ".join(placeholders)
+    stmt = sql_text(
+        "SELECT v.sq_index AS sq_index,"
+        " bool_or("
+        "   EXISTS ("
+        "     SELECT 1 FROM kb_chunks c"
+        "     JOIN kb_documents d ON d.id = c.kb_doc_id"
+        "     WHERE c.user_id = :uid"
+        "       AND d.user_id = :uid"
+        "       AND d.status = :doc_status"
+        "       AND c.content ILIKE v.pattern"
+        "   )"
+        "   OR EXISTS ("
+        "     SELECT 1 FROM kb_documents dt"
+        "     WHERE dt.user_id = :uid"
+        "       AND dt.status = :doc_status"
+        "       AND dt.title ILIKE v.pattern"
+        "   )"
+        " ) AS hit"
+        f" FROM (VALUES {values_sql}) AS v(sq_index, pattern)"
+        " GROUP BY v.sq_index"
+    )
+    return stmt, params
 
 
 def kb_channels_enabled(spec: Mapping[str, Any] | None) -> tuple[bool, bool]:
@@ -224,6 +311,53 @@ class KbRetriever:
         async with self._session_factory() as session:
             total = await session.scalar(stmt, {"uid": str(user_id)})
         return int(total or 0)
+
+    async def literal_exists_batch(
+        self, per_query_terms: Sequence[Sequence[str]], *, user_id: Any
+    ) -> list[bool | None]:
+        """专名字面验证批（REQ-071 A 段；**单轮多子问题合并为一次查询**）。
+
+        - 入参=逐子问题的**已归一化 term**（探测侧 `extract_proper_terms` 产物——
+          str 子类携带原大小写形态时按原形派生空格形）；
+          每 term 按 `literal_match_forms` 展开原形 + 空格形 + 压扁形，任一形命中
+          即该 term 字面存在（SQL 内**逐 term EXISTS 以 bool_or 聚合**为子问题级
+          命中面）；
+        - 返回逐子问题 `True`（present）/`False`（absent）/`None`（零 term，未检查
+          ——调用方映射 unknown，**永不判空**）；
+        - 零 term 子问题不进 VALUES 行；全部零 term → 零 SQL 调用；
+        - ready 门 + user_id 恒携带 + 通配符转义在 SQL/绑定值层；超时 1s；
+        查不通/超时异常上抛（调用方映射 unknown——R38 同向：失败≠零命中）。
+        """
+        rows: list[tuple[int, str]] = []
+        for sq_index, terms in enumerate(per_query_terms):
+            for term in terms:
+                # 不做 str() 强转：提取侧 str 子类携带原大小写形态（P2-1——驼峰/
+                # 字母数字空格形派生需要）；纯 str 入参行为不变
+                for form in literal_match_forms(term):
+                    rows.append((sq_index, form))
+        if not rows:
+            return [None] * len(per_query_terms)
+        stmt, params = _build_literal_exists_sql(rows, user_id=user_id)
+        async with asyncio.timeout(_LITERAL_VET_QUERY_TIMEOUT_S):
+            async with self._session_factory() as session:
+                result = await session.execute(stmt, params)
+                hit_rows = result.all()
+        hits = {int(row[0]): bool(row[1]) for row in hit_rows}
+        # 有 term 的子问题 = 已检查：SQL 未返回该分组行 ⇒ 全部 term 未命中（absent）；
+        # 零 term 子问题不进 SQL ⇒ None（未检查，调用方映射 unknown）
+        checked = {int(sq_index) for sq_index, _ in rows}
+        return [
+            hits.get(index, False) if index in checked else None
+            for index in range(len(per_query_terms))
+        ]
+
+    async def literal_exists(
+        self, terms: Sequence[str], *, user_id: Any
+    ) -> LiteralCheck:
+        """单子问题便捷形态（plan §3.1(b) 签名）；零 term 调用方不应使用（unknown
+        语义归探测侧）。查询完成即 `status="ok"`，失败/超时异常上抛。"""
+        flags = await self.literal_exists_batch([list(terms)], user_id=user_id)
+        return LiteralCheck(status="ok", present=bool(flags[0]))
 
 
 def get_kb_retriever() -> KbRetriever:

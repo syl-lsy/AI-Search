@@ -875,16 +875,20 @@ export type MemoryCategory = 'style' | 'source' | 'language' | 'region' | 'inter
 /** memory-data-model.md §1（origin 枚举） */
 export type MemoryOrigin = 'explicit' | 'extracted' | 'user_manual' | 'user_edit'
 
-/** memory-data-model.md §1（validity 软失效状态机） */
-export type MemoryValidity = 'current' | 'superseded' | 'stale' | 'expired'
+/** memory-data-model.md §1/§6（validity 软失效状态机；v1.5 增量 frontend-api.md §8.5 v1.51：
+ * pending_review=HITL 待裁决、archived=虚拟态（查询 memory_archive 归档表联表返回）——
+ * memory-api.md §4.3 v1.5 查询值域；M5 P0 期数据域天然仅四态，后两态随 P1 数据域出现） */
+export type MemoryValidity = 'current' | 'superseded' | 'stale' | 'expired' | 'pending_review' | 'archived'
 
 /** memory-api.md §2（channel 分流通道） */
 export type MemoryChannel = 'rewrite' | 'prompt' | 'profile'
 
-/** §4.1/4.2 记忆开关 */
+/** §4.1/4.2 记忆开关（v1.6 +profile_enabled——REQ-068 L2 画像 opt-in，默认 false；
+ * frontend-api.md §8.5 v1.51 镜像登记） */
 export interface MemorySettings {
   memory_enabled: boolean
   implicit_learning_enabled: boolean
+  profile_enabled: boolean
   updated_at: IsoTimestamp | null
 }
 
@@ -892,9 +896,11 @@ export interface MemorySettings {
 export interface UpdateMemorySettingsRequest {
   memory_enabled?: boolean
   implicit_learning_enabled?: boolean
+  profile_enabled?: boolean
 }
 
-/** §4.3/4.4 记忆条目（列表/单条/添加/编辑响应同构） */
+/** §4.3/4.4 记忆条目（列表/单条/添加/编辑响应同构；v1.5 +importance/score_eff——
+ * frontend-api.md §8.5 v1.51 镜像登记：score_eff 检索路径（q 存在）填充、缺省路径 null） */
 export interface MemoryItem {
   memory_id: Uuid
   /** 1~500 字符 */
@@ -902,6 +908,10 @@ export interface MemoryItem {
   category: MemoryCategory
   origin: MemoryOrigin
   confidence: number
+  /** v1.5（衰减基数，0~1；显式指令恒 1.0；后端必填 float 永不 null） */
+  importance: number
+  /** v1.5（score_eff = relevance × importance × confidence × decay——检索路径填充、缺省 null） */
+  score_eff: number | null
   validity: MemoryValidity
   superseded_by: Uuid | null
   /** 手工添加（4.5）无对话来源 → null */
@@ -1093,6 +1103,8 @@ export interface SseDoneEvent extends SseBase {
   cancel_reason?: CancelReason
   /** 仅 >0 时出现（M5；无痕轮恒不含） */
   memory_saved?: number
+  /** v1.32（REQ-068/A55，memory-api.md §5.1）：恒 true、仅显式指令命中 PII 门被硬拦的轮次出现，与 memory_saved 互补不同时出现（拦截轮 memory_saved 不出现）；无痕轮不产生（无痕门先短路）；前端消费 = toast「含敏感信息，未记住」（零原文回显——errors[] pii_rejected 为图内诊断零 payload） */
+  memory_pii_rejected?: boolean
   /** v1.48（M4 批次 2 D4，api.md §7.2）轮内非终态诊断聚合的 SSE 载体——形状与 §2.5 errors 同源 TurnDiagnosticItem[]（聚合计数 ≤50）；无诊断零键（不置 null，沿 v1.32 memory_pii_rejected 先例）；落 turn_events 可重放（§2.5 errors 自本载体重建）；前端零渲染义务（沿 TurnDetail.errors 同款判定） */
   diagnostics?: TurnDiagnosticItem[]
 }

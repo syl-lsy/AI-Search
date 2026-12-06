@@ -8,7 +8,8 @@ models/ 未落地或列漂移时本文件先红（TDD 红绿循环的契约锚�
 0001 范围护栏：后续迁移的增列（turns.incognito/memory_hits）在 0001 不得提前
 出现（turns.cancel_reason 已随 0008、turns.followups 已随 0009 落地，移出护栏、
 纳入 §1.3 逐列断言；sources.snapshot_id 已随 0012/m2_deep、sources.kb_doc_id/
-kb_chunk_ids 已随 0013/m3_kb 落地，移出护栏、纳入 §1.5 逐列断言）。
+kb_chunk_ids 已随 0013/m3_kb 落地，移出护栏、纳入 §1.5 逐列断言；sources.
+rerank_score 已随 0020/kb_rerank_score 落地〔REQ-071〕，同口径纳入）。
 """
 import uuid
 from typing import get_args
@@ -449,6 +450,7 @@ def test_sources_columns():
         "url",
         "snippet",
         "score",
+        "rerank_score",  # v1.32 增列（0020，REQ-071）
         "snapshot_id",  # M2 增列（0012）
         "kb_doc_id",  # M3 增列（0013）
         "kb_chunk_ids",  # M3 增列（0013）
@@ -482,6 +484,14 @@ def test_sources_columns():
     score = _col(sources, "score")
     assert isinstance(score.type, Numeric) and score.type.precision == 6
     assert score.type.scale == 4 and score.nullable is True
+
+    # rerank_score（§1.5 v1.32 增列，0020/kb_rerank_score，REQ-071）：同 6,4 精度、
+    # 可空（未跑/失败/单条无分=null）、无服务端默认（零回填）
+    rerank_score = _col(sources, "rerank_score")
+    assert isinstance(rerank_score.type, Numeric)
+    assert rerank_score.type.precision == 6 and rerank_score.type.scale == 4
+    assert rerank_score.nullable is True
+    assert rerank_score.server_default is None
 
     _assert_tz_now(_col(sources, "created_at"))
 
@@ -769,7 +779,8 @@ def test_kb_documents_columns():
 
 
 def test_kb_documents_indexes_and_no_fk():
-    """两索引（§1.7 DDL 原文）：user 过滤 + 新在前（DESC）+ 状态过滤；全表零 FK。
+    """索引（§1.7 DDL 原文 + 0021 trgm 增量）：user 过滤 + 新在前（DESC）+ 状态过滤
+    + 字面验证腿 title GIN trgm；全表零 FK。
 
     零 FK：契约 DDL 原文无 REFERENCES（user_id 裸 uuid）；级联删除走 service
     层编排（REQ-022 三存储级联），不经 db FK 链。
@@ -790,6 +801,15 @@ def test_kb_documents_indexes_and_no_fk():
         "user_id",
         "status",
     ]
+
+    # 0021（REQ-071 批 1.5 / ARCH §10 R49）：title ILIKE 走 trgm GIN——须与迁移
+    # 0021 同型（gin + gin_trgm_ops），否则 alembic check 报漂移
+    idx_title_trgm = _index(docs, "idx_kb_docs_title_trgm")
+    assert idx_title_trgm.unique is False
+    title_trgm_opts = idx_title_trgm.dialect_options["postgresql"]
+    assert title_trgm_opts["using"] == "gin"
+    assert title_trgm_opts["ops"] == {"title": "gin_trgm_ops"}
+    assert [str(e).split(".")[-1] for e in idx_title_trgm.expressions] == ["title"]
 
 
 def test_kb_chunks_columns():
@@ -843,7 +863,8 @@ def test_kb_chunks_columns():
 
 
 def test_kb_chunks_indexes_hnsw():
-    """唯一键 (kb_doc_id, chunk_index) + user 索引 + HNSW cosine（§1.8 DDL 原文）。
+    """唯一键 (kb_doc_id, chunk_index) + user 索引 + content GIN trgm + HNSW cosine
+    （§1.8 DDL 原文 + 0021 trgm 增量）。
 
     HNSW 参数 m=16/ef_construction=64（§3 决策：出厂即用无训练步；cosine 与
     rerank 语义一致；查询期 ef_search=40 由检索语句 SET LOCAL 承担，非索引面）。
@@ -860,6 +881,15 @@ def test_kb_chunks_indexes_hnsw():
     idx_user = _index(chunks, "idx_kb_chunks_user")
     assert idx_user.unique is False
     assert [str(e).split(".")[-1] for e in idx_user.expressions] == ["user_id"]
+
+    # 0021（REQ-071 批 1.5 / ARCH §10 R49）：content ILIKE（正文腿主代价源）走
+    # trgm GIN——须与迁移 0021 同型（gin + gin_trgm_ops），否则 alembic check 漂移
+    idx_content_trgm = _index(chunks, "idx_kb_chunks_content_trgm")
+    assert idx_content_trgm.unique is False
+    content_trgm_opts = idx_content_trgm.dialect_options["postgresql"]
+    assert content_trgm_opts["using"] == "gin"
+    assert content_trgm_opts["ops"] == {"content": "gin_trgm_ops"}
+    assert [str(e).split(".")[-1] for e in idx_content_trgm.expressions] == ["content"]
 
     hnsw = _index(chunks, "idx_kb_chunks_hnsw")
     assert hnsw.unique is False

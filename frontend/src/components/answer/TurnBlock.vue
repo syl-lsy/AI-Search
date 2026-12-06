@@ -16,6 +16,7 @@ import { computed, ref } from 'vue'
 import UiIcon from '@/components/icons/UiIcon.vue'
 import AnswerActions from '@/components/answer/AnswerActions.vue'
 import ApprovalRecall from '@/components/answer/ApprovalRecall.vue'
+import IncognitoTurnBanner from '@/components/answer/IncognitoTurnBanner.vue'
 import FollowupChips from '@/components/answer/FollowupChips.vue'
 import QuestionHoverActions from '@/components/answer/QuestionHoverActions.vue'
 import AnswerRenderer from '@/components/markdown/AnswerRenderer.vue'
@@ -148,6 +149,10 @@ const qActionsVisible = ref(false)
          canceled 轮组件内部整块不渲染——零审批痕迹；数据源 turn.approval approved 形态 +
          approvalPreviews 流式缓存 + awaiting_ms）；reselect emit 透传 AnswerView（v1.46 重选入口） -->
     <ApprovalRecall :turn="turn" @reselect="emit('reselect')" />
+
+    <!-- 无痕轮次条（M5/M6 批次 3，frontend-api §5 v1.3 行：turn.incognito〔发起 prefsStore +
+         2.5 对账双源〕为 true 时渲染；契约钉文案；回看态同渲染；REQ-036 常驻提示的轮内承载） -->
+    <IncognitoTurnBanner :incognito="turn.incognito === true" />
 
     <div class="status-row" data-testid="turn-status">
       <span

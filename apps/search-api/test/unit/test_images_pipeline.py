@@ -408,6 +408,8 @@ def _capture_emits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
         "emit_images",
         lambda images: captured.append(("images", images)),
     )
+    # REQ-071：rerank 分内部信号（零 SSE，sources 之前发射）——不参与本组位置断言
+    monkeypatch.setattr(fuse_module, "emit_rerank_scores", lambda scores: None, raising=False)
     monkeypatch.setattr(
         fuse_module,
         "emit_stage",

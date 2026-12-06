@@ -152,7 +152,10 @@ test.describe('A13 SSE 断线续传（REQ-005，非功能核心项）', () => {
     await page.reload()
     await expect(page.getByTestId('turn-block').first()).toBeVisible({ timeout: 15_000 })
     await page.goto(url)
-    // 剩余进度继续推进至终态
-    await expect(page.getByTestId('turn-status').first()).toContainText(/已完成|研究未完成/, { timeout: 300_000 })
+    // 剩余进度继续推进至终态（窗口对齐 deep 硬超时包络 600s——deep.turn_timeout_s 300→600
+    // 沉淀〔ARCH v1.72〕；M4 性能抽样 deep P95=557.5s、2026-12-05 复跑实测样本 338s completed
+    // 超 300s 旧窗致环境性失败，甄别受理后沿 conftest 30→60s 先例做断言窗加固；600s 内服务端
+    // 熔断必置终态，560s 留 test timeout 余量）
+    await expect(page.getByTestId('turn-status').first()).toContainText(/已完成|研究未完成/, { timeout: 560_000 })
   })
 })

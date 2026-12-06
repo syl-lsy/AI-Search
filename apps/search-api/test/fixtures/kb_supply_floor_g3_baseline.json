@@ -1,0 +1,253 @@
+{
+  "empty_candidates": {
+    "degraded": false,
+    "errors": null,
+    "fused_identity": [],
+    "fused_scores": [],
+    "rerank_documents": null,
+    "sources_batch": [],
+    "sources_total": 0
+  },
+  "kb_hit_rerank_failure": {
+    "degraded": "__absent__",
+    "errors": [
+      {
+        "reason": "rerank_fallback",
+        "stage": "search"
+      }
+    ],
+    "fused_identity": [
+      "https://web.example/low",
+      "https://web.example/mid"
+    ],
+    "fused_scores": [
+      0.9,
+      0.7
+    ],
+    "rerank_documents": [
+      "t:https://web.example/low",
+      "第一章",
+      "t:https://web.example/mid"
+    ],
+    "sources_batch": [
+      {
+        "kb_doc_id": null,
+        "ref_no": 1,
+        "score": 0.9,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/low",
+        "url": "https://web.example/low"
+      },
+      {
+        "kb_doc_id": null,
+        "ref_no": 2,
+        "score": 0.7,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/mid",
+        "url": "https://web.example/mid"
+      }
+    ],
+    "sources_total": 2
+  },
+  "kb_hit_rerank_success": {
+    "degraded": false,
+    "errors": null,
+    "fused_identity": [
+      "kb-2",
+      "https://web.example/mid"
+    ],
+    "fused_scores": [
+      0.03,
+      0.7
+    ],
+    "rerank_documents": [
+      "t:https://web.example/low",
+      "第一章",
+      "t:https://web.example/mid"
+    ],
+    "sources_batch": [
+      {
+        "kb_chunk_id": "kb-2",
+        "kb_doc_id": "doc-kb-2",
+        "ref_no": 1,
+        "score": 0.03,
+        "snapshot_available": false,
+        "snippet": "KB 正文 kb-2",
+        "source_type": "kb",
+        "title": "第一章",
+        "url": null
+      },
+      {
+        "kb_doc_id": null,
+        "ref_no": 2,
+        "score": 0.7,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/mid",
+        "url": "https://web.example/mid"
+      }
+    ],
+    "sources_total": 2
+  },
+  "kb_only_zero_supply_correction": {
+    "degraded": "__absent__",
+    "errors": [
+      {
+        "reason": "kb_only_fallback_web",
+        "stage": "search"
+      }
+    ],
+    "fused_identity": [],
+    "fused_scores": [],
+    "rerank_documents": null,
+    "sources_batch": [],
+    "sources_total": 0
+  },
+  "supply_floor_enabled_false_explicit": {
+    "degraded": false,
+    "errors": null,
+    "fused_identity": [
+      "https://web.example/mid",
+      "https://web.example/low",
+      "kb-2"
+    ],
+    "fused_scores": [
+      0.7,
+      0.9,
+      0.03
+    ],
+    "rerank_documents": [
+      "t:https://web.example/low",
+      "第一章",
+      "t:https://web.example/mid"
+    ],
+    "sources_batch": [
+      {
+        "kb_doc_id": null,
+        "ref_no": 1,
+        "score": 0.7,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/mid",
+        "url": "https://web.example/mid"
+      },
+      {
+        "kb_doc_id": null,
+        "ref_no": 2,
+        "score": 0.9,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/low",
+        "url": "https://web.example/low"
+      },
+      {
+        "kb_chunk_id": "kb-2",
+        "kb_doc_id": "doc-kb-2",
+        "ref_no": 3,
+        "score": 0.03,
+        "snapshot_available": false,
+        "snippet": "KB 正文 kb-2",
+        "source_type": "kb",
+        "title": "第一章",
+        "url": null
+      }
+    ],
+    "sources_total": 3
+  },
+  "supply_floor_min_zero_enabled": {
+    "degraded": false,
+    "errors": null,
+    "fused_identity": [
+      "https://web.example/mid",
+      "https://web.example/low",
+      "kb-2"
+    ],
+    "fused_scores": [
+      0.7,
+      0.9,
+      0.03
+    ],
+    "rerank_documents": [
+      "t:https://web.example/low",
+      "第一章",
+      "t:https://web.example/mid"
+    ],
+    "sources_batch": [
+      {
+        "kb_doc_id": null,
+        "ref_no": 1,
+        "score": 0.7,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/mid",
+        "url": "https://web.example/mid"
+      },
+      {
+        "kb_doc_id": null,
+        "ref_no": 2,
+        "score": 0.9,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/low",
+        "url": "https://web.example/low"
+      },
+      {
+        "kb_chunk_id": "kb-2",
+        "kb_doc_id": "doc-kb-2",
+        "ref_no": 3,
+        "score": 0.03,
+        "snapshot_available": false,
+        "snippet": "KB 正文 kb-2",
+        "source_type": "kb",
+        "title": "第一章",
+        "url": null
+      }
+    ],
+    "sources_total": 3
+  },
+  "web_only_passthrough": {
+    "degraded": false,
+    "errors": null,
+    "fused_identity": [
+      "https://web.example/0",
+      "https://web.example/1"
+    ],
+    "fused_scores": [
+      0.9,
+      0.89
+    ],
+    "rerank_documents": null,
+    "sources_batch": [
+      {
+        "kb_doc_id": null,
+        "ref_no": 1,
+        "score": 0.9,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/0",
+        "url": "https://web.example/0"
+      },
+      {
+        "kb_doc_id": null,
+        "ref_no": 2,
+        "score": 0.89,
+        "snapshot_available": false,
+        "snippet": "s",
+        "source_type": "web",
+        "title": "t:https://web.example/1",
+        "url": "https://web.example/1"
+      }
+    ],
+    "sources_total": 2
+  }
+}

@@ -6,8 +6,8 @@ import { isUuid } from '@/utils/guards'
 const VALID_THREAD_ID = '7d2f0a1e-1c3b-4e5a-9d8f-0a1b2c3d4e5f'
 
 describe('路由联装（frontend-api.md §1 页面映射 / §8.3 懒加载）', () => {
-  it('四页路由全部懒加载（component 为异步加载函数；§8.3）', () => {
-    expect(routes).toHaveLength(4)
+  it('五页路由全部懒加载（component 为异步加载函数；§8.3；M5 批次 3 增 /memory）', () => {
+    expect(routes).toHaveLength(5)
     for (const route of routes) {
       expect(typeof route.component).toBe('function')
     }
@@ -25,10 +25,11 @@ describe('路由联装（frontend-api.md §1 页面映射 / §8.3 懒加载）',
     }
   })
 
-  it('路径解析：/ /library /threads /thread/:threadId（§1 映射表）', async () => {
+  it('路径解析：/ /library /threads /memory /thread/:threadId（§1 映射表；M5 批次 3 增 /memory）', async () => {
     expect(router.resolve('/').name).toBe('home')
     expect(router.resolve('/library').name).toBe('library')
     expect(router.resolve('/threads').name).toBe('threads')
+    expect(router.resolve('/memory').name).toBe('memory')
 
     const answer = router.resolve(`/thread/${VALID_THREAD_ID}`)
     expect(answer.name).toBe('answer')

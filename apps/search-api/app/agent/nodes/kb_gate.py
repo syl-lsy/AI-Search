@@ -25,6 +25,13 @@
   ≠「没有」——调用方回落现状 hybrid，不判无）；部分通道成功照常参与判定；
   rerank 失败=异常上抛（异常与空结果在类型上分开，绝不落「空列表」分支被解释成
   零命中）；地板永不把非空候选变空除非两腿激活且均判空（缺省回落=不判无→现状口径）。
+- **专名字面验证腿（REQ-071 A 段；nacos §3 `hitl.literal_vet` v1.59 / api §7.4
+  v1.53 / data-model §1.20 v1.32）**：`enabled=true` 时逐子问题探测专名 term
+  （`kb_literal_vet.extract_proper_terms`——只看该子问题自身文本），一轮合并一次
+  pg 字面验证（`KbRetriever.literal_exists_batch`，ready 门 + user_id + 1s 超时）；
+  `absent`（≥1 term 且全未命中）→ 该子问题视同空（**与 noise_floor 为 OR 关系**）；
+  `present`/`unknown`（零 term/通道失败/超时）零行为面——**unknown 永不判空**。
+  `enabled=false` 或子节缺失=零探测零查询零新键（G3 现状逐字节）。
 """
 
 from collections.abc import Mapping, Sequence
@@ -39,9 +46,15 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
 
 from app.agent.graphs.signals import emit_stage
-from app.agent.guards import ensure_not_canceled
+from app.agent.guards import TurnCanceledSignal, ensure_not_canceled
 from app.agent.nodes.hitl_override import override_scope_of
 from app.agent.nodes.fuse_rerank import MODEL_MAPPING_CONFIG, rerank_via_gateway
+from app.agent.nodes.kb_literal_vet import (
+    LITERAL_VET_TIMEOUT_S,
+    LiteralVetOutcome,
+    extract_proper_terms,
+    literal_vet_outcome,
+)
 from app.agent.nodes.kb_search import _candidate_from_row
 from app.agent.nodes.merge_dedupe import rrf_fuse_kb
 from app.agent.safety.content_guard import ContentGuardConfig, filter_candidates
@@ -93,6 +106,10 @@ class GateQueryResult:
     - top_k_count：判定面条目数（floored → 0；hits_summary.subqueries[].top_k_count）；
     - top1_vector_sim / top1_rerank：地板两腿输入与 hits_summary.top1_score 留痕源
       （rerank 未跑/失败为 None；shadow 期记录分布供噪声地板标定，hitl-OQ-17）；
+    - literal_vet / literal_term_count：专名字面验证观测面（REQ-071 A 段——
+      `present|absent|unknown` + 探测 term 数，**不落 term 原文**）。None=该轮未跑
+      字面验证（`hitl.literal_vet.enabled=false`/子节缺失——键省略，G3）；absent
+      时本结果已按「该子问题视同空」清空（与 floor 同一出口，OR 关系）；
     - filter_errors：B15 注入过滤留痕（透传进门轮 errors[]，非降级）。
     """
 
@@ -104,6 +121,8 @@ class GateQueryResult:
     top1_vector_sim: float | None = None
     top1_rerank: float | None = None
     filter_errors: list[dict[str, Any]] = field(default_factory=list)
+    literal_vet: str | None = None
+    literal_term_count: int | None = None
 
 
 def evaluate_noise_floor(
@@ -155,6 +174,136 @@ def _floor_params(noise_floor: Mapping[str, Any] | None) -> tuple[bool, float, f
     return enabled, _threshold("vector_sim_min"), _threshold("rerank_top1_min")
 
 
+def _literal_vet_params(
+    section: Mapping[str, Any] | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """`hitl.literal_vet` 键族安全读取（严格布尔 + stoplist 域守卫——validator 拒收
+    之外的运行面第二道防线；畸形回落缺省=不验证）。返回 (enabled, stoplist)。"""
+    if not isinstance(section, Mapping):
+        return False, ()
+    enabled = section.get("enabled") is True  # 严格布尔读法（_floor_params 同判）
+    raw = section.get("stoplist")
+    stoplist: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, str) and 2 <= len(item) <= 64:
+                stoplist.append(item)
+    return enabled, tuple(stoplist)
+
+
+def _literal_observations(
+    outcome: LiteralVetOutcome | None,
+) -> tuple[str | None, int | None]:
+    """字面验证观测键投影（None=未启用——键省略，不置 null 不伪造）。"""
+    if outcome is None:
+        return None, None
+    return outcome.state, outcome.term_count
+
+
+@dataclass(frozen=True)
+class _PendingLiteralVet:
+    """并行字面验证腿的待取结果（P2-3 修复轮）。
+
+    `_run_literal_vet` 以共享任务与检索扇出同窗并发；每个子问题在检索重活完成后
+    从**同一任务**取自己的 outcome（await 共享 Task 幂等）——等待重叠在检索耗时
+    内，门段 wall 不再无条件叠加字面步（其自带 ≤1s 超时包络不变）。
+    """
+
+    task: "asyncio.Task[list[LiteralVetOutcome | None]]"
+    index: int
+
+    async def resolve(self) -> LiteralVetOutcome | None:
+        outcomes = await self.task
+        if not isinstance(outcomes, list) or self.index >= len(outcomes):
+            return None  # 形状防御（_run_literal_vet 恒返回等长 list）
+        return outcomes[self.index]
+
+
+async def _resolve_literal_vet(
+    value: LiteralVetOutcome | _PendingLiteralVet | None,
+) -> LiteralVetOutcome | None:
+    """`literal_vet` 入参归一（既有调用面传结果；门并发面传待取句柄）。"""
+    if isinstance(value, _PendingLiteralVet):
+        return await value.resolve()
+    return value
+
+
+def _settle_pending_literal_task(task: "asyncio.Task[list[LiteralVetOutcome | None]]") -> None:
+    """扇出异常/取消时收口共享字面验证任务（防悬挂任务/未取异常告警）。
+
+    成功路径各子问题已 await 同一任务（done）；此处仅兜底：未完成→cancel，
+    已完成→消费异常（异常语义已由检索侧 gather/上层异常收口面处理，不在此吞改）。
+    """
+    if not task.done():
+        task.cancel()
+    elif not task.cancelled():
+        task.exception()
+
+
+async def _run_literal_vet(
+    section: Mapping[str, Any] | None,
+    queries: Sequence[str],
+    *,
+    retriever: KbRetriever,
+    user_id: Any,
+) -> list[LiteralVetOutcome | None]:
+    """逐子问题专名探测 + 一轮合并字面验证（REQ-071 A 段，判定零 LLM）。
+
+    - `enabled=false`/子节缺失 → 逐子问题 None（零探测零查询——G3 键省略）；
+    - 探测零 term → unknown/term_count=0（**不进 SQL、永不判空**）；
+    - 一轮合并一次查询（`literal_exists_batch`；重活/超时/取消语义归方法自身 1s
+      包络，本函数再兜一层同一常量超时——注入假体亦受包络）；失败/超时/返回形状
+      不符 → 全部 unknown（R38 同向：「不知道」≠「没有」）；**取消信号穿透**；
+    - 结果严格布尔读取（True→present / False→absent / 非布尔→unknown）。
+    """
+    enabled, stoplist = _literal_vet_params(section)
+    if not enabled:
+        return [None] * len(queries)
+    terms_per_query = [extract_proper_terms(query, stoplist=stoplist) for query in queries]
+    if not any(terms_per_query):
+        return [
+            literal_vet_outcome(term_count=0, present=None) for _ in queries
+        ]
+    try:
+        async with asyncio.timeout(LITERAL_VET_TIMEOUT_S):
+            flags = await retriever.literal_exists_batch(
+                terms_per_query, user_id=user_id
+            )
+    except TurnCanceledSignal:
+        raise  # 取消非故障——不吞进 unknown（节点边界透传）
+    except Exception as exc:  # noqa: BLE001 —— 通道失败/超时=unknown 不判空（R38）
+        AgentLog(
+            message=(
+                "kb_literal_vet 字面验证失败回落 unknown（不判空）："
+                f"{type(exc).__name__}"
+            ),
+            graph="kb_gate",
+            node="kb_literal_vet",
+        ).warning()
+        return [
+            literal_vet_outcome(term_count=len(terms), present=None)
+            for terms in terms_per_query
+        ]
+    if not isinstance(flags, (list, tuple)) or len(flags) != len(queries):
+        # 返回形状不符（防御形态）：不猜测、不判空
+        AgentLog(
+            message="kb_literal_vet 验证结果形状不符回落 unknown（不判空）",
+            graph="kb_gate",
+            node="kb_literal_vet",
+        ).warning()
+        return [
+            literal_vet_outcome(term_count=len(terms), present=None)
+            for terms in terms_per_query
+        ]
+    return [
+        literal_vet_outcome(
+            term_count=len(terms),
+            present=flag if isinstance(flag, bool) else None,
+        )
+        for terms, flag in zip(terms_per_query, flags)
+    ]
+
+
 def _weights_or_default(type_weights: Sequence[float] | None) -> tuple[float, float]:
     """题型分轴安全读取（[bm25_w, vec_w] 恰两非负数字；畸形回落兜底档）。"""
     if not isinstance(type_weights, (list, tuple)) or len(type_weights) != 2:
@@ -184,17 +333,20 @@ async def retrieve_top_k_single_query(
     preview_rerank_cap: int = 3,
     noise_floor: Mapping[str, Any] | None = None,
     guards: ContentGuardConfig | None = None,
+    literal_vet: LiteralVetOutcome | _PendingLiteralVet | None = None,
 ) -> GateQueryResult:
     """单 query「检索到 Top K」可复用管线（门节点消费；kb_search 共享形态）。
 
     流程（ARCH §4.1 :485 组装路径）：双通道 gather 真并发（各腿自持包络）→
     `_candidate_from_row`（channel_rank 保留——RRF 分轴输入）→ filter_candidates
     （B15 顺序锁，drop 不计命中）→ rrf_fuse_kb → 【A3】RRF 空=判空零 rerank →
-    非空时仅 preview 子集 rerank（OQ-10）→ 多信号地板判定（视同空则清空条目）。
+    非空时仅 preview 子集 rerank（OQ-10）→ 多信号地板判定（视同空则清空条目）→
+    专名字面验证（`literal_vet.state=="absent"` 同样清空——与地板 OR 关系）。
 
     失败语义：全部启用通道失败 → `status="channel_failed"`（不判无）；rerank 失败
     → 异常上抛（R38——调用方回落现状 hybrid）；单通道失败 → 成功通道结果照常
-    （部分成功≠未知）。
+    （部分成功≠未知）。`literal_vet=None`（未启用）=零行为面（G3 现状逐字节）；
+    传 `_PendingLiteralVet`（门并发面）时仅在判定出口 await 共享任务（P2-3）。
     """
     weights = _weights_or_default(type_weights)
 
@@ -251,12 +403,17 @@ async def retrieve_top_k_single_query(
 
     if not fused:
         # A3 硬约束：RRF 空=判空、跳过 rerank（空 documents 裸调=网关 400）
+        literal_state, literal_terms = _literal_observations(
+            await _resolve_literal_vet(literal_vet)
+        )
         return GateQueryResult(
             status="ok",
             entries=[],
             top_k_count=0,
             top1_vector_sim=top1_vector_sim,
             filter_errors=filter_errors,
+            literal_vet=literal_state,
+            literal_term_count=literal_terms,
         )
 
     floor_enabled, vector_sim_min, rerank_top1_min = _floor_params(noise_floor)
@@ -293,17 +450,26 @@ async def retrieve_top_k_single_query(
         vector_top1_sim=top1_vector_sim,
         rerank_top1=top1_rerank,
     )
+    # 专名字面验证腿（REQ-071 A 段）：absent → 该子问题视同空（与地板 OR 关系）；
+    # 与 floor 同一出口（entries/preview 清空、top_k_count=0），verdict 聚合照常。
+    # P2-3：并发面在此取共享任务结果（检索重活已先完成，等待重叠在扇出内）。
+    literal_outcome = await _resolve_literal_vet(literal_vet)
+    literal_absent = literal_outcome is not None and literal_outcome.state == "absent"
+    empty = floored or literal_absent
+    literal_state, literal_terms = _literal_observations(literal_outcome)
 
-    entries = [] if floored else fused
+    entries = [] if empty else fused
     return GateQueryResult(
         status="ok",
         entries=entries,
-        preview_entries=[] if floored else scored_preview,
+        preview_entries=[] if empty else scored_preview,
         floored=floored,
         top_k_count=len(entries),
         top1_vector_sim=top1_vector_sim,
         top1_rerank=top1_rerank,
         filter_errors=filter_errors,
+        literal_vet=literal_state,
+        literal_term_count=literal_terms,
     )
 
 
@@ -532,21 +698,24 @@ def _audit_payload(
     gate_ms: int,
     query_type: str | None,
     noise_floor: Mapping[str, Any] | None,
+    literal_vet: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """审计形态 gate_payload（data-model §1.20 v1.24；shadow / no_hit 行专用）。
+    """审计形态 gate_payload（data-model §1.20 v1.24 / v1.32；shadow / no_hit 行专用）。
 
     **为 SSE `extra.hitl` 判定帧的超集**（判定帧四键 gate/verdict/subqueries/
     gate_ms 之外增 schema_version/form/mode/noise_floor），落库自含（标定脚本不
     依赖 SSE 帧/turn_events）：`{schema_version, form, mode, gate, verdict,
-    subqueries, gate_ms, query_type, noise_floor}`——`form="audit"` 恒在，与阶段 2
-    恢复形态按键集互斥（恢复形态无 form 键、本形态无
+    subqueries, gate_ms, query_type, noise_floor[, literal_vet]}`——`form="audit"` 恒在，
+    与阶段 2 恢复形态按键集互斥（恢复形态无 form 键、本形态无
     kb_candidates/rewritten_queries/planner）。`noise_floor` 为判定时刻实际消费的
     sanitized 三键快照（`_floor_params` 输出值，非 Nacos 原文——畸形值已回落
-    0.0/false）。`subqueries` 浅拷贝（与 hits_summary 等值但非同一对象——防未来
-    就地修改双向漂移）。纯落痕：verdict/action/事件面零触碰（G3）。
+    0.0/false）；`literal_vet` **仅启用时携带** `{enabled: true}`（v1.32 键可省
+    口径——enabled=false/子节缺失时整个键省略，不置 null）。`subqueries` 浅拷贝
+    （与 hits_summary 等值但非同一对象——防未来就地修改双向漂移）。纯落痕：
+    verdict/action/事件面零触碰（G3）。
     """
     floor_enabled, vector_sim_min, rerank_top1_min = _floor_params(noise_floor)
-    return {
+    payload: dict[str, Any] = {
         "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
         "form": "audit",
         "mode": mode,
@@ -561,6 +730,11 @@ def _audit_payload(
             "rerank_top1_min": rerank_top1_min,
         },
     }
+    literal_enabled, _ = _literal_vet_params(literal_vet)
+    if literal_enabled:
+        # 键可省口径（data-model §1.20 v1.32）：未启用时整个键省略
+        payload["literal_vet"] = {"enabled": True}
+    return payload
 
 
 async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
@@ -625,8 +799,20 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         }
 
     started = perf_counter()
+    literal_task: asyncio.Task[list[LiteralVetOutcome | None]] | None = None
     try:
         semaphore = asyncio.Semaphore(GATE_CONCURRENCY_LIMIT)
+        # 专名字面验证（REQ-071 A 段）：一轮合并一次 pg 查询（启用时）；失败/超时
+        # =unknown 不判空。**P2-3：与检索扇出同窗并发**（共享任务——各子问题在
+        # 检索重活后按 index 取结果；门段 wall 不再无条件叠加字面步）
+        literal_task = asyncio.create_task(
+            _run_literal_vet(
+                hitl.get("literal_vet"),
+                queries,
+                retriever=retriever,
+                user_id=state.get("user_id"),
+            )
+        )
 
         async def _one(index: int, query: str) -> GateQueryResult:
             async with semaphore:
@@ -650,6 +836,7 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
                     preview_rerank_cap=preview_count,
                     noise_floor=hitl.get("noise_floor"),
                     guards=load_content_guard_config(spec),
+                    literal_vet=_PendingLiteralVet(literal_task, index),
                 )
 
         results = list(await asyncio.gather(*(_one(i, q) for i, q in enumerate(queries))))
@@ -663,6 +850,10 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
             "kb_gate_action": "hybrid",
             "errors": [_gate_error("hitl_gate_error", {"stage": "kb_gate"})],
         }
+    finally:
+        # P2-3：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
+        if literal_task is not None:
+            _settle_pending_literal_task(literal_task)
     gate_ms = int((perf_counter() - started) * 1000)
 
     if any(result.status == "channel_failed" for result in results):
@@ -685,6 +876,10 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         # v1.24 向量腿落痕（纯观测键不参与 verdict；无值省略键——不置 null 不伪造）
         if result.top1_vector_sim is not None:
             entry["top1_vector_sim"] = result.top1_vector_sim
+        # v1.32 字面验证落痕（REQ-071；未启用时两键均省略——键可省口径）
+        if result.literal_vet is not None:
+            entry["literal_vet"] = result.literal_vet
+            entry["term_count"] = result.literal_term_count
         subqueries.append(entry)
     all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
@@ -736,6 +931,7 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
             gate_ms=gate_ms,
             query_type=_audit_query_type(state.get("query_type")),
             noise_floor=hitl.get("noise_floor"),
+            literal_vet=hitl.get("literal_vet"),
         ),
     }
     if not all_empty:
@@ -884,8 +1080,19 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
         }
 
     started = perf_counter()
+    literal_task: asyncio.Task[list[LiteralVetOutcome | None]] | None = None
     try:
         semaphore = asyncio.Semaphore(GATE_CONCURRENCY_LIMIT)
+        # 专名字面验证（REQ-071 A 段，deep 门同构）：一轮合并一次 pg 查询。
+        # P2-3：与检索扇出同窗并发（共享任务——各子问题检索重活后按 index 取结果）
+        literal_task = asyncio.create_task(
+            _run_literal_vet(
+                hitl.get("literal_vet"),
+                subtopics,
+                retriever=retriever,
+                user_id=state.get("user_id"),
+            )
+        )
 
         async def _one(index: int, subtopic: str) -> GateQueryResult:
             async with semaphore:
@@ -909,6 +1116,7 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
                     preview_rerank_cap=preview_count,
                     noise_floor=hitl.get("noise_floor"),
                     guards=load_content_guard_config(spec),
+                    literal_vet=_PendingLiteralVet(literal_task, index),
                 )
 
         results = list(await asyncio.gather(*(_one(i, s) for i, s in enumerate(subtopics))))
@@ -922,6 +1130,10 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
             "kb_gate_action": "hybrid",
             "errors": [_gate_error("hitl_gate_error", {"stage": "kb_gate"})],
         }
+    finally:
+        # P2-3：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
+        if literal_task is not None:
+            _settle_pending_literal_task(literal_task)
     gate_ms = int((perf_counter() - started) * 1000)
 
     if any(result.status == "channel_failed" for result in results):
@@ -943,6 +1155,10 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
         # v1.24 向量腿落痕（两门同构；无值省略键——不置 null 不伪造）
         if result.top1_vector_sim is not None:
             entry["top1_vector_sim"] = result.top1_vector_sim
+        # v1.32 字面验证落痕（两门同构；未启用时两键均省略）
+        if result.literal_vet is not None:
+            entry["literal_vet"] = result.literal_vet
+            entry["term_count"] = result.literal_term_count
         subqueries.append(entry)
     all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
@@ -1002,6 +1218,7 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
             gate_ms=gate_ms,
             query_type=_audit_query_type(state.get("query_type")),
             noise_floor=hitl.get("noise_floor"),
+            literal_vet=hitl.get("literal_vet"),
         ),
     }
     if not all_empty:

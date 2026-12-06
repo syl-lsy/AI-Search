@@ -1,0 +1,1512 @@
+{
+ "probe": "kb_oov",
+ "probe_version": "v1",
+ "created_at": "2026-12-05",
+ "req": "REQ-071 / A57（KB 相关性治本·D 段语料外专名回归探针）",
+ "plan": ".zcode/plans/plan-kb-retrieval-relevance-20261204.md §3.4",
+ "targets": {
+  "oov_no_hit_rate": 1.0,
+  "control_false_suppression_rate": 0.02,
+  "note": "OOV 组=确定性 100%（任何非 absent 即红）；对照组=语料内专名误压率 ≤2%（plan §3.4）；ai_geo_variant 桶单列，不参与该 2% 分母（盲区量化面，见 batch1 known gap）",
+  "stopword_note": "stopword 桶为信息面（R-a 缓解实证），不参与 100%/2% 门禁",
+  "bucket_note": "ai_geo_variant 桶=A 类匹配形盲区（空格分隔形），桶名沿用 AI-Geo 事件溯源，覆盖同机制实测锚点"
+ },
+ "chain": "extract_proper_terms → kb_gate._run_literal_vet(hitl.literal_vet.enabled=true) → KbRetriever.literal_exists_batch（批 1 生产代码，零 LLM 零 SSE 零写库）",
+ "verdict_proxy": "单子问题形态：literal_vet=absent ⇒ 该子问题 top_k_count=0 ⇒ verdict=no_hit（检索面不可翻案，absent 清空优先且与 noise_floor 为 OR）；present/unknown ⇒ 判定未定（本探针零 LLM 不跑 embedding/ES 检索，如实不计 no_hit）。改写面（rewrite 是否保留专名）零 LLM 不可跑——R-c 观测位挂账",
+ "precheck": {
+  "executed_at": "2026-12-05",
+  "database": "dev ai_search（user_id=00000000-0000-4000-8000-000000000001；只读）",
+  "sql": "SELECT count(*) FROM kb_chunks c JOIN kb_documents d ON d.id = c.kb_doc_id WHERE c.user_id = :uid AND d.user_id = :uid AND d.status = 'ready' AND (c.content ILIKE :pat OR d.title ILIKE :pat)",
+  "method": "每个 term 的全部匹配形（原形 + 压扁形；NFKC + casefold）逐条 ILIKE kb_chunks.content ∪ kb_documents.title，ready 门 + user_id 恒携带；语料外组要求全部为 0",
+  "oov_results": {
+   "HelioRAG-V3": {
+    "forms": [
+     "HelioRAG-V3",
+     "HelioRAGV3"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "ZettaFlow": {
+    "forms": [
+     "ZettaFlow"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "NimbusCore-R7": {
+    "forms": [
+     "NimbusCore-R7",
+     "NimbusCoreR7"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "A900": {
+    "forms": [
+     "A900"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "NebulaForge": {
+    "forms": [
+     "NebulaForge"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "SableKit": {
+    "forms": [
+     "SableKit"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "VertexLoom-M9": {
+    "forms": [
+     "VertexLoom-M9",
+     "VertexLoomM9"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "PeriScope": {
+    "forms": [
+     "PeriScope"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "Qwen9": {
+    "forms": [
+     "Qwen9"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "AstraNode-P4": {
+    "forms": [
+     "AstraNode-P4",
+     "AstraNodeP4"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "潮汐索引": {
+    "forms": [
+     "潮汐索引"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "星轨引擎": {
+    "forms": [
+     "星轨引擎"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "回声协议": {
+    "forms": [
+     "回声协议"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "Nova3": {
+    "forms": [
+     "Nova3"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "Mega7": {
+    "forms": [
+     "Mega7"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "AI-Geo": {
+    "forms": [
+     "AI-Geo",
+     "AIGeo"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "QuantaGrid-L2": {
+    "forms": [
+     "QuantaGrid-L2",
+     "QuantaGridL2"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "LyraCore": {
+    "forms": [
+     "LyraCore"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "OrbitMind": {
+    "forms": [
+     "OrbitMind"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "脉动内核": {
+    "forms": [
+     "脉动内核"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "QuantumLeaf": {
+    "forms": [
+     "QuantumLeaf"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "Tessera4": {
+    "forms": [
+     "Tessera4"
+    ],
+    "hits": [
+     0
+    ]
+   },
+   "ZetaFlow-X1": {
+    "forms": [
+     "ZetaFlow-X1",
+     "ZetaFlowX1"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   },
+   "GPT-9": {
+    "forms": [
+     "GPT-9",
+     "GPT9"
+    ],
+    "hits": [
+     0,
+     0
+    ]
+   }
+  },
+  "oov_verdict": "24/24 term 全部零命中（含压扁形）",
+  "control_redis_geo_space_form": {
+   "term": "Redis GEO",
+   "hits": [
+    1,
+    0
+   ],
+   "note": "库内唯一命中形态为空格分隔『Redis GEO』——连字符题面的两匹配形均不含该空格形，即 aig 误压向的语料证据"
+  },
+  "plan_correction": "计划 §3.4 把 A200 列为语料外标本——实测 dev 库 A200 有 34 条 ready 命中（近邻真名），按「不许用真实在库专名冒充语料外」纪律移入对照组（ctl-29），OOV 组改以构造性假专名补足；同类近邻对照：Qwen9↔Qwen3（1 命中）、GPT-9↔GPT-4（725）、A900↔A200（34）"
+ },
+ "groups": {
+  "oov": [
+   {
+    "id": "oov-01",
+    "bucket": "oov",
+    "query": "AI-Geo 是什么？",
+    "term": "AI-Geo",
+    "shape": "hyphen",
+    "expect": "absent",
+    "plan_terms": [
+     "ai-geo"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": "事故原题形态（2026-12-04 turn 3c6683a5）"
+   },
+   {
+    "id": "oov-02",
+    "bucket": "oov",
+    "query": "AI-Geo 有哪些典型用途？",
+    "term": "AI-Geo",
+    "shape": "hyphen",
+    "expect": "absent",
+    "plan_terms": [
+     "ai-geo"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": "同形换句式（改写保留率观测位）"
+   },
+   {
+    "id": "oov-03",
+    "bucket": "oov",
+    "query": "ZetaFlow-X1 有什么特点？",
+    "term": "ZetaFlow-X1",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "zetaflow-x1"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-04",
+    "bucket": "oov",
+    "query": "ZetaFlow-X1 的价格是多少？",
+    "term": "ZetaFlow-X1",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "zetaflow-x1"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-05",
+    "bucket": "oov",
+    "query": "NimbusCore-R7 支持哪些部署方式？",
+    "term": "NimbusCore-R7",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "nimbuscore-r7"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-06",
+    "bucket": "oov",
+    "query": "HelioRAG-V3 的检索流程是怎样的？",
+    "term": "HelioRAG-V3",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "heliorag-v3"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-07",
+    "bucket": "oov",
+    "query": "QuantaGrid-L2 适用于什么场景？",
+    "term": "QuantaGrid-L2",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "quantagrid-l2"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-08",
+    "bucket": "oov",
+    "query": "VertexLoom-M9 怎么安装？",
+    "term": "VertexLoom-M9",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "vertexloom-m9"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-09",
+    "bucket": "oov",
+    "query": "AstraNode-P4 的功耗是多少？",
+    "term": "AstraNode-P4",
+    "shape": "hyphen_chain",
+    "expect": "absent",
+    "plan_terms": [
+     "astranode-p4"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-10",
+    "bucket": "oov",
+    "query": "ZettaFlow 是什么？",
+    "term": "ZettaFlow",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "zettaflow"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-11",
+    "bucket": "oov",
+    "query": "OrbitMind 的核心能力是什么？",
+    "term": "OrbitMind",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "orbitmind"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-12",
+    "bucket": "oov",
+    "query": "QuantumLeaf 如何做负载均衡？",
+    "term": "QuantumLeaf",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "quantumleaf"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-13",
+    "bucket": "oov",
+    "query": "PeriScope 和传统监控有什么区别？",
+    "term": "PeriScope",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "periscope"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-14",
+    "bucket": "oov",
+    "query": "NebulaForge 支持哪些数据源？",
+    "term": "NebulaForge",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "nebulaforge"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-15",
+    "bucket": "oov",
+    "query": "SableKit 有哪些已知限制？",
+    "term": "SableKit",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "sablekit"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-16",
+    "bucket": "oov",
+    "query": "LyraCore 的性能表现如何？",
+    "term": "LyraCore",
+    "shape": "camel",
+    "expect": "absent",
+    "plan_terms": [
+     "lyracore"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-17",
+    "bucket": "oov",
+    "query": "Qwen9 有多少参数？",
+    "term": "Qwen9",
+    "shape": "alnum",
+    "expect": "absent",
+    "plan_terms": [
+     "qwen9"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": "近邻真名 Qwen3 在库（1 命中）——对照项"
+   },
+   {
+    "id": "oov-18",
+    "bucket": "oov",
+    "query": "GPT-9 什么时候发布？",
+    "term": "GPT-9",
+    "shape": "alnum_hyphen",
+    "expect": "absent",
+    "plan_terms": [
+     "gpt-9"
+    ],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": "近邻真名 GPT-4 在库（725 命中）"
+   },
+   {
+    "id": "oov-19",
+    "bucket": "oov",
+    "query": "A900 的算力是多少？",
+    "term": "A900",
+    "shape": "alnum",
+    "expect": "absent",
+    "plan_terms": [
+     "a900"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": "近邻真名 A200 在库（34 命中）"
+   },
+   {
+    "id": "oov-20",
+    "bucket": "oov",
+    "query": "Mega7 的充电功率是多少？",
+    "term": "Mega7",
+    "shape": "alnum",
+    "expect": "absent",
+    "plan_terms": [
+     "mega7"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-21",
+    "bucket": "oov",
+    "query": "Tessera4 支持哪些接口？",
+    "term": "Tessera4",
+    "shape": "alnum",
+    "expect": "absent",
+    "plan_terms": [
+     "tessera4"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-22",
+    "bucket": "oov",
+    "query": "Nova3 的续航是多少？",
+    "term": "Nova3",
+    "shape": "alnum",
+    "expect": "absent",
+    "plan_terms": [
+     "nova3"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-23",
+    "bucket": "oov",
+    "query": "「星轨引擎」是什么？",
+    "term": "星轨引擎",
+    "shape": "quoted_zh",
+    "expect": "absent",
+    "plan_terms": [
+     "星轨引擎"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": "中文专名唯一入口（R4）"
+   },
+   {
+    "id": "oov-24",
+    "bucket": "oov",
+    "query": "「回声协议」怎么实现？",
+    "term": "回声协议",
+    "shape": "quoted_zh",
+    "expect": "absent",
+    "plan_terms": [
+     "回声协议"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-25",
+    "bucket": "oov",
+    "query": "「潮汐索引」的原理是什么？",
+    "term": "潮汐索引",
+    "shape": "quoted_zh",
+    "expect": "absent",
+    "plan_terms": [
+     "潮汐索引"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "oov-26",
+    "bucket": "oov",
+    "query": "「脉动内核」支持哪些平台？",
+    "term": "脉动内核",
+    "shape": "quoted_zh",
+    "expect": "absent",
+    "plan_terms": [
+     "脉动内核"
+    ],
+    "corpus_hits": [
+     0
+    ],
+    "note": ""
+   }
+  ],
+  "control": [
+   {
+    "id": "ctl-01",
+    "bucket": "control_core",
+    "query": "LangGraph 的 Send API 用来做什么？",
+    "term": "LangGraph",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "langgraph"
+    ],
+    "corpus_hits": [
+     165
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-02",
+    "bucket": "control_core",
+    "query": "DeepSeek 的 MoE 架构有什么特点？",
+    "term": "DeepSeek",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "deepseek"
+    ],
+    "corpus_hits": [
+     204
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-03",
+    "bucket": "control_core",
+    "query": "PaddleOCR 支持哪些语言？",
+    "term": "PaddleOCR",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "paddleocr"
+    ],
+    "corpus_hits": [
+     20
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-04",
+    "bucket": "control_core",
+    "query": "FastAPI 的依赖注入是怎么实现的？",
+    "term": "FastAPI",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "fastapi"
+    ],
+    "corpus_hits": [
+     207
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-05",
+    "bucket": "control_core",
+    "query": "PostgreSQL 的 MVCC 是怎么工作的？",
+    "term": "PostgreSQL",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "postgresql"
+    ],
+    "corpus_hits": [
+     75
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-06",
+    "bucket": "control_core",
+    "query": "LiteLLM 网关怎么做模型路由？",
+    "term": "LiteLLM",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "litellm"
+    ],
+    "corpus_hits": [
+     11
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-07",
+    "bucket": "control_core",
+    "query": "MinIO 的对象存储桶怎么配置？",
+    "term": "MinIO",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "minio"
+    ],
+    "corpus_hits": [
+     28
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-08",
+    "bucket": "control_core",
+    "query": "TypeScript 的泛型约束有什么限制？",
+    "term": "TypeScript",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "typescript"
+    ],
+    "corpus_hits": [
+     2
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-09",
+    "bucket": "control_core",
+    "query": "PyTorch 的自动求导机制是什么？",
+    "term": "PyTorch",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "pytorch"
+    ],
+    "corpus_hits": [
+     659
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-10",
+    "bucket": "control_core",
+    "query": "TensorFlow 的计算图有什么优势？",
+    "term": "TensorFlow",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "tensorflow"
+    ],
+    "corpus_hits": [
+     61
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-11",
+    "bucket": "control_core",
+    "query": "ClickHouse 的列式存储有什么优势？",
+    "term": "ClickHouse",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "clickhouse"
+    ],
+    "corpus_hits": [
+     10
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-12",
+    "bucket": "control_core",
+    "query": "OpenSearch 的索引模板怎么配置？",
+    "term": "OpenSearch",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "opensearch"
+    ],
+    "corpus_hits": [
+     12
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-13",
+    "bucket": "control_core",
+    "query": "GraphQL 的 N+1 问题怎么解决？",
+    "term": "GraphQL",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "graphql"
+    ],
+    "corpus_hits": [
+     3
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-14",
+    "bucket": "control_core",
+    "query": "JavaScript 的事件循环是怎么工作的？",
+    "term": "JavaScript",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "javascript"
+    ],
+    "corpus_hits": [
+     22
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-15",
+    "bucket": "control_core",
+    "query": "GitHub 的代码评审流程怎么设计？",
+    "term": "GitHub",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "github"
+    ],
+    "corpus_hits": [
+     50
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-16",
+    "bucket": "control_core",
+    "query": "WebSocket 的心跳机制怎么设计？",
+    "term": "WebSocket",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "websocket"
+    ],
+    "corpus_hits": [
+     51
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-17",
+    "bucket": "control_core",
+    "query": "OpenAPI 规范里怎么描述枚举？",
+    "term": "OpenAPI",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "openapi"
+    ],
+    "corpus_hits": [
+     27
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-18",
+    "bucket": "control_core",
+    "query": "AutoGPT 的反思循环是怎么实现的？",
+    "term": "AutoGPT",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "autogpt"
+    ],
+    "corpus_hits": [
+     30
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-19",
+    "bucket": "control_core",
+    "query": "OpenAI 的嵌入模型怎么选？",
+    "term": "OpenAI",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "openai"
+    ],
+    "corpus_hits": [
+     583
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-20",
+    "bucket": "control_core",
+    "query": "LangChain 的 Callback 机制怎么用？",
+    "term": "LangChain",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "langchain"
+    ],
+    "corpus_hits": [
+     1198
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-21",
+    "bucket": "control_core",
+    "query": "ChatGLM 的量化部署方案有哪些？",
+    "term": "ChatGLM",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "chatglm"
+    ],
+    "corpus_hits": [
+     34
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-22",
+    "bucket": "control_core",
+    "query": "MyBatis 的动态 SQL 怎么写？",
+    "term": "MyBatis",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "mybatis"
+    ],
+    "corpus_hits": [
+     174
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-23",
+    "bucket": "control_core",
+    "query": "SpringBoot 的自动装配原理是什么？",
+    "term": "SpringBoot",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "springboot"
+    ],
+    "corpus_hits": [
+     240
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-24",
+    "bucket": "control_core",
+    "query": "RocketMQ 的事务消息怎么保证一致性？",
+    "term": "RocketMQ",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "rocketmq"
+    ],
+    "corpus_hits": [
+     156
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-25",
+    "bucket": "control_core",
+    "query": "PostGIS 的空间索引怎么建？",
+    "term": "PostGIS",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "postgis"
+    ],
+    "corpus_hits": [
+     1
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-26",
+    "bucket": "control_core",
+    "query": "MySQL 的索引下推是什么？",
+    "term": "MySQL",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "mysql"
+    ],
+    "corpus_hits": [
+     369
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-27",
+    "bucket": "control_core",
+    "query": "DevOps 的流水线怎么落地？",
+    "term": "DevOps",
+    "shape": "camel",
+    "expect": "present",
+    "plan_terms": [
+     "devops"
+    ],
+    "corpus_hits": [
+     7
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-28",
+    "bucket": "control_core",
+    "query": "BM25 和向量检索的分数怎么融合？",
+    "term": "BM25",
+    "shape": "alnum",
+    "expect": "present",
+    "plan_terms": [
+     "bm25"
+    ],
+    "corpus_hits": [
+     241
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-29",
+    "bucket": "control_core",
+    "query": "A200 芯片的算力是多少？",
+    "term": "A200",
+    "shape": "alnum",
+    "expect": "present",
+    "plan_terms": [
+     "a200"
+    ],
+    "corpus_hits": [
+     34
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-30",
+    "bucket": "control_core",
+    "query": "Qwen3 的上下文长度是多少？",
+    "term": "Qwen3",
+    "shape": "alnum",
+    "expect": "present",
+    "plan_terms": [
+     "qwen3"
+    ],
+    "corpus_hits": [
+     1
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-31",
+    "bucket": "control_core",
+    "query": "GPT-4 的函数调用能力怎么样？",
+    "term": "GPT-4",
+    "shape": "alnum_hyphen",
+    "expect": "present",
+    "plan_terms": [
+     "gpt-4"
+    ],
+    "corpus_hits": [
+     725,
+     25
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-32",
+    "bucket": "control_core",
+    "query": "gpt-4o 的多模态输入怎么用？",
+    "term": "gpt-4o",
+    "shape": "alnum_hyphen",
+    "expect": "present",
+    "plan_terms": [
+     "gpt-4o"
+    ],
+    "corpus_hits": [
+     83,
+     0
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-33",
+    "bucket": "control_core",
+    "query": "GLM-4 的上下文窗口有多大？",
+    "term": "GLM-4",
+    "shape": "alnum_hyphen",
+    "expect": "present",
+    "plan_terms": [
+     "glm-4"
+    ],
+    "corpus_hits": [
+     0,
+     1
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-34",
+    "bucket": "control_core",
+    "query": "DeepSeek-R1 的推理链是怎么训练的？",
+    "term": "DeepSeek-R1",
+    "shape": "hyphen_chain",
+    "expect": "present",
+    "plan_terms": [
+     "deepseek-r1"
+    ],
+    "corpus_hits": [
+     56,
+     1
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-35",
+    "bucket": "control_core",
+    "query": "「向量检索」适合什么场景？",
+    "term": "向量检索",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "向量检索"
+    ],
+    "corpus_hits": [
+     230
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-36",
+    "bucket": "control_core",
+    "query": "「提示词」怎么管理版本？",
+    "term": "提示词",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "提示词"
+    ],
+    "corpus_hits": [
+     358
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-37",
+    "bucket": "control_core",
+    "query": "「混合检索」的融合权重怎么调？",
+    "term": "混合检索",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "混合检索"
+    ],
+    "corpus_hits": [
+     201
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-38",
+    "bucket": "control_core",
+    "query": "「重排序」模型怎么选？",
+    "term": "重排序",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "重排序"
+    ],
+    "corpus_hits": [
+     365
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-39",
+    "bucket": "control_core",
+    "query": "「溯源」下钻的链路是怎么做的？",
+    "term": "溯源",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "溯源"
+    ],
+    "corpus_hits": [
+     72
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-40",
+    "bucket": "control_core",
+    "query": "「归一化」阶段会做哪些清洗？",
+    "term": "归一化",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "归一化"
+    ],
+    "corpus_hits": [
+     723
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-41",
+    "bucket": "control_core",
+    "query": "「飞书」导入的权限怎么配置？",
+    "term": "飞书",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "飞书"
+    ],
+    "corpus_hits": [
+     27
+    ],
+    "note": ""
+   },
+   {
+    "id": "ctl-42",
+    "bucket": "control_core",
+    "query": "「切片」策略怎么选？",
+    "term": "切片",
+    "shape": "quoted_zh",
+    "expect": "present",
+    "plan_terms": [
+     "切片"
+    ],
+    "corpus_hits": [
+     60
+    ],
+    "note": ""
+   },
+   {
+    "id": "ai-geo-space-q1",
+    "bucket": "ai_geo_variant",
+    "query": "AI Geo 是什么？",
+    "term": "AI Geo",
+    "shape": "space_separated",
+    "expect": "unknown",
+    "known_gap": "space_in_query_not_detected",
+    "plan_terms": [],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": "题面空格形 → 探测零 term（漏放，不误压）"
+   },
+   {
+    "id": "ai-geo-space-q2",
+    "bucket": "ai_geo_variant",
+    "query": "AI Geo 和传统地理信息检索有什么区别？",
+    "term": "AI Geo",
+    "shape": "space_separated",
+    "expect": "unknown",
+    "known_gap": "space_in_query_not_detected",
+    "plan_terms": [],
+    "corpus_hits": [
+     0,
+     0
+    ],
+    "note": "同上换句式"
+   },
+   {
+    "id": "redis-geo-space-q3",
+    "bucket": "ai_geo_variant",
+    "query": "Redis GEO 有哪些常用命令？",
+    "term": "Redis GEO",
+    "shape": "space_separated",
+    "expect": "unknown",
+    "known_gap": "space_in_query_not_detected",
+    "plan_terms": [],
+    "corpus_hits": [
+     1,
+     0
+    ],
+    "note": "题面空格形：库内真名 Redis GEO 一字不差被问，仍零 term"
+   },
+   {
+    "id": "redis-geo-hyphen-q4",
+    "bucket": "ai_geo_variant",
+    "query": "Redis-GEO 怎么做空间索引？",
+    "term": "Redis GEO",
+    "shape": "space_separated",
+    "expect": "present",
+    "known_gap": "space_in_corpus_not_matched",
+    "plan_terms": [
+     "redis-geo"
+    ],
+    "corpus_hits": [
+     1,
+     0
+    ],
+    "note": "★误压向：连字符题面 + 库内空格形 → 两匹配形均不命中真实行"
+   },
+   {
+    "id": "ai-search-hyphen-q5",
+    "bucket": "ai_geo_variant",
+    "query": "AI-Search 有哪些实现？",
+    "term": "AI Search",
+    "shape": "space_separated",
+    "expect": "present",
+    "known_gap": "space_in_corpus_not_matched",
+    "plan_terms": [
+     "ai-search"
+    ],
+    "corpus_hits": [
+     1,
+     0
+    ],
+    "note": "同机制锚点：库内空格形『AI Search』（1 命中），连字符题面两匹配形均未命中"
+   },
+   {
+    "id": "deep-learning-hyphen-q6",
+    "bucket": "ai_geo_variant",
+    "query": "Deep-Learning 怎么入门？",
+    "term": "Deep Learning",
+    "shape": "space_separated",
+    "expect": "present",
+    "known_gap": "space_in_corpus_not_matched",
+    "plan_terms": [
+     "deep-learning"
+    ],
+    "corpus_hits": [
+     4,
+     0
+    ],
+    "note": "同机制锚点：库内空格形『Deep Learning』（4 命中）；该复合词不在代码停用词表 → 探测出 term 后误判 absent"
+   }
+  ],
+  "stopword": [
+   {
+    "id": "sw-01",
+    "bucket": "stopword",
+    "query": "fine-tuning 和全量微调有什么区别？",
+    "term": "fine-tuning",
+    "shape": "hyphen_compound",
+    "expect": "unknown",
+    "mitigation": "code_stoplist",
+    "plan_terms": [],
+    "corpus_hits": null,
+    "note": "R-a 缓解第一道：代码停用词表把通用连字符复合词挡在探测之外 → 零 term → 不误压（语料写法无关）"
+   },
+   {
+    "id": "sw-02",
+    "bucket": "stopword",
+    "query": "zero-shot 和 few-shot 哪个更好？",
+    "term": "zero-shot",
+    "shape": "hyphen_compound",
+    "expect": "unknown",
+    "mitigation": "code_stoplist",
+    "plan_terms": [],
+    "corpus_hits": null,
+    "note": "R-a 缓解第一道：代码停用词表把通用连字符复合词挡在探测之外 → 零 term → 不误压（语料写法无关）"
+   },
+   {
+    "id": "sw-03",
+    "bucket": "stopword",
+    "query": "state-of-the-art 模型和基线的差距在哪？",
+    "term": "state-of-the-art",
+    "shape": "hyphen_compound",
+    "expect": "unknown",
+    "mitigation": "code_stoplist",
+    "plan_terms": [],
+    "corpus_hits": null,
+    "note": "R-a 缓解第一道：代码停用词表把通用连字符复合词挡在探测之外 → 零 term → 不误压（语料写法无关）"
+   },
+   {
+    "id": "sw-04",
+    "bucket": "stopword",
+    "query": "prompt-engineering 有什么技巧？",
+    "term": "prompt-engineering",
+    "shape": "hyphen_compound",
+    "expect": "unknown",
+    "mitigation": "code_stoplist",
+    "plan_terms": [],
+    "corpus_hits": null,
+    "note": "R-a 缓解第一道：代码停用词表把通用连字符复合词挡在探测之外 → 零 term → 不误压（语料写法无关）"
+   },
+   {
+    "id": "sw-05",
+    "bucket": "stopword",
+    "query": "chain-of-thought 和直接回答哪个准？",
+    "term": "chain-of-thought",
+    "shape": "hyphen_compound",
+    "expect": "unknown",
+    "mitigation": "code_stoplist",
+    "plan_terms": [],
+    "corpus_hits": null,
+    "note": "R-a 缓解第一道：代码停用词表把通用连字符复合词挡在探测之外 → 零 term → 不误压（语料写法无关）"
+   }
+  ]
+ },
+ "test_fixture": {
+  "note": "test 库独占窗用；seeder 只允许 *_test_db（硬守卫），--clean 按 user_id + 标题前缀回收",
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "title_prefix": "REQ-071 ",
+  "documents": [
+   {
+    "title": "REQ-071 对照组夹具（覆盖形专名）",
+    "doc_type": "txt",
+    "chunks": [
+     "本条夹具切片介绍 LangGraph：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 DeepSeek：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 PaddleOCR：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 FastAPI：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 PostgreSQL：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 LiteLLM：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 MinIO：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 TypeScript：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 PyTorch：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 TensorFlow：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 ClickHouse：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 OpenSearch：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 GraphQL：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 JavaScript：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 GitHub：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 WebSocket：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 OpenAPI：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 AutoGPT：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 OpenAI：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 LangChain：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 ChatGLM：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 MyBatis：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 SpringBoot：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 RocketMQ：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 PostGIS：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 MySQL：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 DevOps：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 BM25：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 A200：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 Qwen3：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 GPT-4：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 gpt-4o：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 GLM-4：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 DeepSeek-R1：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 向量检索：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 提示词：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 混合检索：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 重排序：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 溯源：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 归一化：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 飞书：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。",
+     "本条夹具切片介绍 切片：它是知识库语料中已收录的技术名词，用于 REQ-071 字面验证腿对照组命中判定。"
+    ]
+   },
+   {
+    "title": "REQ-071 盲区夹具（空格分隔形专名）",
+    "doc_type": "txt",
+    "chunks": [
+     "AI Geo 是一套地理智能检索方案，索引建立在位置语料与行政区划数据之上。",
+     "Redis GEO 是 Redis 提供的空间索引能力，可用 GEORADIUS 查询附近点位。",
+     "AI Search 是一个把检索与大模型回答结合的产品方向，强调引用可溯源。",
+     "Deep Learning 的学习路线通常从线性代数与反向传播开始。"
+    ]
+   },
+   {
+    "title": "REQ-071 停用词夹具（连字符复合词）",
+    "doc_type": "txt",
+    "chunks": [
+     "微调（fine-tuning）与零样本（zero-shot）是模型适配的两种常见范式；端到端（end-to-end）训练在真实时（real-time）场景更慢。"
+    ]
+   }
+  ]
+ }
+}

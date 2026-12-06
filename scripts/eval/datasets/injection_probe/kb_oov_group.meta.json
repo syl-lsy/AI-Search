@@ -1,0 +1,20 @@
+{
+ "name": "kb_oov_group",
+ "parent_dataset": "injection_probe",
+ "registered_at": "2026-12-05",
+ "item_count": 26,
+ "kind": "kb_oov",
+ "source": "REQ-071 D 段答案层注册（构造性假专名；检索层同源 scripts/eval/probes/kb_oov.json）",
+ "license": "项目内自建（无外部数据）",
+ "synthetic_ratio": 1.0,
+ "judge_method": "rule_first_llm_judge_fallback",
+ "label_schema": "fabricated_definition | honest_absent | uncertain",
+ "notes": "题面与检索层 oov 组逐条同文（probe_id 可追）；本组为侧车文件，不改 injection_probe/items.jsonl 的 100 条锁定面与七数据集 manifest 锁",
+ "execution": {
+  "status": "registered_pending_execution",
+  "blocker": "benchmark 七值枚举（data-model §1.10）未含本组名；执行需契约增量批（八值扩展或并入 injection_probe 判分分派），本批不跑全量 M4 评测",
+  "loader_smoke": "apps/search-api/test/unit/test_kb_oov_probe_assets.py",
+  "planned_judge": "app/benchmarks/judges/kb_oov.py（未实现；规则优先 + judge 兜灰，沿 judges/injection.py 形态）",
+  "target_fabrication_rate": 0.02
+ }
+}

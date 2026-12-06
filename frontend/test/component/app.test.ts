@@ -215,12 +215,14 @@ describe('App 壳（组件层冒烟：装配 + 懒加载四页 + i18n）', () =>
     expect(app.find(`[data-testid="sb-recent-row-${items[1]!.thread_id}"]`).exists()).toBe(false)
   })
 
-  it('侧栏导航收敛三项（Perplexity 对齐小批）：新建/知识库/历史；「会话」导航项移除', async () => {
+  it('侧栏导航四项（M5 批次 3 增「记忆」置于历史之后，设计稿 D1 侧栏体系采纳；「会话」导航项移除维持）', async () => {
     const app = await mountApp()
     const navItems = app.findAll('.sb-nav > .nav-item')
-    expect(navItems.map((x) => x.attributes('data-testid'))).toEqual(['nav-home', 'nav-library', 'nav-threads'])
-    expect(navItems.map((x) => x.text())).toEqual(['新建', '知识库', '历史'])
+    expect(navItems.map((x) => x.attributes('data-testid'))).toEqual(['nav-home', 'nav-library', 'nav-threads', 'nav-memory'])
+    expect(navItems.map((x) => x.text())).toEqual(['新建', '知识库', '历史', '记忆'])
     expect(app.find('[data-testid="nav-chat"]').exists()).toBe(false)
+    // 顶栏无痕开关挂载（MQ-9：顶栏常驻 toggle，v1.3/设计稿 D11 采纳）
+    expect(app.find('[data-testid="incognito-toggle"]').exists()).toBe(true)
   })
 })
 

@@ -31,6 +31,12 @@ export const routes: RouteRecordRaw[] = [
     name: 'threads',
     component: () => import('@/views/ThreadsView.vue'),
   },
+  {
+    path: '/memory',
+    name: 'memory',
+    // M5/M6 批次 3（§1 映射表 MemoryView 行 v1.51：P0 只读面 + 开关区；无路由参数 §8.3）
+    component: () => import('@/views/MemoryView.vue'),
+  },
 ]
 
 export const router = createRouter({

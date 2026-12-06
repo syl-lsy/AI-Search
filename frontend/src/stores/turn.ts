@@ -656,6 +656,19 @@ export const useTurnStore = defineStore('turn', () => {
         turn.memorySaved = event.data.memory_saved ?? null
         turn.durationMs = event.data.duration_ms
         generatingThreadIds.value.delete(turn.threadId)
+        // 记忆 toast 消费（frontend-api §3 派发表 done 行；REQ-031 + A55 GWT#1）：
+        //  ① memory_pii_rejected=true（v1.32，恒 true 仅拦截轮出现）→ toast「含敏感信息，未记住」
+        //    ——固定词条文案、零原文回显（指令文本/PII 内容绝不出 toast；errors[] pii_rejected
+        //    为图内诊断非 API 面）；
+        //  ② memory_saved>0（仅 >0 时出现；无痕轮恒不含）→ toast「已记住 · 本轮写入 {n} 条」。
+        // 互补不同时出现（api.md §7.2 v1.32：拦截轮 memory_saved 不出现）——两分支互斥，
+        // pii_rejected 优先（A55 GWT#1 判定：拦截轮无「已记住」toast）。seq 幂等门已挡同会话
+        // 重放重复弹（regenerate 重放旧 done 帧 seq ≤ lastSeq 入不了分支）。
+        if (event.data.memory_pii_rejected === true) {
+          toast(i18n.global.t('memory.piiRejectedToast'))
+        } else if ((event.data.memory_saved ?? 0) > 0) {
+          toast(i18n.global.t('memory.savedToast', { n: event.data.memory_saved }))
+        }
         break
       case 'followups': {
         // 安全守卫（评审 P3-3）：items 须为字符串数组才入 state——镜像类型 string[] 是静态

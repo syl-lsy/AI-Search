@@ -58,6 +58,14 @@ class KbDocument(Base):
         # 同款 TextClause 先例）+ Library 状态过滤轮询（§1.7 DDL 原文两索引）
         Index("idx_kb_docs_user_created", "user_id", text("created_at DESC")),
         Index("idx_kb_docs_user_status", "user_id", "status"),
+        # REQ-071 批 1.5（ARCH §10 R49）：字面验证腿 title ILIKE 走 trgm GIN
+        # （迁移 0021——SQL 语义零变更，索引为物理层；须与迁移同型否则 check 漂移）
+        Index(
+            "idx_kb_docs_title_trgm",
+            "title",
+            postgresql_using="gin",
+            postgresql_ops={"title": "gin_trgm_ops"},
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -102,6 +110,14 @@ class KbChunk(Base):
         # 文档内序号唯一（§1.8 DDL 原文：uq_kb_chunks_doc_idx）
         Index("uq_kb_chunks_doc_idx", "kb_doc_id", "chunk_index", unique=True),
         Index("idx_kb_chunks_user", "user_id"),
+        # REQ-071 批 1.5（ARCH §10 R49）：字面验证腿 content ILIKE 走 trgm GIN
+        # （迁移 0021——SQL 语义零变更，索引为物理层；须与迁移同型否则 check 漂移）
+        Index(
+            "idx_kb_chunks_content_trgm",
+            "content",
+            postgresql_using="gin",
+            postgresql_ops={"content": "gin_trgm_ops"},
+        ),
         # HNSW cosine（§3 决策：m=16/ef_construction=64 出厂即用无训练步；
         # 查询期 SET LOCAL hnsw.ef_search=40 由检索语句承担，非索引面）
         Index(

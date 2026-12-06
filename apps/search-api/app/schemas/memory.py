@@ -18,9 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 __all__ = [
     "MemoryCategory",
+    "MemoryItemListResponse",
     "MemoryItem",
     "MemoryItemValue",
     "MemoryOrigin",
+    "MemoryProfileResponse",
     "MemoryReviewState",
     "MemoryScope",
     "MemorySettingsResponse",
@@ -130,11 +132,17 @@ class MemoryItemValue(BaseModel):
         return self
 
 
+#: API 投影 validity 值域 = store 五态 + archived（§4.4 归档虚拟态——仅 validity=
+#: archived 查询面的联表投影出现；store value 内永无此值）
+MemoryApiValidity = MemoryValidity | Literal["archived"]
+
+
 class MemoryItem(BaseModel):
     """记忆条目 API 投影（memory-api.md §4.3/§4.4 列表项/单条字段；service 出口 DTO）。
 
     created_at/updated_at 使用 store item 自带列（§3.2 注——value 内不冗余，service
-    合成）；score_eff 仅语义检索路径有值（无 q 列表恒 null，§4.3 示例形态）。
+    合成）；score_eff 仅语义检索路径有值（无 q 列表恒 null，§4.3 示例形态）；
+    validity=archived 仅归档虚拟态查询面（§4.4 联表投影）。
     """
 
     memory_id: str
@@ -144,7 +152,7 @@ class MemoryItem(BaseModel):
     confidence: float
     importance: float
     score_eff: float | None = None
-    validity: MemoryValidity
+    validity: MemoryApiValidity
     superseded_by: str | None = None
     thread_id: str | None = None
     turn_id: str | None = None
@@ -177,3 +185,26 @@ class MemorySettingsUpdateRequest(BaseModel):
     memory_enabled: bool | None = None
     implicit_learning_enabled: bool | None = None
     profile_enabled: bool | None = None
+
+
+class MemoryItemListResponse(BaseModel):
+    """GET /api/v1/memory/items 响应 data（memory-api.md §4.3）。
+
+    形态={total, items}（无 page/page_size——limit/offset 是请求参数；§3.4 内存
+    排序分页，total 由内存计数）。
+    """
+
+    total: int
+    items: list[MemoryItem]
+
+
+class MemoryProfileResponse(BaseModel):
+    """GET /api/v1/memory/profile 响应 data（memory-api.md §4.10）。
+
+    markdown="" 且 updated_at=null 表示尚未生成（P0 空文档占位）；**读端点不受
+    profile_enabled/memory_enabled 门控**（关闭不删除——关闭态照常返回既有文档，
+    §4.10 v1.6）。
+    """
+
+    markdown: str = ""
+    updated_at: datetime | None = None

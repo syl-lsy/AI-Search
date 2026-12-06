@@ -78,6 +78,9 @@ def _sources(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         "emit_sources",
         lambda batch, total: batches.append({"batch": batch, "total": total}),
     )
+    # REQ-071：rerank 分内部信号（emit 在 sources 之前）——节点直调测试无 stream
+    # writer，堵住出口；信号内容断言归 test_kb_supply_floor。
+    monkeypatch.setattr(fuse_module, "emit_rerank_scores", lambda scores: None, raising=False)
     return batches
 
 
@@ -358,6 +361,88 @@ def test_rerank_via_gateway_request_and_score_mapping() -> None:
     assert captured["body"]["query"] == "向量数据库选型"
     assert captured["body"]["documents"] == ["doc-zero", "doc-one", "doc-two"]
     assert scores == [0.42, None, 0.88]  # 按 docs index 对位（未返回的 index=None）
+
+
+def _gateway_scores(
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[dict[str, Any]],
+    documents: list[str],
+) -> list[float | None]:
+    """注入 httpx MockTransport 跑一次 rerank_via_gateway（返回按 docs index 对位的分）。"""
+
+    import httpx as _httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # allow_nan 保留 NaN/Infinity 字面（网关异常出参形态；httpx json= 会拒收）
+        return _httpx.Response(200, content=json.dumps({"results": results}))
+
+    real_client = _httpx.AsyncClient
+
+    def _factory(**kwargs: Any) -> Any:
+        kwargs["transport"] = _httpx.MockTransport(handler)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(fuse_module.httpx, "AsyncClient", _factory)
+    return asyncio.run(
+        rerank_via_gateway("q", documents, model_alias="qwen3-rerank", timeout_s=2.0)
+    )
+
+
+def test_rerank_via_gateway_sanitizes_invalid_scores(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict[str, Any]]
+) -> None:
+    """P1-1 修复轮：非有限/越界/非数值分值 → None + AgentLog warning（无分不过滤）。
+
+    - NaN/inf/-inf/负数/>1/非数值（字符串 "0.5"、None、布尔）一律置 None——落库
+      null（与「rerank 未跑/失败=无分」同语义），**不抛错、不整轮失败**；
+    - 恰好 0.0 与 1.0 是合法边界（relevance 分类分 [0,1] 闭区间）；
+    - warning 只记类型名与值类别（类型+类别），零 payload 原文（不出现具体分值）。
+    """
+    results = [
+        {"index": 0, "relevance_score": float("nan")},
+        {"index": 1, "relevance_score": float("inf")},
+        {"index": 2, "relevance_score": float("-inf")},
+        {"index": 3, "relevance_score": -0.1},
+        {"index": 4, "relevance_score": 1.0001},
+        {"index": 5, "relevance_score": "0.5"},  # 字符串数字不猜测（形态漂移）
+        {"index": 6, "relevance_score": None},
+        {"index": 7, "relevance_score": True},
+        {"index": 8, "relevance_score": 0.0},  # 合法下界
+        {"index": 9, "relevance_score": 1.0},  # 合法上界
+        {"index": 10, "relevance_score": 0.42},  # 合法普通值
+    ]
+    documents = [f"doc-{i}" for i in range(len(results))]
+
+    scores = _gateway_scores(monkeypatch, results, documents)
+
+    assert scores == [None] * 8 + [0.0, 1.0, 0.42]
+    warnings = [
+        r for r in log_records
+        if r["level"].name == "WARNING" and "rerank" in str(r["message"])
+    ]
+    assert len(warnings) == 8, f"每个非法分一条 warning，实际 {len(warnings)}"
+    messages = [str(r["message"]) for r in warnings]
+    assert any("nan" in m for m in messages)
+    assert any("inf" in m for m in messages)
+    assert any("out_of_range" in m for m in messages)
+    assert any("non_numeric" in m for m in messages)
+    # 零 payload 原文：具体分值/字符串值不进日志
+    assert all("0.5" not in m and "1.0001" not in m and "-0.1" not in m for m in messages)
+
+
+def test_rerank_score_of_defensive_against_nan_inf_and_out_of_range() -> None:
+    """P1-1 纵深防御：内部键被畸形值污染时 `_rerank_score_of` 同样只出合法分/None。"""
+    from app.agent.nodes.fuse_rerank import _rerank_score_of
+
+    assert _rerank_score_of({"rerank_score": float("nan")}) is None
+    assert _rerank_score_of({"rerank_score": float("inf")}) is None
+    assert _rerank_score_of({"rerank_score": -0.01}) is None
+    assert _rerank_score_of({"rerank_score": 1.01}) is None
+    assert _rerank_score_of({"rerank_score": True}) is None
+    assert _rerank_score_of({"rerank_score": "0.7"}) is None
+    assert _rerank_score_of({"rerank_score": 0.0}) == 0.0
+    assert _rerank_score_of({"rerank_score": 1}) == 1.0
+    assert _rerank_score_of({}) is None
 
 
 def test_rerank_via_gateway_raises_on_http_error() -> None:

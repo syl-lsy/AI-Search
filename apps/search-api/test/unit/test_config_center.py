@@ -437,7 +437,8 @@ class TestCodeExecPromptSeedParity:
 
 
 class TestHitlSeedDefaults:
-    """§3 hitl 节 v1.50 B22 HITL 审批门种子（11 键，nacos-config.md §3 v1.50）。
+    """§3 hitl 节 v1.50 B22 HITL 审批门种子（11 键 → v1.59 增 literal_vet 子节=12 键，
+    nacos-config.md §3 v1.59）。
 
     判定器纯确定性零 LLM——本节无判定模型键、无判定提示词键。缺省全灰度安全：
     enabled=false=现状逐字节（门不存在）；shadow=true（开启顺序=enabled+shadow
@@ -462,6 +463,8 @@ class TestHitlSeedDefaults:
             "on_timeout",
             "note_max_chars",
             "noise_floor",
+            # v1.59（REQ-071）专名字面验证子节
+            "literal_vet",
         }
         assert hitl["enabled"] is False
         assert hitl["deep_enabled"] is False
@@ -480,6 +483,12 @@ class TestHitlSeedDefaults:
         floor = BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["noise_floor"]
         assert floor == {"enabled": False, "vector_sim_min": 0.0, "rerank_top1_min": 0.0}
 
+    def test_hitl_literal_vet_seed_is_behaviorally_unset(self):
+        """literal_vet 缺省态（§3 v1.59 REQ-071）：enabled=false + 空 stoplist——
+        G3 现状逐字节（不做字面验证）；stoplist 运营可扩充（与代码停用词表并集）。"""
+        vet = BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["literal_vet"]
+        assert vet == {"enabled": False, "stoplist": []}
+
     def test_hitl_seed_field_names_avoid_secret_sniff(self):
         """命名纪律（§2 嗅探联动）：hitl 节键名零敏感字段名（key/secret/token/password）。"""
         import re
@@ -489,10 +498,13 @@ class TestHitlSeedDefaults:
             assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
         for field in hitl["noise_floor"]:
             assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
+        for field in hitl["literal_vet"]:
+            assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
 
 
 class TestKbSeedDefaults:
-    """§3 kb 节 v1.43 M3 混合检索扩容种子（13 键，nacos-config.md §3 v1.43 / ADR-017）。
+    """§3 kb 节 v1.43 M3 混合检索扩容种子（13 键基线；v1.46→15 键、v1.59 增
+    `supply_floor`→16 键，nacos-config.md §3 v1.59 / ADR-017）。
 
     现行两键保留不动（top_k_per_query 弃用迁移沿 type_query_map 先例，批次 4 切
     per_query_top_k 后可删）；11 新键建议值逐字对齐契约 §3 示例行。两处显式裁决：
@@ -506,15 +518,18 @@ class TestKbSeedDefaults:
 
     def test_kb_seed_keys_b19_surface(self):
         """kb 节键集锁定（nacos-config §3 v1.46 B19 增 `embedding_enabled` + `route`
-        子节——13 → 15 键；键面扩容=文档性扩展，校验层全部 Optional 灰度安全）。"""
+        子节——13 → 15 键；v1.59 REQ-071 增 `supply_floor` 子节——15 → 16 键；键面
+        扩容=文档性扩展，校验层全部 Optional 灰度安全）。"""
         kb = BUILTIN_DEFAULTS[SPEC_DATA_ID]["kb"]
-        assert len(kb) == 15
+        assert len(kb) == 16
         assert set(kb) == {
             "top_k_per_query", "rerank_timeout_s",
             "per_query_top_k", "rrf_k", "kb_fuse_top_k", "max_rerank_candidates",
             "dual_channel_timeout_s", "es_enabled", "chunk_size", "chunk_overlap",
             "type_weights", "chunking", "normalizer",
             "embedding_enabled", "route",
+            # v1.59（REQ-071）KB 相关性硬底线子节
+            "supply_floor",
         }
         # v1.46 建议值（修订注 4：min_top1_score=0.012——单 query 双通道同命 rank1
         # =1/61≈0.0164 的阈值上浮；plan 0.05 不可达会致门控/纠错恒触发）
@@ -525,6 +540,13 @@ class TestKbSeedDefaults:
             "min_kb_sources": 2,
             "min_top1_score": 0.012,
         }
+
+    def test_kb_supply_floor_seed_is_behaviorally_unset(self):
+        """supply_floor 缺省态（§3 v1.59 REQ-071，OQ-4）：enabled=false + min=0.0 +
+        action=flag——G3 现状逐字节（min=0 语义=门条件关闭、不做任何过滤）；
+        min 数值「评测数据标定后调」（批 4 标定报告给出建议值带）。"""
+        floor = BUILTIN_DEFAULTS[SPEC_DATA_ID]["kb"]["supply_floor"]
+        assert floor == {"enabled": False, "min_rerank_score": 0.0, "action": "flag"}
 
     def test_deep_reflect_gate_seed(self):
         """deep.reflect_gate 子节（v1.46 B19——enabled 缺省 false 灰度；min_top1_score
