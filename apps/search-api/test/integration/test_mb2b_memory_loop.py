@@ -309,3 +309,79 @@ async def test_normal_turn_done_has_no_memory_keys(loop_env) -> None:
     assert "memory_saved" not in done
     assert "memory_pii_rejected" not in done
     assert "diagnostics" not in done
+
+
+async def test_incognito_gate_reads_persisted_row(loop_env) -> None:
+    """生产路径端到端（REQ-036 修复锚点）：payload.incognito=true 经
+    ThreadService.create_thread_with_turn **真落库** → 真 Turn 行喂 ThreadScheduler
+    → §0a 第 1/2 行门控生效（注入整段跳过 + 指令丢弃）。
+
+    既有无痕矩阵用例（上方 test_incognito_no_write_no_injection / unit
+    test_mb2b_turn_memory.py 全族）以 turn.incognito=True 手工构造假行——绕过
+    API→落库层，thread_service 两处 Turn 构造漏写 incognito 由此逃逸（退出批 P0）。
+    本用例把「payload → 落库 → 门控」整缝焊死：门读的是持久化值，不是测试手工值。
+
+    前置种入 1 条记忆（非无痕轮指令写入，roundtrip 用例同链已证 min_score=0 下
+    注入可达）→ 无痕轮若门失效将注入该条 + 指令落库（store 2 行/审计 2 条）；
+    门生效则 store 恒 1 行、审计恒 1 条、payload 零覆盖、done 零 memory 键。
+    """
+    user_id = loop_env["user_id"]
+    store = loop_env["store"]
+
+    # 前置：非无痕轮指令 → store 1 行 + 审计 1 条（种子，证明注入面有货可注）
+    seed_turn = _TurnRow(status="running", query="记住：回答使用中文", user_id=user_id)
+    seed_graph = _UpdatesGraph([{"memory_directive": dict(_DIRECTIVE)}, {"answer_md": "好的"}])
+    await _scheduler(loop_env, seed_turn, seed_graph)._execute_turn(seed_turn)
+    assert await _store_row_count(store, user_id) == 1
+    assert await _memory_event_count(user_id) == 1
+
+    # 生产路径建轮：真 ThreadService + 真库行（payload.incognito=True）
+    from app.db.models import Thread, Turn
+    from app.db.session import get_session_factory
+    from app.schemas.thread import ThreadCreate
+    from app.services.thread_service import ThreadService
+
+    factory = get_session_factory()
+    async with factory() as session:
+        result = await ThreadService(session).create_thread_with_turn(
+            ThreadCreate(query="无痕轮：记住 Y", mode="fast", incognito=True),
+            user_id=user_id,
+            chat_model_key="qwen",
+            model_name="qwen3.5-4b-ollama",
+        )
+        await session.commit()
+
+    # 真 Thread/Turn 行挂在本测用户下——loop_env teardown 删用户有 FK，先自清理
+    try:
+        # 新会话回读持久化行：server_default false 即断链（P0 断言点）
+        async with factory() as session:
+            row = await session.get(Turn, _uuid(result.turn_id))
+        assert row is not None
+        assert row.incognito is True
+
+        # 真 ORM 行（非测试假行）喂调度器：门读持久化值
+        row.status = "running"  # 调度拾取等价态（mb2b 既有用例同口径）
+        graph = _UpdatesGraph([{"memory_directive": dict(_DIRECTIVE)}, {"answer_md": "答案"}])
+        scheduler = _scheduler(loop_env, row, graph)
+        await scheduler._execute_turn(row)
+
+        assert row.status == "completed"
+        assert await _store_row_count(store, user_id) == 1  # 指令丢弃：store 恒种子 1 行
+        assert await _memory_event_count(user_id) == 1  # 无痕拒绝不落审计：恒种子 1 条
+        published = await _drain_all(scheduler._bus, str(row.id))
+        done = next(e.data for e in published if e.event_type == "done")
+        assert "memory_saved" not in done
+        assert "memory_pii_rejected" not in done
+        # 注入整段跳过：种子行在库、min_score=0 下本可命中（roundtrip 用例已证同参数
+        # 注入可达）——无痕轮 payload 零覆盖即门短路实证
+        assert graph.payloads[0]["memory_hints"] == []
+        assert graph.payloads[0]["memory_block"] == ""
+    finally:
+        async with factory() as session:
+            turn_row = await session.get(Turn, _uuid(result.turn_id))
+            if turn_row is not None:
+                await session.delete(turn_row)
+            thread_row = await session.get(Thread, _uuid(result.thread_id))
+            if thread_row is not None:
+                await session.delete(thread_row)
+            await session.commit()

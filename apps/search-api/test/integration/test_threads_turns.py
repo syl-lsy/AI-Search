@@ -1022,3 +1022,52 @@ async def test_cancel_terminal_turn_409002(async_client, b2_rest, b2_runtime):
         code="409002",
     )
     assert body["message"] == "轮次已处于终态，不可取消"
+
+
+# ---- REQ-036 无痕轮：落库 + §2.5 备查投影（端到端——API→落库→投影）----
+
+
+@pytest.mark.requires_db
+async def test_incognito_turn_persisted_and_projected(async_client, b2_rest, b2_runtime):
+    """incognito=true 端到端（REQ-036 / memory-api.md §0a 第 6 行 / api.md §2.5 备查）：
+
+    - §2.1 首问（create_thread_with_turn）与 §2.4 追问（create_turn）携带
+      incognito=true → turns.incognito 落库为 true（模型契约 db/models/turn.py
+      「轮次创建时随请求持久化」——TurnRunner 门控的唯一依据）；
+    - GET /turns/{id} §2.5 备查投影返回 incognito=true（TurnDetail 直投）。
+
+    非无痕轮恒 false 基线由
+    test_post_threads_success_and_turn_events_reconciliation（:301）锁定，互不覆盖。
+    """
+    # 首问轮（thread_service.create_thread_with_turn 路径）
+    resp = await async_client.post(
+        "/api/v1/threads",
+        json={"query": _FAST_QUERY, "mode": "fast", "incognito": True},
+    )
+    data = _assert_ok_envelope(resp)
+    first_turn_id = data["turn_id"]
+    await b2_rest.wait_turn_status(first_turn_id, {"completed"})
+
+    turn_row = await _db_turn(first_turn_id)
+    assert turn_row is not None
+    assert turn_row.incognito is True  # 落库真实值（server_default false 即断链）
+
+    detail = await b2_rest.turn_payload(first_turn_id)
+    assert detail is not None
+    assert detail["incognito"] is True  # §2.5 备查投影
+
+    # 追问轮（thread_service.create_turn 路径——无痕态下继续追问即继续无痕）
+    resp2 = await async_client.post(
+        f"/api/v1/threads/{data['thread_id']}/turns",
+        json={"query": _FAST_QUERY, "mode": "fast", "incognito": True},
+    )
+    data2 = _assert_ok_envelope(resp2)
+    await b2_rest.wait_turn_status(data2["turn_id"], {"completed"})
+
+    turn_row2 = await _db_turn(data2["turn_id"])
+    assert turn_row2 is not None
+    assert turn_row2.incognito is True
+
+    detail2 = await b2_rest.turn_payload(data2["turn_id"])
+    assert detail2 is not None
+    assert detail2["incognito"] is True

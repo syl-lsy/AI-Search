@@ -164,6 +164,9 @@ class ThreadService(BaseService):
             query=payload.query,
             chat_model_key=chat_model_key,  # 入参传入：Nacos 解析归下一个任务
             model_name=model_name,  # 同上（trace 可证 A10）
+            # REQ-036（memory-api.md §0a）：无痕标志随轮持久化——TurnRunner 注入/
+            # 写入门（turn_service getattr(turn, "incognito")）的唯一依据
+            incognito=payload.incognito,
         )
         self.db.add_all([thread, turn])
         await self.db.flush()
@@ -212,6 +215,8 @@ class ThreadService(BaseService):
             query=payload.query,
             chat_model_key=chat_model_key,
             model_name=model_name,
+            # REQ-036（memory-api.md §0a）：追问轮同写（无痕态下继续追问即继续无痕）
+            incognito=payload.incognito,
         )
         if payload.mode == _MODE_FAST:
             turn.parent_turn_id = await self._deep_parent_candidate(thread.id)

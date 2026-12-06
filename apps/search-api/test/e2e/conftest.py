@@ -26,6 +26,8 @@ import psycopg2.sql
 import pytest
 from dotenv import dotenv_values, load_dotenv
 
+from test._test_db_lock import acquire_test_db_lock
+
 BASE_URL = "http://127.0.0.1:18000"
 # conftest 位于 apps/<svc>/test/e2e/ 下，parents[4] 即仓库根
 # （也是服务子进程的 cwd，决定其 .env 解析位置——所有命令统一从仓库根跑）
@@ -198,6 +200,12 @@ def _bootstrap_test_db() -> None:
 def pytest_sessionstart(session):
     """重建测试库并升级到 head，再启动真服务子进程、等待 /health 就绪（60s 超时）。"""
     global _process
+    # 会话独占锁先行（必须先于 _bootstrap_test_db 的 DROP WITH FORCE——重建库即对方
+    # 会话断链元凶）：根治并发 pytest 会话重建共享测试库的互污（2026-12-06 实证：
+    # integration 与 e2e 并发时各自重建 .env.test 同一测试库，对方 FK 炸
+    # threads_user_id_fkey / turn_events_turn_id_fkey、建轮 500）。后到会话在 flock
+    # 上排队串行，锁持有至进程退出内核自动释放（pytest_sessionfinish 无需动作）。
+    acquire_test_db_lock()
     _bootstrap_test_db()
     _process = subprocess.Popen(
         [

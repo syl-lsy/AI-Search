@@ -5,11 +5,18 @@
 skip（.env 凭证组）。真源走公网存在瞬态（限流/抖动/单次超时）——调用面带**有界重试**
 （3 次退避 2s，仅瞬态类），仍失败按真实失败计（不静默 skip——凭证在场而持续失败=集成
 回归）；空结果集同样重试（搜索引擎对样本 query 偶发零结果非集成信号）。
+
+供给波动哨兵（2026-12-06）：连续重试后仍失败的**末次异常**若呈外部供给波动形态
+（限流 429/配额 432·402/超时/空结果集，见 `_SUPPLY_FLUCTUATION_MARKERS`）→ skip 带
+甄别回执（沿 `_source_ready` skip 先例）——外部供给波动非产品回归；不命中保持
+AssertionError 真红。`_assert_candidates_structure` 结构断言在 retry 成功拿到候选之后
+才调用、不经此哨兵路径——真结构回归仍然 FAIL 不被吞。
 """
 
 import asyncio
 from typing import Any
 
+import httpx
 import pytest
 
 from app.agent.tools.registry import ToolRegistry
@@ -19,6 +26,26 @@ pytestmark = pytest.mark.requires_search
 #: 真源瞬态重试参数（有界；退避 2s × 3 次 ≈ 覆盖限流窗口/单请求抖动）
 _RETRY_ATTEMPTS = 3
 _RETRY_BACKOFF_S = 2.0
+
+#: 供给波动哨兵 markers（2026-12-06）：对 ``str(last_exc).lower()`` 逐项子串匹配，
+#: 命中任一即判「外部供给波动」——Tavily 免费档 1 req/s+1000 credits 速率窗
+#: （429=Too Many Requests / 432=配额耗尽 / 402=付费墙 / 413=载荷超大，数字子串
+#: 可能嵌在 SDK 异常文案里）、"quota"/"rate limit" 文案族、空结果集（内部
+#: RuntimeError("空结果集") 信号，searxng google cse 单引擎对 query 供货时好时坏）、
+#: "timeout"/"timed out" 超时文案族。超时族另有**类型面**兜底
+#: （asyncio.TimeoutError / httpx.TimeoutException，见 `_is_supply_fluctuation`——
+#: 个别超时异常 str 为空串，字符串匹配会漏）。未命中者保持 AssertionError 真红。
+_SUPPLY_FLUCTUATION_MARKERS = (
+    "429",
+    "432",
+    "402",
+    "413",
+    "quota",
+    "rate limit",
+    "空结果集",
+    "timeout",
+    "timed out",
+)
 
 #: 真源查询小样本（有信息量的常见查询，不断言内容只断结构）
 _QUERY = "LangGraph Send API 用法"
@@ -55,8 +82,25 @@ def _registry() -> Any:
     return registry
 
 
+def _is_supply_fluctuation(exc: Exception) -> bool:
+    """供给波动形态判定：marker 子串命中（大小写不敏感）或超时族异常类型。
+
+    类型面兜底在前（个别超时异常 str 为空串，纯字符串匹配会漏）；
+    ``asyncio.TimeoutError`` 于 py≥3.11 即内建 ``TimeoutError`` 别名，一并覆盖。
+    """
+    if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _SUPPLY_FLUCTUATION_MARKERS)
+
+
 async def _search_with_retry(registry: Any, query: str, source: str, *, top_k: int = 3) -> list[dict[str, Any]]:
-    """有界重试的真源调用：瞬态失败/空结果退避重试，连续失败按真实失败上抛。"""
+    """有界重试的真源调用：瞬态失败/空结果退避重试，连续失败按形态分流上抛。
+
+    末次异常呈供给波动形态（限流/配额/超时/空结果）→ pytest.skip 带甄别回执
+    （异常类型+截断 120 字符摘要，沿 `_source_ready` skip 先例的自动化甄别形态）；
+    其余失败保持 AssertionError 真红（凭证在场而持续失败=集成回归）。
+    """
     last_exc: Exception | None = None
     for attempt in range(_RETRY_ATTEMPTS):
         try:
@@ -69,6 +113,14 @@ async def _search_with_retry(registry: Any, query: str, source: str, *, top_k: i
             last_exc = RuntimeError("空结果集")
         if attempt < _RETRY_ATTEMPTS - 1:
             await asyncio.sleep(_RETRY_BACKOFF_S)
+    # 供给波动哨兵：只看末次异常（保守口径——末次非波动形态即真失败）。
+    # 结构断言（_assert_candidates_structure）在本函数**成功返回之后**才执行，
+    # 不经过此路径——真结构回归仍走 AssertionError 真红。
+    if last_exc is not None and _is_supply_fluctuation(last_exc):
+        pytest.skip(
+            f"{source} 供给窗口波动（{type(last_exc).__name__}: {str(last_exc)[:120]}）"
+            "——外部供给非产品回归，甄别回执自动登记"
+        )
     raise AssertionError(
         f"{source} 连续 {_RETRY_ATTEMPTS} 次调用未得候选（最后一次：{last_exc!r}）"
     ) from last_exc

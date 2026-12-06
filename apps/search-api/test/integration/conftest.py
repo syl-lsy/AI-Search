@@ -28,6 +28,8 @@ import pytest
 from dotenv import dotenv_values
 from httpx import ASGITransport, AsyncClient
 
+from test._test_db_lock import acquire_test_db_lock
+
 # conftest 位于 apps/<svc>/test/integration/ 下，parents[4] 即仓库根
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ENV_TEST_PATH = REPO_ROOT / ".env.test"
@@ -76,6 +78,17 @@ DEEP_WRITER_FAKE_PIECES: list[str] = [
 DEEP_WRITER_FAKE_ANSWER_MD = "".join(DEEP_WRITER_FAKE_PIECES)
 
 from app.main import app  # noqa: E402 —— 必须在 DB_ 强注入之后导入，让 settings 单例取到测试库连接
+
+
+def pytest_sessionstart(session):
+    """会话级独占锁先行（先于本层一切建库/迁移动作，实现见 test/_test_db_lock.py）。
+
+    根治并发 pytest 会话重建共享测试库的互污（2026-12-06 实证：integration 与 e2e
+    并发时各自重建 .env.test 同一测试库，对方 FK 炸 threads_user_id_fkey /
+    turn_events_turn_id_fkey、建轮 500）——后到会话在 flock 上排队串行，锁持有至
+    进程退出内核自动释放（sessionfinish 无需动作）。unit 层不碰库不持锁。
+    """
+    acquire_test_db_lock()
 
 
 @pytest.fixture

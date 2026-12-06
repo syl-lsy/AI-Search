@@ -1062,6 +1062,11 @@ async def get_turn_detail(
         export_available=mode == "deep"
         and bool(turn.answer_md)
         and status in ("completed", "degraded"),
+        # REQ-036（api.md §2.5 v1.2 备查字段 / memory-api.md §0a 第 6 行）：无痕标志
+        # 照常返回备查——前端 reconcile 以此恢复轮次级无痕提示条；getattr 防御式
+        # 与门控三处（_apply_memory_injection/_consume_memory_directive/trace
+        # metadata）同形——SimpleNamespace 假体面缺属性回落 False
+        incognito=bool(getattr(turn, "incognito", False)),
         cancel_reason=cast(CancelReason | None, turn.cancel_reason),
         followups=(
             [str(item) for item in turn.followups]
