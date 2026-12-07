@@ -17,10 +17,12 @@
   extra.fallback 标注）；节点纯函数（无 DB/EventBus；LLM 工厂可注入可 mock）。
 """
 
+import json
 from typing import Any
 
 import httpx
 import pytest
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.nodes import fast_rewrite
@@ -96,12 +98,14 @@ class _FakeModel:
         self._chain = chain
         self.schema_seen: Any = None
         self.method_seen: str | None = None
+        self.kwargs_seen: dict[str, Any] = {}
 
     def with_structured_output(
         self, schema: Any, *, method: str | None = None, **kw: Any
     ) -> _FakeChain:
         self.schema_seen = schema
         self.method_seen = method
+        self.kwargs_seen = dict(kw)
         return self._chain
 
 
@@ -438,6 +442,155 @@ async def test_validation_failure_repaired_successfully(
     assert update["rewritten_queries"] == ["修复后的检索 query 一", "修复后的检索 query 二"]
     assert update["degraded"] is False
     assert "errors" not in update
+
+
+# ---- 文本 JSON 形态承接（fast-P50 基线回归修复，2026-12-06）----
+#
+# 实证背景（turns 库 + Ollama server.log + 离线复现）：本地 light 模型（qwen3.5:4b，网关
+# ollama/ 通道）在相当比例的轮次**不调用结构化输出工具**、把完整合法的结果当普通文本
+# JSON 写出——`with_structured_output` 解析器对该形态返回 None → 校验失败 → 修复回喂
+# （第二次 light 调用，同形态再败）→ 机制兜底（factoid 档 / 原文×3）。M5 批次 2b 后
+# 该形态占 rewrite 轮 62.8%（M4 及之前 1.1%），rewrite 段 P50 8.5s→21.4s 且改写质量
+# 退化（query_type 强制 factoid、queries=原文重复）。
+#
+# 修复语义：模型以文本写出的 JSON **经同一 pydantic schema 严格校验**后承接——校验
+# 口径零放宽（枚举外值/缺字段/非对象文本仍走既有修复回喂→机制兜底路径），零额外
+# LLM 调用，state/SSE 输出面零变更。
+
+
+def _text_json_envelope(content: str) -> dict[str, Any]:
+    """`with_structured_output(..., include_raw=True)` 在「模型未调用工具」时的返回形态：
+    parsed=None、raw=模型原始消息（content=文本）。"""
+    return {
+        "raw": AIMessage(content=content),
+        "parsed": None,
+        "parsing_error": OutputParserException("no tool calls"),
+        "parsing_error_message": "no tool calls",
+    }
+
+
+async def test_light_chain_requests_raw_message_for_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """结构化输出链必须带 include_raw=True——否则解析器吞掉原始消息，文本 JSON 形态无从承接。"""
+    chain = _FakeChain([_OK_OUTPUT])
+    model, _ = _install(monkeypatch, chain)
+
+    await rewrite({**_STATE}, _config())
+
+    assert model.kwargs_seen.get("include_raw") is True
+
+
+async def test_text_json_output_recovered_without_repair_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型把完整合法结果当文本 JSON 写出（零工具调用）→ 首次调用即承接：恰好 1 次
+    LLM 调用、改写结果与分类字段照常生效、零兜底痕迹零 errors。"""
+    payload = json.dumps({**_OK_OUTPUT, "query_type": "comparison"}, ensure_ascii=False)
+    chain = _FakeChain([_text_json_envelope(payload)])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1  # 零修复回喂
+    assert update["query_type"] == "comparison"
+    assert update["rewritten_queries"] == _OK_OUTPUT["queries"]
+    assert update["degraded"] is False
+    assert "errors" not in update
+    assert emitted[-1][2] == {"extra": {"strategy": "web"}}
+
+
+async def test_text_json_in_code_fence_recovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """代码围栏包裹的文本 JSON（```json … ```）同样承接——围栏是包裹不是语义。"""
+    body = json.dumps({**_OK_OUTPUT, "query_type": "how_to"}, ensure_ascii=False)
+    chain = _FakeChain([_text_json_envelope(f"```json\n{body}\n```")])
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1
+    assert update["query_type"] == "how_to"
+
+
+async def test_text_json_invalid_enum_still_repairs_then_mechanism_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """文本 JSON 经同一 schema 校验：枚举外值不承接 → 既有修复回喂 1 次 → 仍败走机制
+    兜底（校验口径零放宽）。"""
+    bad = {**_OK_OUTPUT, "query_type": "opinion"}
+    script = [_text_json_envelope(json.dumps(bad))] * 2
+    chain = _FakeChain(script)
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 2
+    assert update["rewritten_queries"] == [_STATE["query"]] * 3
+    assert emitted[-1][2] == {"extra": {"strategy": "web", "fallback": "mechanism"}}
+
+
+async def test_non_json_prose_still_repairs_then_mechanism_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非 JSON 的散文回复不承接（不猜、不截取拼凑）→ 修复回喂 → 机制兜底。"""
+    prose = "好的，我来帮你改写这个问题。"
+    chain = _FakeChain([_text_json_envelope(prose), _text_json_envelope(prose)])
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 2
+    assert update["rewritten_queries"] == [_STATE["query"]] * 3
+
+
+async def test_text_json_missing_required_field_not_recovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """文本 JSON 缺必填字段（query_type）→ 不承接 → 机制兜底（不补默认、不伪造分类）。"""
+    partial = {k: v for k, v in _OK_OUTPUT.items() if k != "query_type"}
+    script = [_text_json_envelope(json.dumps(partial))] * 2
+    chain = _FakeChain(script)
+    _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 2
+    assert update["rewritten_queries"] == [_STATE["query"]] * 3
+
+
+async def test_text_json_scalar_or_array_not_recovered() -> None:
+    """顶层非对象（数组/标量/空串/空白/坏 JSON）一律不承接。"""
+    for content in ('["q1", "q2"]', "null", "", "   ", "{not json"):
+        assert fast_rewrite._recover_text_json(AIMessage(content=content)) is None, content
+
+
+def test_slim_text_json_recovered_through_same_schema() -> None:
+    """瘦身调用（decision 生效 verify/web 轮）同口径：文本 JSON 经 RewriteSlimOutput 校验承接。"""
+    slim_text = json.dumps(
+        {
+            "queries": ["k8s HPA 伸缩机制"],
+            "kb_route": "hybrid",
+            "safety": "none",
+            "time_range": None,
+            "memory_directive": None,
+        },
+        ensure_ascii=False,
+    )
+
+    slim = fast_rewrite._extract_slim(_text_json_envelope(slim_text))
+
+    assert isinstance(slim, fast_rewrite.RewriteSlimOutput)
+    assert slim.queries == ["k8s HPA 伸缩机制"]
+
+
+def test_tool_call_result_still_preferred_over_text() -> None:
+    """工具调用解析成功（parsed 非空）时以 parsed 为准——raw 文本不参与（零行为变化）。"""
+    parsed = fast_rewrite.RewriteOutput.model_validate({**_OK_OUTPUT})
+    envelope = {"raw": AIMessage(content='{"queries": ["should-be-ignored"]}'), "parsed": parsed}
+
+    assert fast_rewrite._extract(envelope) is parsed
 
 
 # ---- LLM 传输失败：spec RetryPolicy 重试 → 耗尽降级原始 query 单发 ----

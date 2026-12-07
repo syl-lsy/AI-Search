@@ -1,8 +1,9 @@
 """ADR-M3 短期记忆纯函数 helper 单测：窗口装配 / 召回块 / 摘要触发规划。
 
 契约锚：memory-data-model.md ADR-M3（messages(add_messages)+summary 键；
-HumanMessage(query) 进入、AIMessage(answer_head ≤500) 沉淀；窗口 window_turns=6 +
-max_tokens_before_summary=4000 触发 summarize）。
+HumanMessage(query) 进入、AIMessage(answer_head ≤500) 沉淀；窗口 window_turns=3 +
+max_tokens_before_summary=4000 触发 summarize；ADR-M3 口径修订 2026-12-06 用户裁决
+（6→3，rewrite 提示词体积贴 num_ctx=8192 的降档）。
 """
 
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
@@ -189,15 +190,16 @@ class TestSpecParsing:
         assert window_turns_from_spec(spec) == 4
 
     def test_window_turns_defaults_and_invalid(self) -> None:
-        assert window_turns_from_spec(None) == DEFAULT_WINDOW_TURNS == 6
-        assert window_turns_from_spec({}) == 6
+        # ADR-M3 口径修订（2026-12-06 用户裁决）：缺省窗口 6→3
+        assert window_turns_from_spec(None) == DEFAULT_WINDOW_TURNS == 3
+        assert window_turns_from_spec({}) == 3
         assert (
             window_turns_from_spec({"memory": {"short_term": {"window_turns": -3}}})
-            == 6
+            == 3
         )
         assert (
             window_turns_from_spec({"memory": {"short_term": {"window_turns": "x"}}})
-            == 6
+            == 3
         )
 
     def test_default_thresholds_match_contract(self) -> None:

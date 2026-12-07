@@ -38,6 +38,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.safety.sanitizer import PII_PLACEHOLDERS, PiiFinding, detect_pii
+from app.agent.state import EXPLICIT_DIRECTIVE_MAX_CHARS
 from app.config_center import get_asset_center
 from app.config_center.validator import check_regex_rule
 from app.core.logger import AgentLog
@@ -502,7 +503,7 @@ class MemoryService(BaseService):
             return ExplicitSaveOutcome(status="pii_rejected", reason=verdict)
 
         # 长度门（§3.1：text ≤500 字符，超长该字段作废并 WARN，不影响主输出）
-        if not text or len(text) > 500:
+        if not text or len(text) > EXPLICIT_DIRECTIVE_MAX_CHARS:
             AgentLog(
                 message=f"memory_directive text 超长作废（len={len(text)}）：turn_id={turn_id}",
                 graph="memory",
@@ -574,7 +575,7 @@ class MemoryService(BaseService):
                 graph="memory",
             ).warning()
             raise BadRequestException("含敏感信息，未保存")
-        if not text or len(text) > 500:
+        if not text or len(text) > EXPLICIT_DIRECTIVE_MAX_CHARS:
             raise BadRequestException("text 长度须为 1~500 字符")
         existing = await self._store.asearch(
             self._memories_namespace(user_id),

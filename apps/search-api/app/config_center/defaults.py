@@ -446,7 +446,11 @@ SPEC_CONFIG: dict[str, Any] = {
         "inject_min_score": 0.35,
         "max_inject_tokens": 500,
         "profile_max_tokens": 300,
-        "short_term": {"window_turns": 6, "max_tokens_before_summary": 4000, "max_summary_tokens": 400},
+        # ADR-M3 口径修订（2026-12-06 用户裁决）：window_turns 6→3——M5 批次 2a
+        # 历史窗改「每对=问题全文+沉淀头 ≤500 chars」后 rewrite 提示词 4.1k→5.8k
+        # tokens 贴 num_ctx=8192 上限（日志 truncated=1 留痕），窗口对数为提示词体积
+        # 主杠杆；指代消解可用窗口降为最近 3 轮（contract/nacos-config.md v1.62）。
+        "short_term": {"window_turns": 3, "max_tokens_before_summary": 4000, "max_summary_tokens": 400},
         "extraction": {
             "trigger_idle_minutes": 5,
             "max_turns_per_job": 40,

@@ -534,6 +534,15 @@ def _stub_rewrite_llm_for_stub_flows(request: pytest.FixtureRequest, monkeypatch
         "app.services.turn_service.generate_followups", _no_followups
     )
 
+    # 排队延迟假体同批让行（2026-12-06 用户裁决）：假体路径不真等 5s
+    # （延迟本身由 unit 专门用例钉住；integration 只验证钩子接线与事件面）。
+    async def _no_followups_defer() -> None:
+        return None
+
+    monkeypatch.setattr(
+        "app.services.turn_service._defer_followups", _no_followups_defer
+    )
+
 @pytest.fixture
 async def b2_runtime(migrated_db, tmp_path):
     """lifespan 等价基建启停：资产中心 → EventBus → ThreadScheduler → seq 种入。

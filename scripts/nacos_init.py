@@ -450,7 +450,9 @@ SPEC_CONFIG = {
         "inject_min_score": 0.35,
         "max_inject_tokens": 500,
         "profile_max_tokens": 300,
-        "short_term": {"window_turns": 6, "max_tokens_before_summary": 4000, "max_summary_tokens": 400},
+        # ADR-M3 口径修订（2026-12-06 用户裁决）：window_turns 6→3（rewrite 提示词
+        # 体积杠杆+消 num_ctx=8192 贴线风险；与 defaults.py 同批三源同步）。
+        "short_term": {"window_turns": 3, "max_tokens_before_summary": 4000, "max_summary_tokens": 400},
         "extraction": {
             "trigger_idle_minutes": 5,
             "max_turns_per_job": 40,

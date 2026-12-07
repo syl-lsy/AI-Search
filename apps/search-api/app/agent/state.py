@@ -65,6 +65,12 @@ Candidate = dict[str, Any]
 MemoryDirectiveCategory = Literal["style", "source", "language", "region", "interest", "fact", "other"]
 
 
+#: 显式记忆指令 text 长度门（memory-api.md §3.1 明文：text ≤500 字符，超长作废并 WARN、
+#: 不影响 query 改写主输出）。单一事实源：service 层 `save_explicit` 长度门 + query 侧
+#: 确定性作废判定（`agent.memory.explicit_directive`）同源消费。
+EXPLICIT_DIRECTIVE_MAX_CHARS: int = 500
+
+
 class MemoryDirective(BaseModel):
     """显式「记住…」指令（memory-api.md §3.1 P0 热路径——rewrite/planner 结构化输出
     增量字段的载体形态）。

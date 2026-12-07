@@ -2,7 +2,7 @@
 
 契约锚：memory-data-model.md ADR-M3（checkpointer 管理短期记忆；messages(add_messages)
 + summary 键；每轮 HumanMessage(query) 进入、终态 AIMessage(answer_head ≤500 chars)
-沉淀；rewrite/planner 的模型输入经窗口过滤 = 窗口（window_turns=6）+ running summary，
+沉淀；rewrite/planner 的模型输入经窗口过滤 = 窗口（window_turns=3）+ running summary，
 消息估算超 max_tokens_before_summary(4000) 触发 summarize 节点）。参数源 = Agent Spec
 `memory.short_term`（nacos-config.md §3，取代弃用迁移的 `history` 节）。
 
@@ -48,8 +48,10 @@ __all__ = [
 #: ADR-M3 沉淀口径：终态 AIMessage(answer_head ≤500 chars)——重定窗后的新历史答案头。
 ADR_M3_ANSWER_HEAD_CHARS = 500
 
-#: spec.memory.short_term 缺省值（nacos-config.md §3 v1.1 逐字；非法/缺失回落）。
-DEFAULT_WINDOW_TURNS = 6
+#: spec.memory.short_term 缺省值（nacos-config.md §3 逐字；非法/缺失回落）。
+#: window_turns：ADR-M3 口径修订（2026-12-06 用户裁决）6→3——批次 2a 历史窗
+#: 「每对=问题全文+沉淀头 ≤500」后提示词体积贴 num_ctx=8192，窗口对数为主杠杆。
+DEFAULT_WINDOW_TURNS = 3
 DEFAULT_MAX_TOKENS_BEFORE_SUMMARY = 4000
 DEFAULT_MAX_SUMMARY_TOKENS = 400
 
@@ -65,7 +67,7 @@ def short_term_params(spec: Any) -> dict[str, Any]:
 
 
 def window_turns_from_spec(spec: Any) -> int:
-    """`memory.short_term.window_turns`（缺失/非法/越界回落 6；下限 1）。"""
+    """`memory.short_term.window_turns`（缺失/非法/越界回落 DEFAULT_WINDOW_TURNS=3；下限 1）。"""
     try:
         value = int(short_term_params(spec).get("window_turns", DEFAULT_WINDOW_TURNS))
         if value >= 1:

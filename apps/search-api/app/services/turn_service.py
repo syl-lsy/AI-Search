@@ -385,6 +385,20 @@ REGENERABLE_MODES = ("fast", "deep")
 # per-thread 排队深度上限（PRD OQ-20，代码常量）：queued 存在即「排队位已满」→ 409001
 QUEUE_DEPTH_LIMIT = 1
 
+# followups 图外钩子排队延迟（2026-12-06 用户裁决；代码常量非 Nacos 键=零契约面）：
+# done 后立即生成会与同线程下一轮 rewrite 抢本地 light 模型槽（背靠背提问最坏情况，
+# P50 漂移成分之一）——先让行固定窗口再生成，时机换吞吐；生成仍在 done 之后，不计入
+# P50/duration_ms（api.md §7.2 时延口径不变）。**保活窗口登记同步顺延本常量**（见
+# expect_followups 调用点）：契约不变量「生成永不晚于窗口完成、无窗口关闭后事件悬挂」
+# 在推迟后仍成立（窗口 = sse_hold_window_ms + 本延迟）。
+_FOLLOWUPS_DEFER_SECONDS = 5.0
+
+
+async def _defer_followups() -> None:
+    """followups 钩子排队延迟（单测替换点；语义见 `_FOLLOWUPS_DEFER_SECONDS` 注释）。"""
+    await asyncio.sleep(_FOLLOWUPS_DEFER_SECONDS)
+
+
 # Nacos dataId（nacos-config.md：五 dataId 键名；TurnRunner 轮快照捕获）
 _SPEC_DATA_ID = "ai_search.agent.spec.json"
 _MAPPING_DATA_ID = "ai_search.model.mapping.json"
@@ -402,8 +416,9 @@ _DEFAULT_TURN_TIMEOUT_S: dict[str, float] = {"fast": 120.0, "deep": 600.0}
 
 # 历史装配窗口常量（HISTORY_WINDOW_TURNS=6 / HISTORY_ANSWER_HEAD_CHARS=200）已随
 # M5 批次 2a ADR-M3 history 注入下线而废除：短期记忆改由 checkpointer messages 通道
-# 管理（窗口=spec.memory.short_term.window_turns，缺省 6；答案头=ADR-M3 沉淀口径
-# ≤500 chars——挂账「fast 追问 200 字重定窗」的新窗，见 app/agent/memory/short_memory.py）。
+# 管理（窗口=spec.memory.short_term.window_turns，缺省 3〔2026-12-06 用户裁决降档 6→3〕；
+# 答案头=ADR-M3 沉淀口径 ≤500 chars——挂账「fast 追问 200 字重定窗」的新窗，见
+# app/agent/memory/short_memory.py）。
 
 # 历史纳入状态口径常量（_HISTORY_STATUSES）随 history_statement SQL 一并下线；
 # 等价语义由沉淀/窗口两侧承担：AIMessage 只在 completed/degraded（含兜底）终态
@@ -3635,9 +3650,14 @@ class ThreadScheduler:
             status=finish,
             answer_md=persisted_answer,
         )
+        # 保活窗口 = Nacos 键值 + 代码侧排队延迟（2026-12-06 用户裁决）：followups
+        # 生成推迟 _FOLLOWUPS_DEFER_SECONDS 再起跑，窗口不同步加长会把「生成不晚于
+        # 窗口完成」不变量打破（§7.1 无悬挂态）；延迟为代码常量，Nacos 键语义不变。
         if followups_expected:
             self._bus.expect_followups(
-                ctx.turn_id, window_ms=followups_settings.sse_hold_window_ms
+                ctx.turn_id,
+                window_ms=followups_settings.sse_hold_window_ms
+                + int(_FOLLOWUPS_DEFER_SECONDS * 1000),
             )
         outcome = await self._persist_terminal(
             ctx.turn_id,
@@ -3750,7 +3770,11 @@ class ThreadScheduler:
           （generate_followups 已内建静默与 WARN 留痕，此处零分支）；
         - 不入 turn_events（ADR-003 第 4 条落库子集不变）；usage/duration_ms 不含本段
           （生成在 done 之后，天然不计入 P50）。
+        - **排队延迟（2026-12-06 用户裁决）**：先 `_defer_followups()` 让行同线程下一轮
+          rewrite 的本地 light 模型槽，再生成——时机换吞吐；延迟在 try 外，取消/异常
+          照旧不外泄（延迟本身不产生事件面）。
         """
+        await _defer_followups()
         fused = final_state.get("fused") or ctx.fused  # regenerate 轮 final_state 无 fused
         sources = [
             {"url": item.get("url"), "title": item.get("title")}

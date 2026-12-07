@@ -1482,6 +1482,8 @@ class HistorySpec(BaseModel):
 
 class ShortTermSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
+    # ADR-M3 口径修订（2026-12-06 用户裁决）：缺省 3（原 6）——ge=1 值域兼容 3，
+    # 零校验规则变更（nacos-config.md v1.62）
     window_turns: int = Field(ge=1)
     max_tokens_before_summary: int = Field(gt=0)
     max_summary_tokens: int = Field(gt=0)

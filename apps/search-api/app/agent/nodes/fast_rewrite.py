@@ -67,6 +67,7 @@ stage(rewrite,done).extra 留痕（api.md §7.4 v1.14 direct 形态钉死
 """
 
 import asyncio
+import json
 import random
 from collections.abc import Mapping
 from functools import lru_cache
@@ -96,6 +97,7 @@ from app.agent.guards import (
 )
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
+from app.agent.memory.explicit_directive import DIRECTIVE_OVERFLOW_NOTE, has_directive_overflow
 from app.agent.memory.short_memory import (
     format_history_block,
     history_window_from_messages,
@@ -383,9 +385,79 @@ def _render_full_prompt(state: Mapping[str, Any], query_lang: str) -> str:
     )
 
 
+def _content_text(message: Any) -> str:
+    """模型消息 content → 文本（str 直取；list-of-blocks 拼文本块；其余空串）。"""
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, Mapping)
+        )
+    return ""
+
+
+def _recover_text_json(message: Any) -> dict[str, Any] | None:
+    """「模型未调用工具、把结构化结果当文本 JSON 写出」形态的原文提取（fast-P50 基线
+    回归修复，2026-12-06——实证见 test_fast_rewrite「文本 JSON 形态承接」段注）。
+
+    只做**提取**不做校验：取首个 `{` 到末个 `}` 的切片 `json.loads`，顶层是对象才返回
+    dict；散文/坏 JSON/顶层非对象（数组、标量）/空串一律返回 None。返回值交调用方的
+    同一 pydantic schema 严格校验——校验口径零放宽（枚举外值、缺字段照旧进修复回喂）。
+    代码围栏（```json … ```）是包裹不是语义——切片天然剥除。
+    """
+    text = _content_text(message)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = json.loads(text[start : end + 1])
+    except (TypeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _unwrap_structured(raw: Any) -> Any:
+    """`with_structured_output(..., include_raw=True)` 返回 → 有效解析值。
+
+    - 工具调用解析成功（`parsed` 非空）→ 原样返回（raw 文本不参与——现状零变化）；
+    - `parsed` 为空且 raw 消息文本是 JSON 对象 → 返回该 dict（交同一 schema 严格校验）；
+    - 其余 → 原样返回（None → 既有校验失败 → 修复回喂 → 机制兜底，路径逐字节现状）。
+
+    信封判据=`raw`+`parsed` 双键在场（include_raw 固定形态）；非信封（pydantic 实例、
+    裸 args dict、None）原样透传。
+    """
+    if isinstance(raw, Mapping) and "raw" in raw and "parsed" in raw:
+        if raw["parsed"] is not None:
+            return raw["parsed"]
+        recovered = _recover_text_json(raw["raw"])
+        if recovered is not None:
+            AgentLog(
+                message="rewrite 结构化输出以文本 JSON 形态返回（零工具调用）——同 schema 校验承接，零修复回喂",
+                graph="fast",
+                node="rewrite",
+            ).info()
+        return recovered
+    return raw
+
+
+def _with_directive_note(state: Mapping[str, Any], prompt: str) -> str:
+    """超长显式记忆指令轮：提示词尾部追加固定系统注（A15③——告知模型指令已作废、
+    memory_directive 填 null，消除整段照录的输出 token 膨胀；模型不遵从也无碍，
+    节点出口另有丢弃兜底，见 `agent.memory.explicit_directive`）。非超长轮零追加=
+    现状逐字节（G3）；query 原文逐字节不动。修复回喂提示词由本返回值派生，天然带注。"""
+    if not has_directive_overflow(str(state.get("query") or "")):
+        return prompt
+    return prompt + DIRECTIVE_OVERFLOW_NOTE
+
+
 def _extract_slim(raw: Any) -> RewriteSlimOutput:
     """瘦身输出归一校验：结构化输出（pydantic 实例）或裸 dict → RewriteSlimOutput；
     全空白 queries 视为解析失败（与 RewriteOutput 同判）。"""
+    raw = _unwrap_structured(raw)
     parsed = raw if isinstance(raw, RewriteSlimOutput) else RewriteSlimOutput.model_validate(raw)
     if not _dedupe_queries(parsed.queries):
         raise OutputParserException("queries 全为空白——视同结构化输出校验失败")
@@ -478,7 +550,10 @@ def _backoff_delay(policy: Any, attempt_index: int) -> float:
 
 
 def _extract(raw: Any) -> RewriteOutput:
-    """归一校验：结构化输出（pydantic 实例）或裸 dict → RewriteOutput；全空白 queries 视为解析失败。"""
+    """归一校验：结构化输出（pydantic 实例）或裸 dict → RewriteOutput；全空白 queries 视为解析失败。
+
+    输入可为 include_raw 信封（`_unwrap_structured` 解包——文本 JSON 形态同 schema 承接）。"""
+    raw = _unwrap_structured(raw)
     parsed = raw if isinstance(raw, RewriteOutput) else RewriteOutput.model_validate(raw)
     if not _dedupe_queries(parsed.queries):
         raise OutputParserException("queries 全为空白——视同结构化输出校验失败")
@@ -768,6 +843,21 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
     # Exception 族，兜底 try 内上抛会被传输兜底吞掉），直达 TurnRunner 拒绝轮；
     # 兜底路径与 decision direct/recall 轮 accepted=None 自然跳过（Layer 1 已前置
     # 覆盖，见 _safety_gate）
+    # A15③ 超长显式记忆指令的确定性作废（agent.memory.explicit_directive）：query 侧
+    # 已判定超长 → 模型仍产出的 memory_directive（照录/截短/概括任一形态）一律不写
+    # state，TurnRunner 零 save_explicit 调用（列表无新增、无反馈）。成功路径单收口点
+    # （全职责/瘦身/修复回喂三路径汇于此）；decision direct/recall 轮零指令键不经此。
+    if update.get("memory_directive") is not None and has_directive_overflow(query):
+        del update["memory_directive"]
+        AgentLog(
+            message=(
+                "显式记忆指令超长作废（query 侧确定性判定，丢弃模型产出的 "
+                f"memory_directive）：query_len={len(query)}"
+            ),
+            graph="fast",
+            node="rewrite",
+        ).info()
+
     if accepted is not None:
         await _safety_gate(accepted, spec, query_lang, config)
 
@@ -822,9 +912,11 @@ async def _light_slim_phase(
     冻结钉注），Layer 2 门在 rewrite 主函数对瘦身输出照常判读。
     """
     chain = build_light_model(mapping if isinstance(mapping, Mapping) else None).with_structured_output(
-        RewriteSlimOutput, method="function_calling"
+        RewriteSlimOutput,
+        method="function_calling",
+        include_raw=True,
     )
-    prompt_text = _render_prompt(state, query_lang)
+    prompt_text = _with_directive_note(state, _render_prompt(state, query_lang))
     if correction_round_of(state) >= 1:
         prompt_text += _CORRECTION_FEEDBACK  # B19 纠错重写反馈（plan §4.4「带反馈重写」）
     try:
@@ -907,9 +999,11 @@ async def _light_full_phase(
     `extra_parts` 透传（shadow 轮的 decision_shadow 观测载荷随 done.extra 续留）。
     """
     chain = build_light_model(mapping if isinstance(mapping, Mapping) else None).with_structured_output(
-        RewriteOutput, method="function_calling"
+        RewriteOutput,
+        method="function_calling",
+        include_raw=True,
     )
-    prompt_text = _render_full_prompt(state, query_lang)
+    prompt_text = _with_directive_note(state, _render_full_prompt(state, query_lang))
     if correction_round_of(state) >= 1:
         prompt_text += _CORRECTION_FEEDBACK  # B19 纠错重写反馈（plan §4.4「带反馈重写」）
 

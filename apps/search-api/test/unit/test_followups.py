@@ -63,6 +63,16 @@ from test.unit.turn_fakes import (
 # ---- 触发条件矩阵（enabled × mode × status × answer_md）----
 
 
+@pytest.fixture(autouse=True)
+def _fast_followups_defer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单测不真等 5s 排队延迟（2026-12-06 裁决）：常量统一置 0。
+
+    延迟存在性（5.0 与 sleep 消费）由 `test_followups_defer_helper_sleeps_constant`
+    与 `test_hook_defers_before_generation` 专门钉住（各自把常量改回 5.0）。
+    """
+    monkeypatch.setattr("app.services.turn_service._FOLLOWUPS_DEFER_SECONDS", 0.0)
+
+
 _ENABLED = FollowupsSettings(
     enabled=True, count=5, generate_timeout_ms=8000, sse_hold_window_ms=10000
 )
@@ -685,6 +695,54 @@ async def test_hook_registers_hold_window_before_done(
         monkeypatch, generator=other, spec=_followups_spec(enabled=False)
     )
     assert bus2.holds["done"] is None
+
+
+def test_followups_defer_helper_sleeps_constant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排队延迟常量（2026-12-06 用户裁决）：5.0s，helper 原样 sleep 该常量。
+
+    常量非 Nacos 键=零契约面；让行对象=同线程下一轮 rewrite 的本地 light 模型槽。
+    """
+    from app.services import turn_service
+
+    seen: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        seen.append(seconds)
+
+    monkeypatch.setattr("app.services.turn_service._FOLLOWUPS_DEFER_SECONDS", 5.0)
+    # 只替换 turn_service 模块内引用，不动全局 asyncio 模块
+    monkeypatch.setattr(
+        turn_service, "asyncio", type("_A", (), {"sleep": staticmethod(_fake_sleep)})
+    )
+    asyncio.run(turn_service._defer_followups())
+    assert turn_service._FOLLOWUPS_DEFER_SECONDS == 5.0
+    assert seen == [5.0]
+
+
+async def test_hook_defers_before_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """钩子先消费排队延迟再生成（2026-12-06 裁决）；保活窗口同步顺延延迟量
+
+    ——窗口 = sse_hold_window_ms(10000) + 5000，契约「生成不晚于窗口完成」不变量
+    在推迟后仍成立。
+    """
+    from app.services import turn_service
+
+    calls: list[float] = []
+
+    async def _recording_defer() -> None:
+        calls.append(turn_service._FOLLOWUPS_DEFER_SECONDS)
+
+    monkeypatch.setattr("app.services.turn_service._FOLLOWUPS_DEFER_SECONDS", 5.0)
+    monkeypatch.setattr("app.services.turn_service._defer_followups", _recording_defer)
+    generator = _RecordingGenerator(["追问？"])
+    _, bus, _ = await _run_fast_completed(monkeypatch, generator=generator)
+    assert calls == [5.0]  # 延迟被消费恰好一次
+    assert len(generator.calls) == 1  # 延迟后照常生成
+    assert bus.holds["done"] is not None and bus.holds["done"] > 14.0
 
 
 async def test_hook_abandons_window_when_terminal_race_lost(

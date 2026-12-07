@@ -71,6 +71,7 @@ from app.agent.guards import (
     llm_timeout_s,
 )
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
+from app.agent.memory.explicit_directive import DIRECTIVE_OVERFLOW_NOTE, has_directive_overflow
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
 from app.agent.structured_reasoning import unwrap_structured
@@ -361,7 +362,11 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
     chain = build_chat_model(alias, thinking=resolve_thinking(spec, "deep")).with_structured_output(
         PlannerOutput, method="function_calling", include_raw=True
     )
+    # A15③ 超长显式记忆指令：提示词追加固定系统注（fast_rewrite 同口径，见
+    # agent.memory.explicit_directive）；非超长轮零追加=现状逐字节（G3）
     prompt_text = _render_prompt(state, max_subagents)
+    if has_directive_overflow(query):
+        prompt_text += DIRECTIVE_OVERFLOW_NOTE
 
     update: dict[str, Any] | None
     #: Layer 2 判读对象（B13）——仅成功路径非 None；两兜底路径恒 None 即不判 safety
@@ -445,6 +450,19 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
     # raise ContentRejectedError——raise 点在上方兜底 except 族之外（该异常属
     # Exception 族，兜底 try 内上抛会被传输兜底吞掉），直达 TurnRunner 拒绝轮；
     # 两兜底路径 accepted=None 自然跳过（Layer 1 已前置覆盖，见 _safety_gate）
+    # A15③ 超长显式记忆指令的确定性作废（fast_rewrite 同口径）：query 侧已判定超长 →
+    # 模型仍产出的 memory_directive 不写 state（TurnRunner 零 save_explicit 调用）
+    if update.get("memory_directive") is not None and has_directive_overflow(query):
+        del update["memory_directive"]
+        AgentLog(
+            message=(
+                "显式记忆指令超长作废（query 侧确定性判定，丢弃模型产出的 "
+                f"memory_directive）：query_len={len(query)}"
+            ),
+            graph="deep",
+            node="planner",
+        ).info()
+
     if accepted is not None:
         await _safety_gate(accepted, spec, query_lang, config)
 
