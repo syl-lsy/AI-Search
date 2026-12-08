@@ -1,10 +1,14 @@
 /**
  * test/component/memory-view.test.ts — MemoryView 页组件层（frontend-api.md §5 MemoryView 行
- * v1.51 P0 五块；设计稿 07-memory P0 分区照稿）。
- * ①开关区三 Toggle 卡（含 profile_enabled，缺省渲染 开/开/关）；②ProfileCard 空态两分支
- * （A16 GWT#3）；③MemoryList+MemoryItemRow 只读形态（A16 GWT#4 零操作入口 + 来源追溯链 +
- * validity 徽标）；④403001 关闭态警示条（memory_enabled=false）；⑤三态（加载骨架/错误+重试/空态）
- * + 页码分页（KbDocPagination 先例）。store 动作经 memoryStore（api mock 断言经 store 层）。
+ * v1.51 P0 五块 + v1.52 P1 编辑面；设计稿 07-memory 分区照稿）。
+ * P0：①开关区三 Toggle 卡（含 profile_enabled，缺省渲染 开/开/关）；②ProfileCard 空态两分支
+ * （A16 GWT#3）；③MemoryList+MemoryItemRow 形态（来源追溯链 + validity 徽标）；④403001 关闭态
+ * 警示条（memory_enabled=false）；⑤三态（加载骨架/错误+重试/空态）+ 页码分页。
+ * P1（批次 5）：手工添加入口 + MemoryEditModal（create/edit 两模式）/ 行级编辑删除恢复 /
+ * ClearConfirmModal 二次确认 / MemoryExportButton / MemoryConflictCard（D9）/
+ * 400001 PII 直拒固定词条 toast 分支 + 404001 goneToast 分支。
+ * store 动作经 memoryStore（api mock 断言经 store 层）。A16 GWT#4「零操作入口」为 P0 期口径，
+ * P1 行级操作落位后翻改为「current 行=编辑+删除两钮、非 current 行增恢复钮」形态断言。
  */
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -16,7 +20,7 @@ import { ApiError } from '@/api/client'
 import * as memoryApi from '@/api/memory'
 import { i18n } from '@/i18n'
 import MemoryView from '@/views/MemoryView.vue'
-import type { MemoryItem, MemorySettings } from '@/types/api'
+import type { MemoryConflictItem, MemoryItem, MemorySettings } from '@/types/api'
 
 vi.mock('@/api/memory', () => ({
   fetchSettings: vi.fn(),
@@ -24,6 +28,15 @@ vi.mock('@/api/memory', () => ({
   fetchItems: vi.fn(),
   fetchMemory: vi.fn(),
   fetchProfile: vi.fn(),
+  addItem: vi.fn(),
+  editItem: vi.fn(),
+  removeItem: vi.fn(),
+  clearAll: vi.fn(),
+  exportMemory: vi.fn(),
+  saveProfile: vi.fn(),
+  restoreItem: vi.fn(),
+  loadConflicts: vi.fn(),
+  resolveConflict: vi.fn(),
 }))
 
 vi.mock('@/composables/toast', () => ({
@@ -34,6 +47,13 @@ const mockedFetchSettings = vi.mocked(memoryApi.fetchSettings)
 const mockedUpdateSettings = vi.mocked(memoryApi.updateSettings)
 const mockedFetchItems = vi.mocked(memoryApi.fetchItems)
 const mockedFetchProfile = vi.mocked(memoryApi.fetchProfile)
+const mockedAddItem = vi.mocked(memoryApi.addItem)
+const mockedEditItem = vi.mocked(memoryApi.editItem)
+const mockedRemoveItem = vi.mocked(memoryApi.removeItem)
+const mockedClearAll = vi.mocked(memoryApi.clearAll)
+const mockedRestoreItem = vi.mocked(memoryApi.restoreItem)
+const mockedLoadConflicts = vi.mocked(memoryApi.loadConflicts)
+const mockedResolveConflict = vi.mocked(memoryApi.resolveConflict)
 
 const MEM_A = '0b1f3a2e-0000-4000-8000-000000000001'
 const MEM_B = '0b1f3a2e-0000-4000-8000-000000000002'
@@ -45,6 +65,17 @@ function settings(partial: Partial<MemorySettings> = {}): MemorySettings {
     implicit_learning_enabled: true,
     profile_enabled: false,
     updated_at: '2026-12-04T08:54:52.260661Z',
+    ...partial,
+  }
+}
+
+function conflict(partial: Partial<MemoryConflictItem> = {}): MemoryConflictItem {
+  return {
+    memory_id: MEM_B,
+    text_head: '用户讨厌喝咖啡，会议讨论尽量约在下午。',
+    against: { memory_id: MEM_A, text_head: '用户喜欢喝咖啡' },
+    review: { created_at: '2026-12-01T08:00:00Z', deadline: '2026-12-08T08:00:00Z' },
+    policy: 'hybrid',
     ...partial,
   }
 }
@@ -89,6 +120,7 @@ beforeEach(() => {
   mockedFetchSettings.mockResolvedValue(settings())
   mockedFetchProfile.mockResolvedValue({ markdown: '', updated_at: null })
   mockedFetchItems.mockResolvedValue({ total: 0, items: [] })
+  mockedLoadConflicts.mockResolvedValue({ total: 0, items: [] })
 })
 
 afterEach(() => {
@@ -221,7 +253,7 @@ describe('MemoryView 页骨架与开关区（P0 ①⑤）', () => {
 })
 
 describe('MemoryView 条目列表（P0 ③ 只读 + 三态 + 分页）', () => {
-  it('只读卡渲染：text 主体 + category/origin/validity 徽标 + 弱化元数据 + 来源追溯链；零操作入口（A16 GWT#4）', async () => {
+  it('条目卡渲染：text 主体 + category/origin/validity 徽标 + 弱化元数据 + 来源追溯链 + 行级操作钮（P1 编辑/删除）', async () => {
     mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
     const w = await mountView()
     const row = w.find('[data-testid="memory-item-0b1f3a2e-0000-4000-8000-000000000001"]')
@@ -237,8 +269,15 @@ describe('MemoryView 条目列表（P0 ③ 只读 + 三态 + 分页）', () => {
     const srcLink = row.find('[data-testid="memory-src-link"]')
     expect(srcLink.exists()).toBe(true)
     expect(srcLink.attributes('href')).toBe(`/thread/${THREAD_ID}`)
-    // A16 GWT#4 只读约束：卡片内零按钮（编辑/删除/添加），唯一交互=来源链接
-    expect(row.findAll('button')).toHaveLength(0)
+    // P1 行级操作（批次 5 起；A16 GWT#4 零操作口径随 P1 落位翻改）：
+    // current 条目 = 编辑 + 删除两钮、无恢复钮（§4.15 current 无可恢复态 400001）
+    const editBtn = row.find('[data-testid="memory-row-edit"]')
+    const delBtn = row.find('[data-testid="memory-row-delete"]')
+    expect(editBtn.exists()).toBe(true)
+    expect(editBtn.attributes('aria-label')).toBe('编辑')
+    expect(delBtn.exists()).toBe(true)
+    expect(delBtn.attributes('aria-label')).toBe('删除')
+    expect(row.find('[data-testid="memory-row-restore"]').exists()).toBe(false)
     w.unmount()
   })
 
@@ -337,5 +376,223 @@ describe('MemoryView 条目列表（P0 ③ 只读 + 三态 + 分页）', () => {
     const w = await mountView()
     expect(w.find('[data-testid="memory-pagination"]').exists()).toBe(false)
     w.unmount()
+  })
+})
+
+describe('MemoryView P1 编辑面（批次 5：添加/编辑/删除/恢复/清空/导出/冲突）', () => {
+  it('手工添加入口：列表区头「添加记忆」钮可见；点击 → MemoryEditModal create 模式打开；提交调 store.addItem + 列表刷新', async () => {
+    mockedFetchItems.mockResolvedValue({ total: 0, items: [] })
+    const w = await mountView()
+    const addBtn = w.find('[data-testid="memory-add"]')
+    expect(addBtn.exists()).toBe(true)
+    expect(addBtn.attributes('disabled')).toBeUndefined()
+    await addBtn.trigger('click')
+    expect(document.querySelector('[data-testid="memory-edit-textarea"]')).not.toBeNull()
+    expect(document.querySelector('[role="dialog"]')!.getAttribute('aria-label')).toBe('添加记忆')
+    // 提交：输入文本后点添加
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-textarea"]')!
+    ta.value = '我的部署环境是 macOS + Docker Desktop'
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    const created = item({ memory_id: MEM_B, text: '我的部署环境是 macOS + Docker Desktop', origin: 'user_manual', thread_id: null, turn_id: null })
+    mockedAddItem.mockResolvedValue(created)
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedAddItem).toHaveBeenCalledWith({ text: '我的部署环境是 macOS + Docker Desktop', category: 'fact' })
+    // 提交成功弹窗关闭 + 列表刷新（回第 1 页）
+    expect(document.querySelector('[data-testid="memory-edit-textarea"]')).toBeNull()
+    expect(mockedFetchItems).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }))
+    w.unmount()
+  })
+
+  it('总开关关闭（memory_enabled=false）：添加记忆钮禁用（403001 门控投影），编辑/删除/恢复/清空/导出照常可用（§4.6/4.7/4.5/4.8/4.9 逐节错误面无 403001）', async () => {
+    mockedFetchSettings.mockResolvedValue(settings({ memory_enabled: false }))
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item({ validity: 'superseded' })] })
+    const w = await mountView()
+    expect(w.find('[data-testid="memory-disabled-strip"]').exists()).toBe(true)
+    expect(w.find('[data-testid="memory-add"]').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-testid="memory-row-edit"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-testid="memory-row-delete"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-testid="memory-row-restore"]').exists()).toBe(true)
+    expect(w.find('[data-testid="memory-clear"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-testid="memory-export"]').attributes('disabled')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('行级编辑：编辑钮 → MemoryEditModal edit 模式预填；提交调 store.editItem(memoryId, body) 并关闭弹窗', async () => {
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
+    const w = await mountView()
+    await w.find('[data-testid="memory-row-edit"]').trigger('click')
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-textarea"]')!
+    expect(ta.value).toBe('回答使用中文，代码注释用英文')
+    expect(document.querySelector('[role="dialog"]')!.getAttribute('aria-label')).toBe('编辑记忆')
+    const edited = item({ text: '回答使用繁体中文', origin: 'user_edit' })
+    mockedEditItem.mockResolvedValue(edited)
+    ta.value = '回答使用繁体中文'
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedEditItem).toHaveBeenCalledWith(MEM_A, { text: '回答使用繁体中文', category: 'style' })
+    expect(document.querySelector('[data-testid="memory-edit-textarea"]')).toBeNull()
+    w.unmount()
+  })
+
+  it('行级删除：删除钮 → 删除确认 alertdialog（物理删除唯一出口语义）；取消不调用；确认调 store.removeItem', async () => {
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
+    const w = await mountView()
+    await w.find('[data-testid="memory-row-delete"]').trigger('click')
+    const dialog = document.querySelector('[role="alertdialog"][aria-label="删除这条记忆？"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog!.textContent).toContain('删除后不可恢复，确定删除该条记忆？')
+    // 取消：不调用
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-delete-cancel"]')!.click()
+    await flushPromises()
+    expect(mockedRemoveItem).not.toHaveBeenCalled()
+    // 再开、确认
+    await w.find('[data-testid="memory-row-delete"]').trigger('click')
+    mockedRemoveItem.mockResolvedValue({ deleted: true })
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-delete-confirm"]')!.click()
+    await flushPromises()
+    expect(mockedRemoveItem).toHaveBeenCalledWith(MEM_A)
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+    w.unmount()
+  })
+
+  it('行级恢复：superseded 条目显示恢复钮 → 调 store.restoreItem；pending_review 条目无恢复钮（§4.15/4.16 分域）', async () => {
+    mockedFetchItems.mockResolvedValue({
+      total: 2,
+      items: [item({ memory_id: MEM_A, validity: 'superseded' }), item({ memory_id: MEM_B, validity: 'pending_review' })],
+    })
+    const w = await mountView()
+    const rowA = w.find(`[data-testid="memory-item-${MEM_A}"]`)
+    const rowB = w.find(`[data-testid="memory-item-${MEM_B}"]`)
+    expect(rowA.find('[data-testid="memory-row-restore"]').exists()).toBe(true)
+    expect(rowB.find('[data-testid="memory-row-restore"]').exists()).toBe(false)
+    mockedRestoreItem.mockResolvedValue(item({ validity: 'current' }))
+    await rowA.find('[data-testid="memory-row-restore"]').trigger('click')
+    await flushPromises()
+    expect(mockedRestoreItem).toHaveBeenCalledWith(MEM_A)
+    w.unmount()
+  })
+
+  it('404001 gone toast：removeItem 失败 404001 → 固定词条「该条记忆已不存在」（D14 两 toast 分立），非 404001 → 服务端 message', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
+    const w = await mountView()
+    mockedRemoveItem.mockRejectedValue(new ApiError('404001', 'not found zh'))
+    await w.find('[data-testid="memory-row-delete"]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-delete-confirm"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('该条记忆已不存在')
+    // 非 404001 → 服务端 message 直达
+    mockedToast.mockClear()
+    mockedRemoveItem.mockRejectedValue(new ApiError('500001', '网络异常，请稍后重试'))
+    await w.find('[data-testid="memory-row-delete"]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-delete-confirm"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('网络异常，请稍后重试')
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('400001 PII 直拒分支：添加/编辑失败 message=「含敏感信息，未保存」（契约钉值）→ 固定 i18n 词条 toast（零原文回显）；校验类 400001 → 服务端 message', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedFetchItems.mockResolvedValue({ total: 0, items: [] })
+    const w = await mountView()
+    // PII 分支：契约 message 钉值判据
+    await w.find('[data-testid="memory-add"]').trigger('click')
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-textarea"]')!
+    ta.value = '我的手机号是13800138000'
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    mockedAddItem.mockRejectedValue(new ApiError('400001', '含敏感信息，未保存'))
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('含敏感信息，未保存')
+    // PII 失败弹窗保留（可改文案重试）
+    expect(document.querySelector('[data-testid="memory-edit-textarea"]')).not.toBeNull()
+    // 校验类 400001（同码不同 message）→ 服务端 message 直达，不走 PII 词条
+    mockedToast.mockClear()
+    mockedAddItem.mockRejectedValue(new ApiError('400001', 'text 长度须为 1~500 字符'))
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('text 长度须为 1~500 字符')
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('清空入口：开关区侧列「清空记忆」钮 → ClearConfirmModal；确认缺省 scope=auto 调 store.clearAll；scope=all 联动重载 profile', async () => {
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
+    const w = await mountView()
+    expect(w.find('[data-testid="memory-clear"]').exists()).toBe(true)
+    await w.find('[data-testid="memory-clear"]').trigger('click')
+    const dialog = document.querySelector('[role="alertdialog"][aria-label="清空记忆"]')
+    expect(dialog).not.toBeNull()
+    // 取消不调用
+    document.querySelector<HTMLButtonElement>('[data-testid="thread-modal-close"]')!.click()
+    await flushPromises()
+    expect(mockedClearAll).not.toHaveBeenCalled()
+    // 再开、缺省 auto 确认
+    await w.find('[data-testid="memory-clear"]').trigger('click')
+    const { clearAll } = await import('@/api/memory')
+    vi.mocked(clearAll).mockResolvedValue({ deleted: 5 })
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-clear-submit"]')!.click()
+    await flushPromises()
+    expect(mockedClearAll).toHaveBeenCalledWith({ scope: 'auto' })
+    // scope=auto 不联动画像——fetchProfile 仅 onMounted 首载一次
+    expect(mockedFetchProfile).toHaveBeenCalledTimes(1)
+    // scope=all 确认 → 联动重载 profile（§4.8 v1.6）
+    await w.find('[data-testid="memory-clear"]').trigger('click')
+    const allRadio = document.querySelector<HTMLInputElement>('[data-testid="memory-clear-scope-all"]')!
+    allRadio.click()
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-clear-submit"]')!.click()
+    await flushPromises()
+    expect(mockedClearAll).toHaveBeenLastCalledWith({ scope: 'all' })
+    expect(mockedFetchProfile).toHaveBeenCalledTimes(2)
+    w.unmount()
+  })
+
+  it('导出入口：开关区侧列「导出」钮（MemoryExportButton 承载，行为细节归组件测试）', async () => {
+    const w = await mountView()
+    expect(w.find('[data-testid="memory-export"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('冲突区：conflicts 非空 → 冲突区渲染卡片（D9）；裁决成功 → conflicts 重载卡片消失 + 列表刷新；conflicts 空 → 区块不渲染', async () => {
+    mockedLoadConflicts.mockResolvedValue({ total: 1, items: [conflict()] })
+    const w = await mountView()
+    const section = w.find('[data-testid="memory-conflict-section"]')
+    expect(section.exists()).toBe(true)
+    expect(w.find('[data-testid="memory-conflict-card"]').exists()).toBe(true)
+    // 裁决（ConflictCard 非 Teleport——经 wrapper 触发）
+    mockedResolveConflict.mockResolvedValue({ resolved: true })
+    mockedLoadConflicts.mockResolvedValue({ total: 0, items: [] })
+    await w.find('[data-testid="memory-conflict-submit"]').trigger('click')
+    await flushPromises()
+    expect(mockedResolveConflict).toHaveBeenCalledWith(MEM_B, { verdict: 'new' })
+    expect(w.find('[data-testid="memory-conflict-section"]').exists()).toBe(false)
+    // 列表刷新（裁决改写 validity 排序位）
+    expect(mockedFetchItems).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }))
+    w.unmount()
+
+    const w2 = await mountView()
+    expect(w2.find('[data-testid="memory-conflict-section"]').exists()).toBe(false)
+    w2.unmount()
+  })
+
+  it('conflicts 拉取失败：toast 服务端 message（管理面显式呈现），页面其余区块照常', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedLoadConflicts.mockRejectedValue(new ApiError('500001', '网络异常，请稍后重试'))
+    const w = await mountView()
+    expect(mockedToast).toHaveBeenCalledWith('网络异常，请稍后重试')
+    expect(w.find('[data-testid="memory-conflict-section"]').exists()).toBe(false)
+    expect(w.find('[data-testid="memory-view"]').exists()).toBe(true)
+    w.unmount()
+    mockedToast.mockClear()
   })
 })

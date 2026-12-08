@@ -30,6 +30,7 @@ config 继承同一 saver）；saver 的 setup() 由启动钩子 setup_checkpoin
 必含 `checkpoint_ns=""`（缺失→KeyError）；thread_id=threads.id（UUID 字符串）；
 saver setup 前本运行时已建 langgraph schema（search_path 双值形态下库表落 langgraph）。
 """
+import asyncio
 import importlib.metadata
 from collections.abc import Sequence
 from typing import Any
@@ -258,17 +259,24 @@ async def get_checkpointer() -> AsyncPostgresSaver:
 async def close_checkpointer() -> None:
     """checkpointer 池收口（测试/停机清理；幂等可重入）——池关闭后单例复位，
     下次借出在新 event loop 重建（pytest-asyncio 每测试新 loop：池/连接均绑定
-    创建时 loop，跨 loop 复用会挂起/报错——b2_runtime 等价面每测试复位）。"""
+    创建时 loop，跨 loop 复用会挂起/报错——b2_runtime 等价面每测试复位）。
+
+    复位先于收口（池指针取局部引用）：任何 close 结果都不阻塞单例复位——下测
+    provisioning 在当前 loop 重建。吞面含 **CancelledError**：Python 3.12 起
+    CancelledError 挂 BaseException 族、except Exception 拦不住——旧 loop 残留
+    池 close() 内部 agather→wait_for 卡死被取消即以此形态爆出（批次 5 余红
+    2026-12-08 全量 make test 95 errors 根因，ERROR at setup of b2_runtime
+    消费面；分批单跑不可复现，全量跑确定性复现）。"""
     global _checkpointer, _checkpointer_pool, _checkpointer_pool_opened
-    if _checkpointer is not None:
-        _checkpointer = None
-    if _checkpointer_pool is not None:
-        try:
-            await _checkpointer_pool.close()
-        except Exception:  # noqa: BLE001 —— 收口非关键路径：失败不阻塞复位
-            pass
-        _checkpointer_pool = None
+    _checkpointer = None
+    pool = _checkpointer_pool
+    _checkpointer_pool = None
     _checkpointer_pool_opened = False
+    if pool is not None:
+        try:
+            await pool.close()
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 —— 收口非关键路径：失败不阻塞复位
+            pass
 
 
 async def setup_checkpointer() -> AsyncPostgresSaver:

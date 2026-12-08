@@ -1,24 +1,31 @@
-"""memory 域路由（memory-api.md §4 P0 管理面；M5 批次 1 settings 双端点 + 批次 3
-管理面 P0 只读三端点）。
+"""memory 域路由（memory-api.md §4 管理面；M5 批次 1 settings 双端点 + 批次 3
+管理面 P0 只读三端点 + M6 批次 5 P1 写面九端点）。
 
 路由层零业务逻辑：请求校验（pydantic DTO / Query 通道 / 枚举值域）与依赖注入在本
-层，全部下沉 MemoryService（§4.1~4.4/§4.10）；403001 语义沿 ERROR_MAP
+层，全部下沉 MemoryService（§4.1~4.11/§4.15~4.17）；403001 语义沿 ERROR_MAP
 （MemoryDisabledException——写入面确定性拒绝，读端点与 settings 不触发：关闭后恰常
 需要查看、改开关与清理，§4.2/§0a）；响应走 /api/ 统一成功信封
-（core/middleware/response.py）。
+（core/middleware/response.py）；**export 为下载端点不走信封**（is_stream 逃逸，
+artifacts 下载同款先例，§4.9）。
 
-P0 面（本路由文件全部内容）：settings GET/PUT（批次 1）+ items 列表（§4.3）/ items
-单条（§4.4）/ profile 查看（§4.10）（批次 3）。**P1 十端点零触碰**（POST/PATCH/
-DELETE items、clear/export、PUT profile、extraction jobs ×3、restore、conflicts ×2
-——§4 总表，随批次 5；路由表断言见 test_memory_admin_api）。
+P0 面：settings GET/PUT（批次 1）+ items 列表（§4.3）/ items 单条（§4.4）/
+profile 查看（§4.10）（批次 3）。
+
+P1 写面九端点（M6 批次 5，§4.5~4.11/§4.15~4.17）：POST items（手工添加，PII 门
+400001 直拒 §3.2）/ PATCH items（编辑）/ DELETE items（物理删除——用户显式操作
+是系统侧物理删除唯一出口）/ POST clear / GET export / PUT profile / POST restore /
+GET conflicts / POST resolve。**extraction jobs ×3 零触碰**（§4.12~4.14 归批次 6；
+路由表断言见 test_memory_admin_api）。
 
 user 隔离（REQ-011）：user_id 服务端隐式注入（get_current_user 默认用户）；条目/
 profile 的归属隔离由 store namespace 第二元承载（service 层强制全带前缀——不存在
 或跨用户一律 404001 同形，不泄漏存在性）。
 """
+import json
 from typing import Annotated, get_args
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,10 +33,19 @@ from app.dependencies import get_current_user, get_db, get_store
 from app.exception import BadRequestException
 from app.schemas.memory import (
     MemoryCategory,
+    MemoryClearRequest,
+    MemoryClearResponse,
+    MemoryConflictListResponse,
+    MemoryConflictResolveRequest,
+    MemoryDeleteResponse,
     MemoryItem,
+    MemoryItemCreateRequest,
     MemoryItemListResponse,
+    MemoryItemUpdateRequest,
     MemoryOrigin,
     MemoryProfileResponse,
+    MemoryProfileUpdateRequest,
+    MemoryResolveResponse,
     MemorySettingsResponse,
     MemorySettingsUpdateRequest,
     MemoryValidity,
@@ -149,3 +165,138 @@ async def get_memory_profile(
     （markdown=""+updated_at=null）；profile_enabled=false 照常返回既有文档
     （关闭不删除，v1.6——读端点零开关门控，REQ-068 L2 opt-in 语义只锁写入与注入）。"""
     return await service.get_profile(user_id)
+
+
+# ---- P1 写面九端点（M6 批次 5；§4.5~4.11/§4.15~4.17——校验在路由/DTO 层，业务全下沉 service） ----
+
+
+@router.post("/memory/items", response_model=MemoryItem, status_code=201)
+async def create_memory_item(
+    payload: MemoryItemCreateRequest,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryItem:
+    """手工添加（memory-api.md §4.5，P1）：**新建与精确去重命中一律 201**（契约
+    仅定义「响应 201：data 同 4.4」单一形态——BE-1 清偿：去重命中静默幂等返回
+    既有条目，不引入未登记的 200/错误码漂移）；origin=user_manual、confidence=1.0；
+    PII 门命中=400001「含敏感信息，未保存」直拒（§3.2）；memory_enabled=false=
+    403001。"""
+    return await service.create_manual_item(
+        user_id=user_id, text=payload.text, category=payload.category
+    )
+
+
+@router.patch("/memory/items/{memory_id}", response_model=MemoryItem)
+async def patch_memory_item(
+    memory_id: str,
+    payload: MemoryItemUpdateRequest,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryItem:
+    """编辑（memory-api.md §4.6，P1）：origin 置 user_edit、重嵌入自动执行、审计
+    actor=user；新 text 命中 PII 门=400001；不存在/跨用户=404001 同形。"""
+    return await service.update_item(user_id=user_id, memory_id=memory_id, patch=payload)
+
+
+@router.delete("/memory/items/{memory_id}", response_model=MemoryDeleteResponse)
+async def delete_memory_item(
+    memory_id: str,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryDeleteResponse:
+    """删除（memory-api.md §4.7，P1）：物理删除（store.adelete——用户显式操作是
+    系统侧物理删除唯一出口）+ 审计 before 快照留痕；不存在/跨用户=404001。"""
+    deleted = await service.delete_item(user_id=user_id, memory_id=memory_id)
+    return MemoryDeleteResponse(deleted=deleted)
+
+
+@router.post("/memory/clear", response_model=MemoryClearResponse)
+async def clear_memory_items(
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+    payload: MemoryClearRequest | None = None,
+) -> MemoryClearResponse:
+    """清空（memory-api.md §4.8，P1）：scope=all（缺省）| auto（仅 origin=extracted，
+    保留显式/手工）；**不受 memory_enabled 限制**（关闭后清空是合法高频操作）；
+    scope=all 联动清空 profile 文档（v1.6）；逐条审计。"""
+    scope = payload.scope if payload is not None else "all"
+    deleted = await service.clear_memories(user_id=user_id, scope=scope)
+    return MemoryClearResponse(deleted=deleted)
+
+
+@router.get("/memory/export")
+async def export_memory_items(
+    request: Request,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> Response:
+    """导出（memory-api.md §4.9，P1）：200 下载端点**不走成功信封**（is_stream
+    逃逸，artifacts §5.3 下载同款）；memories_{YYYYMMDD}_{HHmm}.json 附件文件名；
+    schema_version=1 + 全态 items + profile（导入不做，MQ-6 二期）。"""
+    request.state.is_stream = True  # 下载逃逸信封（core/middleware/response.py 逃逸面）
+    payload = await service.export_memories(user_id=user_id)
+    exported_at = payload["exported_at"]
+    filename = f"memories_{exported_at.strftime('%Y%m%d_%H%M')}.json"
+    body = {**payload, "exported_at": exported_at.isoformat()}
+    return Response(
+        content=json.dumps(body, ensure_ascii=False),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.put("/memory/profile", response_model=MemoryProfileResponse)
+async def put_memory_profile(
+    payload: MemoryProfileUpdateRequest,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryProfileResponse:
+    """profile 卡编辑（memory-api.md §4.11，P1）：≤2000 字符；profile_enabled=false
+    非空拒绝 403001「画像功能未开启」（空 markdown=清空不受双开关限制，v1.6）；
+    PII 门命中=400001 直拒不落库；审计 actor=user。"""
+    return await service.update_profile(user_id=user_id, markdown=payload.markdown)
+
+
+@router.post("/memory/items/{memory_id}/restore", response_model=MemoryItem)
+async def restore_memory_item(
+    memory_id: str,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryItem:
+    """恢复（memory-api.md §4.15，P1）：superseded/stale/expired → current；归档
+    条目按原 key 回植+重嵌入；superseded_by 链上翻转（双向审计 actor=user）；
+    current 条目无可恢复态=400001（版本幂等语义）；不存在/跨用户=404001。"""
+    return await service.restore_item(user_id=user_id, memory_id=memory_id)
+
+
+@router.get("/memory/conflicts", response_model=MemoryConflictListResponse)
+async def list_memory_conflicts(
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+    status: Annotated[str, Query()] = "pending",
+) -> MemoryConflictListResponse:
+    """待裁决冲突列表（memory-api.md §4.16，P1）：缺省/仅支持 status=pending
+    （HITL 审批面数据源；越界 400001 零 payload——list_items 枚举校验同款纪律；
+    policy=auto_time_first 时恒空——列表数据源天然为空，非本层分支）。"""
+    if status != "pending":
+        raise BadRequestException(
+            "status 取值非法", detail=f"status 取值域外（len={len(status)}）"
+        )
+    return await service.list_conflicts(user_id=user_id)
+
+
+@router.post("/memory/conflicts/{memory_id}/resolve", response_model=MemoryResolveResponse)
+async def resolve_memory_conflict(
+    memory_id: str,
+    payload: MemoryConflictResolveRequest,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryService, Depends(get_memory_service)],
+) -> MemoryResolveResponse:
+    """冲突裁决（memory-api.md §4.17，P1）：verdict=new|old|both|dismiss（DTO
+    Literal 收窄，越界=400001）；全部写 memory_events（op=review actor=user，
+    reason 附 verdict+note）；已裁决条目再 resolve=400001（幂等/版本语义）；
+    memory_enabled=false=403001；不存在/跨用户=404001。"""
+    resolved = await service.resolve_conflict(
+        user_id=user_id, memory_id=memory_id, verdict=payload.verdict, note=payload.note
+    )
+    return MemoryResolveResponse(resolved=resolved)

@@ -6,6 +6,11 @@ memory-data-model.md §3/§4.3/§6/§7.1；M5 批次 1 MB1 落位、批次 2b �
 - CRUD：save_explicit（P0 显式「记住…」热路径）/ save_manual（P1 控制面手工添加）/
   list_items（§3.4 内存排序分页）/ get_item / delete_item / clear_memories
   （scope all|auto；scope=all 联动清空 profile 文档——v1.6）；
+- P1 写面收口（M6 批次 5，§4.5~4.11/§4.15~4.17）：create_manual_item（手工添加
+  端点出口）/ update_item（编辑 origin→user_edit+重嵌入）/ export_memories（全态
+  导出数据面）/ update_profile（双开关门+空 markdown 清空不受限）/ restore_item
+  （状态恢复+归档回植重嵌入+superseded_by 链上翻转）/ list_conflicts（pending
+  审批面）/ resolve_conflict（四裁决版本语义+op=review 审计）；
 - 语义检索：semantic_search（asearch query + filter={"validity": "current"}——只注入
   current，§6）；
 - 注入打包：pack_injection（三通道分流 rewrite/prompt/profile + score_eff 四因子
@@ -45,7 +50,12 @@ from app.core.logger import AgentLog
 from app.db.models import MemoryArchive, MemoryEvent, UserMemorySettings
 from app.exception import BadRequestException, MemoryDisabledException, NotFoundException
 from app.schemas.memory import (
+    MemoryConflictAgainst,
+    MemoryConflictItem,
+    MemoryConflictListResponse,
+    MemoryConflictReview,
     MemoryItem,
+    MemoryItemUpdateRequest,
     MemoryItemValue,
     MemoryProfileResponse,
     MemorySettingsResponse,
@@ -836,6 +846,429 @@ class MemoryService(BaseService):
                     graph="memory",
                 ).info()
         return deleted
+
+    # ---- P1 写面（M6 批次 5；§4.5/§4.6/§4.9/§4.11/§4.15~4.17 端点的 service 收口；
+    # §4.7 delete_item / §4.8 clear_memories 在上方既有节） ----
+
+    def _revalidated(self, value: MemoryItemValue) -> MemoryItemValue:
+        """value 终检（cross-field 校验重跑）：model_copy 不触发 validator——任何
+        origin/validity/来源列变更后必须经 model_validate 重校验（§3.2 跨字段规则）。"""
+        return MemoryItemValue.model_validate(
+            value.model_dump(mode="json", exclude_none=True)
+        )
+
+    def _dump_value(self, value: MemoryItemValue) -> dict[str, Any]:
+        return value.model_dump(mode="json", exclude_none=True)
+
+    async def create_manual_item(
+        self, *, user_id: str, text: str, category: str
+    ) -> MemoryItem:
+        """手工添加端点收口（§4.5）：save_manual（PII 门 400001 / 403001 / 精确去重）
+        + 产出条目 DTO；**新建与去重命中统一 201 形态**（BE-1 清偿：契约 §4.5 仅
+        定义「响应 201：data 同 4.4」单一形态、未定义 duplicate 200 或独立错误码
+        ——去重命中静默幂等返回既有条目，REST 面不引入未登记语义漂移）。"""
+        outcome = await self.save_manual(user_id=user_id, text=text, category=category)
+        if outcome.memory_id is None:  # 防御：save_manual 契约外状态（不可达）
+            raise BadRequestException("记忆条目写入失败")
+        return await self.get_item(user_id=user_id, memory_id=outcome.memory_id)
+
+    async def update_item(
+        self, *, user_id: str, memory_id: str, patch: MemoryItemUpdateRequest
+    ) -> MemoryItem:
+        """编辑（§4.6）：text/category 局部更新、origin 置 user_edit、重嵌入自动
+        （store index fields=["text"]——aput 即重嵌）；PII 门只扫新 text；审计
+        op=update actor=user（before/after 过门终值快照）。
+
+        §3.2 二分铁律：origin=user_edit 的来源列（thread_id/turn_id）恒 null——
+        explicit/extracted 条目被编辑时来源列随 origin 翻转清空（终检重校验强制）。
+        元数据外本方法必带 text 通道（category-only 编辑保持原 text）。
+        """
+        item = await self._store.aget(self._memories_namespace(user_id), memory_id)
+        if item is None:
+            raise NotFoundException("记忆条目不存在")
+        old_value = MemoryItemValue.model_validate(dict(item.value))
+        new_text = patch.text if patch.text is not None else old_value.text
+        new_category = patch.category if patch.category is not None else old_value.category
+        if patch.text is not None:
+            # PII 门（§3.2/§4.6 v1.6：编辑同样过门——命中 400001 直拒不落库）
+            verdict = await self._pii_final_check(new_text)
+            if verdict is not None:
+                AgentLog(
+                    message=f"memory PII 门拦截编辑（kind={verdict}，零 payload）",
+                    graph="memory",
+                ).warning()
+                raise BadRequestException("含敏感信息，未保存")
+        merged = old_value.model_copy(
+            update={
+                "text": new_text,
+                "category": new_category,
+                "origin": "user_edit",
+                "confidence": 1.0,  # user_edit 恒 1.0（§3.2，重校验二次夹取）
+                "thread_id": None,  # 来源列随 origin 翻转清空（§3.2 二分）
+                "turn_id": None,
+            }
+        )
+        new_value = self._revalidated(merged)
+        new_dict = self._dump_value(new_value)
+        await self._store.aput(self._memories_namespace(user_id), memory_id, new_dict)
+        await self._record_event(
+            user_id=user_id,
+            memory_key=memory_id,
+            op="update",
+            actor="user",
+            before=dict(item.value),
+            after=new_dict,
+            reason="user_edit",
+        )
+        updated = await self._store.aget(self._memories_namespace(user_id), memory_id)
+        return self._item_from_store(updated)
+
+    async def export_memories(self, *, user_id: str) -> dict[str, Any]:
+        """导出数据面（§4.9）：全态条目（备份语义——恢复/迁移依据，不限 current）
+        + profile 文档；文件名/附件头/下载形态在路由层组装（Response 附件头，
+        is_stream 逃逸信封）。"""
+        items = await self._store.asearch(
+            self._memories_namespace(user_id),
+            filter=None,
+            limit=_LIST_FETCH_LIMIT,
+        )
+        entries = [self._item_from_store(i) for i in items]
+        entries.sort(key=lambda entry: entry.updated_at, reverse=True)
+        profile = await self._store.aget(self._profile_namespace(user_id), _PROFILE_KEY)
+        markdown = ""
+        if profile is not None:
+            markdown = str(dict(profile.value).get("markdown") or "")
+        return {
+            "schema_version": 1,
+            "exported_at": _utcnow(),
+            "user_id": user_id,
+            "items": [entry.model_dump(mode="json") for entry in entries],
+            "profile": {"markdown": markdown},
+        }
+
+    async def update_profile(self, *, user_id: str, markdown: str) -> MemoryProfileResponse:
+        """profile 卡编辑（§4.11）：markdown ≤2000（DTO 层）；**空（含纯空白）=
+        清空画像，不受 profile_enabled/memory_enabled 限制**（§4.2 v1.6——清除既有
+        画像的唯一通路）；非空过双开关门（memory_enabled → profile_enabled，同
+        403001 域）+ PII 门（400001 直拒不落库，保留旧版）。
+
+        审计：profile key 非 UUID 不进 memory_events（§4.3 memory_key uuid 语义，
+        clear_memories 同款先例）——INFO 日志留痕 actor=user（零内容只记长度）。
+        """
+        is_clear = not markdown.strip()
+        if not is_clear:
+            settings = await self._get_or_create_settings(user_id)
+            if not settings.memory_enabled:
+                raise MemoryDisabledException("记忆功能已关闭")
+            if not settings.profile_enabled:
+                raise MemoryDisabledException("画像功能未开启")
+            # PII 门（v1.6：画像编辑命中直拒不落库——保留旧版）
+            verdict = await self._pii_final_check(markdown)
+            if verdict is not None:
+                AgentLog(
+                    message=f"memory PII 门拦截画像编辑（kind={verdict}，零 payload）",
+                    graph="memory",
+                ).warning()
+                raise BadRequestException("含敏感信息，未保存")
+        ns = self._profile_namespace(user_id)
+        if is_clear:
+            await self._store.adelete(ns, _PROFILE_KEY)
+            AgentLog(
+                message=f"profile 画像清空（actor=user）：user_id={user_id}",
+                graph="memory",
+            ).info()
+            return MemoryProfileResponse(markdown="", updated_at=None)
+        now = _utcnow()
+        await self._store.aput(
+            ns,
+            _PROFILE_KEY,
+            {"kind": "profile", "markdown": markdown, "updated_at": now.isoformat()},
+        )
+        AgentLog(
+            message=f"profile 画像更新（actor=user，len={len(markdown)}，零内容）：user_id={user_id}",
+            graph="memory",
+        ).info()
+        return MemoryProfileResponse(markdown=markdown, updated_at=now)
+
+    async def _flip_successor_if_current(
+        self, *, user_id: str, successor_key: str, restored_key: str
+    ) -> None:
+        """superseded_by 链上翻转（§4.15 时间线翻转）：被恢复条指向的新条若在 store
+        且为 current，置 superseded（superseded_by=被恢复条）——元数据写，PII 终检
+        跳过（§6 MB1「元数据写跳过」）；双向审计 actor=user。"""
+        succ = await self._store.aget(self._memories_namespace(user_id), successor_key)
+        if succ is None:
+            return  # 链上条目已物理删除/归档——无翻转对象（防御跳过）
+        succ_value = MemoryItemValue.model_validate(dict(succ.value))
+        if succ_value.validity != "current":
+            return  # 非 current（已失效/待裁决）不翻转
+        flipped = self._revalidated(
+            succ_value.model_copy(
+                update={
+                    "validity": "superseded",
+                    "superseded_by": uuid_module.UUID(restored_key),
+                    "review": None,
+                }
+            )
+        )
+        flipped_dict = self._dump_value(flipped)
+        await self._store.aput(self._memories_namespace(user_id), successor_key, flipped_dict)
+        await self._record_event(
+            user_id=user_id,
+            memory_key=successor_key,
+            op="update",
+            actor="user",
+            before=dict(succ.value),
+            after=flipped_dict,
+            reason="restore_chain_flip",
+        )
+
+    async def restore_item(self, *, user_id: str, memory_id: str) -> MemoryItem:
+        """恢复（§4.15）：superseded/stale/expired → current；归档条目从
+        memory_archive 按原 key 回植 + 重嵌入一次（aput 随 index fields 重嵌）；
+        superseded_by 链上新条置 superseded（时间线翻转，双向审计 actor=user）。
+
+        - 版本幂等语义：current（含 pending_review——待裁决态归 resolve 面）条目
+          无可恢复态 → 400001；
+        - 归档回植=改变内容的写 → aput 前 PII 终检（§6 MB1「含 restore 回植」，
+          fail-close 命中=400001 与 REST 直拒同形）；store 内恢复=元数据写，终检
+          跳过；
+        - 归档行迁出失败仅告警不阻断恢复（store 副本已成立，残余行属软重复，
+          数据零丢失方向）。
+        """
+        ns = self._memories_namespace(user_id)
+        item = await self._store.aget(ns, memory_id)
+        if item is None:
+            return await self._restore_from_archive(user_id=user_id, memory_id=memory_id)
+        value = MemoryItemValue.model_validate(dict(item.value))
+        if value.validity not in ("superseded", "stale", "expired"):
+            raise BadRequestException("当前条目无可恢复态")
+        successor_key = str(value.superseded_by) if value.superseded_by else None
+        restored = self._revalidated(
+            value.model_copy(
+                update={"validity": "current", "superseded_by": None, "review": None}
+            )
+        )
+        restored_dict = self._dump_value(restored)
+        await self._store.aput(ns, memory_id, restored_dict)
+        await self._record_event(
+            user_id=user_id,
+            memory_key=memory_id,
+            op="update",
+            actor="user",
+            before=dict(item.value),
+            after=restored_dict,
+            reason="restore",
+        )
+        if successor_key:
+            await self._flip_successor_if_current(
+                user_id=user_id, successor_key=successor_key, restored_key=memory_id
+            )
+        final = await self._store.aget(ns, memory_id)
+        return self._item_from_store(final)
+
+    async def _restore_from_archive(self, *, user_id: str, memory_id: str) -> MemoryItem:
+        """归档回植分支（§4.15 v1.5 裁决 #4）：store 无条目 → memory_archive 查
+        （user_id 归属校验同 404001 同形，不泄漏存在性）→ PII 终检 → 按原 key
+        aput（重嵌入）→ 归档行迁出 → 链上翻转同 store 内恢复。"""
+        row = await self.db.get(MemoryArchive, uuid_module.UUID(memory_id))
+        if row is None or str(row.user_id) != user_id:
+            raise NotFoundException("记忆条目不存在")
+        value = MemoryItemValue.model_validate(dict(row.value))
+        # 回植=改变内容的写：aput 前 PII 终检（§6 MB1；命中 fail-close 拒绝回植，
+        # 归档行保留——数据零丢失方向）
+        verdict = await self._pii_final_check(value.text)
+        if verdict is not None:
+            AgentLog(
+                message=f"memory PII 门拦截归档回植（kind={verdict}，零 payload）",
+                graph="memory",
+            ).warning()
+            raise BadRequestException("含敏感信息，未保存")
+        restored = self._revalidated(
+            value.model_copy(
+                update={"validity": "current", "superseded_by": None, "review": None}
+            )
+        )
+        restored_dict = self._dump_value(restored)
+        ns = self._memories_namespace(user_id)
+        await self._store.aput(ns, memory_id, restored_dict)
+        try:
+            await self.db.delete(row)
+            await self.db.flush()
+        except Exception as exc:  # noqa: BLE001 —— 迁出失败仅告警（补偿语义同审计）
+            await self.db.rollback()
+            AgentLog(
+                message=f"memory_archive 归档行迁出失败——回植保留，仅告警：{type(exc).__name__}",
+                graph="memory",
+            ).warning(exc)
+        await self._record_event(
+            user_id=user_id,
+            memory_key=memory_id,
+            op="update",
+            actor="user",
+            before=dict(row.value),
+            after=restored_dict,
+            reason="restore_from_archive",
+        )
+        successor_key = str(value.superseded_by) if value.superseded_by else None
+        if successor_key:
+            await self._flip_successor_if_current(
+                user_id=user_id, successor_key=successor_key, restored_key=memory_id
+            )
+        final = await self._store.aget(ns, memory_id)
+        return self._item_from_store(final)
+
+    async def list_conflicts(self, *, user_id: str) -> MemoryConflictListResponse:
+        """待裁决冲突列表（§4.16）：validity=pending_review 条目（检索天然屏蔽态
+        ——ADR-M5）+ against 旧条投影 + review 双时点 + policy（Agent Spec
+        memory.conflict.policy，缺省 hybrid）；review.created_at 升序（审批队列
+        时序——契约未钉排序，实现侧决策可调）。"""
+        spec = self._spec_payload_provider()
+        conflict_node = _memory_spec(spec).get("conflict")
+        policy = (
+            str(conflict_node.get("policy", "hybrid"))
+            if isinstance(conflict_node, dict)
+            else "hybrid"
+        )
+        items = await self._store.asearch(
+            self._memories_namespace(user_id),
+            filter={"validity": "pending_review"},
+            limit=_LIST_FETCH_LIMIT,
+        )
+        entries: list[MemoryConflictItem] = []
+        for entry in items:
+            value = MemoryItemValue.model_validate(dict(entry.value))
+            if value.review is None:  # 防御：无审批态的 pending 条目不进列表
+                continue
+            against_key = str(value.review.against)
+            against_item = await self._store.aget(
+                self._memories_namespace(user_id), against_key
+            )
+            against_text = (
+                MemoryItemValue.model_validate(dict(against_item.value)).text[:_TEXT_HEAD_CHARS]
+                if against_item is not None
+                else ""
+            )
+            entries.append(
+                MemoryConflictItem(
+                    memory_id=str(entry.key),
+                    text_head=value.text[:_TEXT_HEAD_CHARS],
+                    against=MemoryConflictAgainst(
+                        memory_id=against_key, text_head=against_text
+                    ),
+                    review=MemoryConflictReview(
+                        created_at=value.review.created_at,
+                        deadline=value.review.deadline,
+                    ),
+                    policy=policy,
+                )
+            )
+        entries.sort(key=lambda entry: entry.review.created_at)
+        return MemoryConflictListResponse(total=len(entries), items=entries)
+
+    async def resolve_conflict(
+        self, *, user_id: str, memory_id: str, verdict: str, note: str | None
+    ) -> bool:
+        """冲突裁决（§4.17）：四裁决版本语义 + 全程 op=review actor=user 审计
+        （reason 附 verdict+note——契约逐字；note 为用户备注非记忆原文）。
+
+        - new=新事实 current + 旧条 superseded（superseded_by=新条，时间线翻转——
+          与「old=新条 superseded_by=旧条」对称；both 才是双 current 非真冲突态）；
+        - old=新条 superseded（superseded_by=旧条），旧条保持 current；
+        - both=非真冲突，新条转 current 解除关联（旧条本就 current）；
+        - dismiss=新条丢弃——软失效置 stale（裁决 #3：系统侧零物理删除，物理删除
+          唯一出口=用户显式操作 §4.7/§4.8）；
+        - 幂等/版本语义：目标条非 pending_review（已裁决/状态漂移）→ 400001；
+        - 门：memory_enabled=false → 403001（§4.17 错误面）。
+        """
+        settings = await self._get_or_create_settings(user_id)
+        if not settings.memory_enabled:
+            raise MemoryDisabledException("记忆功能已关闭")
+        ns = self._memories_namespace(user_id)
+        item = await self._store.aget(ns, memory_id)
+        if item is None:
+            raise NotFoundException("记忆条目不存在")
+        value = MemoryItemValue.model_validate(dict(item.value))
+        if value.validity != "pending_review" or value.review is None:
+            raise BadRequestException("该条目不处于待裁决状态")
+        old_key = str(value.review.against)
+        old_item = await self._store.aget(ns, old_key)
+        reason = f"conflict_resolve verdict={verdict}" + (f";note={note}" if note else "")
+
+        if verdict == "new":
+            new_dict = self._dump_value(
+                self._revalidated(
+                    value.model_copy(
+                        update={"validity": "current", "superseded_by": None, "review": None}
+                    )
+                )
+            )
+            await self._store.aput(ns, memory_id, new_dict)
+            await self._record_event(
+                user_id=user_id, memory_key=memory_id, op="review", actor="user",
+                before=dict(item.value), after=new_dict, reason=reason,
+            )
+            if old_item is not None:
+                old_value = MemoryItemValue.model_validate(dict(old_item.value))
+                old_dict = self._dump_value(
+                    self._revalidated(
+                        old_value.model_copy(
+                            update={
+                                "validity": "superseded",
+                                "superseded_by": uuid_module.UUID(memory_id),
+                            }
+                        )
+                    )
+                )
+                await self._store.aput(ns, old_key, old_dict)
+                await self._record_event(
+                    user_id=user_id, memory_key=old_key, op="review", actor="user",
+                    before=dict(old_item.value), after=old_dict, reason=reason,
+                )
+        elif verdict == "old":
+            new_dict = self._dump_value(
+                self._revalidated(
+                    value.model_copy(
+                        update={
+                            "validity": "superseded",
+                            "superseded_by": uuid_module.UUID(old_key),
+                            "review": None,
+                        }
+                    )
+                )
+            )
+            await self._store.aput(ns, memory_id, new_dict)
+            await self._record_event(
+                user_id=user_id, memory_key=memory_id, op="review", actor="user",
+                before=dict(item.value), after=new_dict, reason=reason,
+            )
+        elif verdict == "both":
+            new_dict = self._dump_value(
+                self._revalidated(
+                    value.model_copy(
+                        update={"validity": "current", "superseded_by": None, "review": None}
+                    )
+                )
+            )
+            await self._store.aput(ns, memory_id, new_dict)
+            await self._record_event(
+                user_id=user_id, memory_key=memory_id, op="review", actor="user",
+                before=dict(item.value), after=new_dict, reason=reason,
+            )
+        else:  # dismiss（Literal 已在 DTO 收窄，防御缺省分支）
+            new_dict = self._dump_value(
+                self._revalidated(
+                    value.model_copy(
+                        update={"validity": "stale", "superseded_by": None, "review": None}
+                    )
+                )
+            )
+            await self._store.aput(ns, memory_id, new_dict)
+            await self._record_event(
+                user_id=user_id, memory_key=memory_id, op="review", actor="user",
+                before=dict(item.value), after=new_dict, reason=reason,
+            )
+        return True
 
     # ---- 语义检索与注入打包（§2；批次 2b 起 pack_injection 由 TurnRunner 接线消费） ----
 

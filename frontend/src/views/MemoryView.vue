@@ -1,30 +1,48 @@
 <script setup lang="ts">
 /**
- * MemoryView（/memory，M5/M6 批次 3 P0——frontend-api.md §1/§5 MemoryView 行 v1.51；
- * 设计稿 docs/design/07-memory.html P0 分区照稿；P1 面〔编辑/删除/添加/清空/导出/冲突审批/
- * 检索筛选/命中胶囊/restore/抽取任务〕一律不做——稿内 P1 区块跳过，归批次 5/6）。
+ * MemoryView（/memory，M5/M6——frontend-api.md §1/§5 MemoryView 行 v1.51 P0 五块 + v1.52
+ * P1 编辑面批次 5 落位；设计稿 docs/design/07-memory.html 分区照稿）。
  *
- * 页序（P0 五块）：页头 → 403001 关闭态警示条（memory_enabled=false）→ 开关区三 Toggle 卡
- * （总开关/后台自动学习/个人画像，切换即时持久化 PUT §4.2）→ profile 卡（空态两分支）→
- * 记忆条目列表（只读 + 加载/空/错误三态 + 页码分页）。
- * 无痕三件照常可用（控制面不受无痕影响——memory-api §0a 矩阵行 6）；store 动作经 memoryStore
- * P0 四动作（loadSettings/toggle/fetch/loadProfile）+ goToPage；API 经 src/api/memory.ts 唯一出口。
+ * 页序（P0 五块 + P1 三块）：页头 → 403001 关闭态警示条 → 开关区三 Toggle 卡（+ 侧列
+ * 导出/清空 P1 入口）→ profile 卡（空态两分支）→ 待裁决冲突区（P1，D9 审批卡——空不渲染）
+ * → 记忆条目列表（P1 行级编辑/删除/恢复 + 加载/空/错误三态 + 页码分页 + 添加入口）。
+ *
+ * P1 模态编排（本页承载）：MemoryEditModal（create/edit 两用——§4.5 手工添加/§4.6 编辑）、
+ * 删除确认 ThreadModal（alertdialog——§4.7 物理删除唯一出口二次确认）、ClearConfirmModal
+ * （§4.8 二次确认 + scope=all 联动清画像）、MemoryExportButton（§4.9）。
+ *
+ * 403001 写入口禁用投影（逐节错误面核定，不扩面）：仅「添加记忆」钮随 memory_enabled=false
+ * 禁用（§4.5 有 403001）；编辑/删除/恢复（§4.6/4.7/4.15 错误面无 403001）与清空/导出
+ * （§4.8/4.9 契约明文「不受 memory_enabled 限制」）照常可用。冲突裁决钮禁用投影由
+ * ConflictCard 内消费同一设置态（§4.17 有 403001）。
+ *
  * 错误语义：settings 首载失败 toast 服务端 message + 开关区错误条失败终态（重试钮重载，
- * 重试路径不 toast 双报）；profile 失败 toast 服务端 message；列表失败渲染错误条+重试
- * （管理面显式呈现——与轮内「记忆故障静默降级」REQ-035 分域）。
+ * 重试路径不 toast 双报）；profile 失败 toast 服务端 message；列表失败渲染错误条+重试；
+ * P1 写面 400001 双语义分支——PII 直拒按契约钉死 message（§3.2「含敏感信息，未保存」）
+ * 走固定词条 toast（零原文回显、弹窗保留可改后重试），其余 400001 校验 message 直达；
+ * 404001 单条族走 goneToast 固定词条（D14 两 toast 分立）。
+ * 无痕三件照常可用（控制面不受无痕影响——memory-api §0a 矩阵行 6）；API 经 src/api/memory.ts
+ * 唯一出口。
  */
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import KbDocPagination from '@/components/library/KbDocPagination.vue'
+import ClearConfirmModal from '@/components/memory/ClearConfirmModal.vue'
+import MemoryConflictCard from '@/components/memory/MemoryConflictCard.vue'
+import MemoryEditModal from '@/components/memory/MemoryEditModal.vue'
+import MemoryExportButton from '@/components/memory/MemoryExportButton.vue'
 import MemoryList from '@/components/memory/MemoryList.vue'
 import MemoryToggle from '@/components/memory/MemoryToggle.vue'
 import ProfileCard from '@/components/memory/ProfileCard.vue'
+import ThreadModal from '@/components/threads/ThreadModal.vue'
 import UiIcon from '@/components/icons/UiIcon.vue'
+import DOMPurify from 'dompurify'
 import { normalizeError } from '@/api/client'
 import { toast } from '@/composables/toast'
 import { useMemoryStore } from '@/stores/memory'
 import type { MemorySettingsKey } from '@/stores/memory'
+import type { MemoryCategory, MemoryItem } from '@/types/api'
 
 const { t } = useI18n()
 const store = useMemoryStore()
@@ -79,6 +97,130 @@ const settingsFailed = ref(false)
 /** settings 失败终态消息（服务端 message——开关区错误条显式呈现，沿列表 err-panel 形态） */
 const settingsError = ref('')
 
+/* ---------- P1 编辑面状态（批次 5：模态编排 + 写动作 toast 分支） ---------- */
+
+/**
+ * memory-api §3.2/§4.5 契约钉死文案——400001 双语义（PII 直拒/参数校验同码）唯一可判据：
+ * 命中该 message → 固定词条 toast（零原文回显）；其余 400001 为校验错误（服务端 message 直达）。
+ */
+const PII_REJECT_MESSAGE = '含敏感信息，未保存'
+
+/** P1 写面错误 toast 分支：PII 400001 → 固定词条；404001 单条族 → goneToast（D14）；
+ * 其余 → 服务端 message 直达（§2 信封约定） */
+function toastWriteError(error: unknown): void {
+  const api = normalizeError(error)
+  if (api.code === '400001' && api.message === PII_REJECT_MESSAGE) {
+    toast(t('memory.piiRejectedSave'))
+    return
+  }
+  if (api.code === '404001') {
+    toast(t('memory.goneToast'))
+    return
+  }
+  toast(api.message)
+}
+
+/** §4.5 手工添加入口禁用投影（403001 门控——仅添加面；settings 未加载不预判禁用） */
+const addDisabled = computed(() => store.settings !== null && store.settings.memory_enabled === false)
+
+/* MemoryEditModal（create/edit 两用） */
+const editModalOpen = ref(false)
+const editMode = ref<'create' | 'edit'>('create')
+/** edit 模式目标条目（§4.6 预填 + memory_id 提交键） */
+const editTarget = ref<MemoryItem | null>(null)
+const editSubmitting = ref(false)
+
+function openAdd(): void {
+  editMode.value = 'create'
+  editTarget.value = null
+  editModalOpen.value = true
+}
+
+function onRowEdit(item: MemoryItem): void {
+  editMode.value = 'edit'
+  editTarget.value = item
+  editModalOpen.value = true
+}
+
+/** §4.5/§4.6 提交：成功关弹窗（create 静默——列表刷新即反馈）；失败 toast 分支且弹窗保留
+ * （PII 直拒不关弹窗——用户可改文案重试） */
+async function onEditSubmit(payload: { text: string; category: MemoryCategory }): Promise<void> {
+  if (editSubmitting.value) return
+  editSubmitting.value = true
+  try {
+    if (editMode.value === 'create') {
+      await store.addItem(payload)
+    } else if (editTarget.value !== null) {
+      await store.editItem(editTarget.value.memory_id, payload)
+    }
+    editModalOpen.value = false
+  } catch (error) {
+    toastWriteError(error)
+  } finally {
+    editSubmitting.value = false
+  }
+}
+
+/* 删除确认（§4.7 物理删除唯一出口——alertdialog 二次确认） */
+const deleteTarget = ref<MemoryItem | null>(null)
+const deleteOpen = computed({
+  get: () => deleteTarget.value !== null,
+  set: (open: boolean) => {
+    if (!open) deleteTarget.value = null
+  },
+})
+const deleteSubmitting = ref(false)
+/** 删除确认弹窗正文预览（与行内文本同源 DOMPurify 纵深） */
+const deletePreviewText = computed(() => DOMPurify.sanitize(deleteTarget.value?.text ?? ''))
+
+function onRowRemove(item: MemoryItem): void {
+  deleteTarget.value = item
+}
+
+async function onDeleteConfirm(): Promise<void> {
+  if (deleteTarget.value === null || deleteSubmitting.value) return
+  deleteSubmitting.value = true
+  try {
+    await store.removeItem(deleteTarget.value.memory_id)
+    deleteTarget.value = null
+  } catch (error) {
+    toastWriteError(error)
+  } finally {
+    deleteSubmitting.value = false
+  }
+}
+
+/** §4.15 恢复（无确认弹窗——软失效恢复非破坏性；成功 toast restoredToast） */
+async function onRowRestore(item: MemoryItem): Promise<void> {
+  try {
+    await store.restoreItem(item.memory_id)
+    toast(t('memory.restoredToast'))
+  } catch (error) {
+    toastWriteError(error)
+  }
+}
+
+/* ClearConfirmModal（§4.8 二次确认；scope=all 联动清画像在 store 内承接） */
+const clearOpen = ref(false)
+const clearSubmitting = ref(false)
+
+async function onClearConfirm(scope: 'all' | 'auto'): Promise<void> {
+  if (clearSubmitting.value) return
+  clearSubmitting.value = true
+  try {
+    await store.clearAll({ scope })
+    clearOpen.value = false
+  } catch (error) {
+    toast(normalizeError(error).message)
+  } finally {
+    clearSubmitting.value = false
+  }
+}
+
+/** 冲突卡 resolved 事件承接：store.resolveConflict 内已重载 conflicts + 刷新列表——本页
+ * 零额外动作；conflicts 清空时冲突区整区自然消失（v-if 驱动） */
+function onConflictResolved(): void {}
+
 /** settings 加载/重试内核：成功清失败态与错误消息；失败记错误条状态（呈现通道由调用方定——
  * 首载 toast 服务端 message，重试路径错误条已显式呈现不 toast 双报）。在途防重入不在本层
  * （store.settingsLoading 投影给重试钮 disabled + err-d 占位文案，重写入口不清旧错误消息——
@@ -110,6 +252,10 @@ onMounted(() => {
     toast(normalizeError(error).message)
   })
   void onRetry()
+  // P1：待裁决冲突列表（§4.16；失败 toast 服务端 message——管理面显式呈现，不阻断其余区块）
+  void store.loadConflicts().catch((error: unknown) => {
+    toast(normalizeError(error).message)
+  })
 })
 </script>
 
@@ -140,53 +286,69 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- ① 开关区三 Toggle 卡（P0） -->
+      <!-- ① 开关区三 Toggle 卡（P0）+ 侧列导出/清空 P1 入口（设计稿 sw-side 照稿） -->
       <section class="sec">
         <h2 class="sec-title">{{ $t('memory.sectionToggles') }}</h2>
-        <div class="sw-row">
-          <template v-if="store.settings !== null">
-            <MemoryToggle
-              v-for="cfg in TOGGLES"
-              :key="cfg.key"
-              :title="t(cfg.titleKey)"
-              :desc="t(cfg.descKey)"
-              :hint="t(cfg.hintKey)"
-              :badge="cfg.badgeKey ? t(cfg.badgeKey) : undefined"
-              :icon="cfg.icon"
-              :icon-dim="cfg.iconDim"
-              :setting-key="cfg.key"
-              :model-value="store.settings[cfg.key]"
-              :busy="store.toggling(cfg.key)"
-              @toggle="onToggle(cfg.key)"
-            />
-          </template>
-          <template v-else-if="settingsFailed === false">
-            <div v-for="n in 3" :key="n" class="sw-card skel-box" data-testid="memory-skeleton">
-              <div class="skeleton skel-line"></div>
-              <div class="skeleton skel-line short"></div>
-            </div>
-          </template>
-          <!-- 失败终态（settings 加载失败不再双分支皆空——err-panel 照抄列表区形态，
-               class 复用列表区既有样式；重试钮调 reloadSettings，在途期 disabled +
-               占位文案防连点并发） -->
-          <template v-else>
-            <div class="err-panel" data-testid="memory-settings-error-panel">
-              <UiIcon name="i-alert" class="err-icon" />
-              <div class="err-txt">
-                <div class="err-t">{{ $t('memory.loadFailed') }}</div>
-                <div class="err-d">{{ store.settingsLoading ? $t('memory.loading') : settingsError }}</div>
+        <div class="sw-layout">
+          <div class="sw-row">
+            <template v-if="store.settings !== null">
+              <MemoryToggle
+                v-for="cfg in TOGGLES"
+                :key="cfg.key"
+                :title="t(cfg.titleKey)"
+                :desc="t(cfg.descKey)"
+                :hint="t(cfg.hintKey)"
+                :badge="cfg.badgeKey ? t(cfg.badgeKey) : undefined"
+                :icon="cfg.icon"
+                :icon-dim="cfg.iconDim"
+                :setting-key="cfg.key"
+                :model-value="store.settings[cfg.key]"
+                :busy="store.toggling(cfg.key)"
+                @toggle="onToggle(cfg.key)"
+              />
+            </template>
+            <template v-else-if="settingsFailed === false">
+              <div v-for="n in 3" :key="n" class="sw-card skel-box" data-testid="memory-skeleton">
+                <div class="skeleton skel-line"></div>
+                <div class="skeleton skel-line short"></div>
               </div>
-              <button
-                type="button"
-                class="btn btn-bordered btn-sm"
-                data-testid="memory-settings-retry"
-                :disabled="store.settingsLoading"
-                @click="onRetrySettings"
-              >
-                <UiIcon name="i-refresh" size="sm" />{{ $t('memory.retry') }}
-              </button>
-            </div>
-          </template>
+            </template>
+            <!-- 失败终态（settings 加载失败不再双分支皆空——err-panel 照抄列表区形态，
+                 class 复用列表区既有样式；重试钮调 reloadSettings，在途期 disabled +
+                 占位文案防连点并发） -->
+            <template v-else>
+              <div class="err-panel" data-testid="memory-settings-error-panel">
+                <UiIcon name="i-alert" class="err-icon" />
+                <div class="err-txt">
+                  <div class="err-t">{{ $t('memory.loadFailed') }}</div>
+                  <div class="err-d">{{ store.settingsLoading ? $t('memory.loading') : settingsError }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-bordered btn-sm"
+                  data-testid="memory-settings-retry"
+                  :disabled="store.settingsLoading"
+                  @click="onRetrySettings"
+                >
+                  <UiIcon name="i-refresh" size="sm" />{{ $t('memory.retry') }}
+                </button>
+              </div>
+            </template>
+          </div>
+          <!-- P1 侧列（设计稿 sw-side）：导出（§4.9）+ 清空（§4.8——不受总开关限制，
+               两档二次确认弹窗） -->
+          <div class="sw-side">
+            <MemoryExportButton />
+            <button
+              type="button"
+              class="btn btn-bordered btn-sm clear-btn"
+              data-testid="memory-clear"
+              :aria-label="$t('memory.clear')"
+              @click="clearOpen = true"
+            >
+              <UiIcon name="i-trash" size="sm" />{{ $t('memory.clear') }}
+            </button>
+          </div>
         </div>
       </section>
 
@@ -200,9 +362,39 @@ onMounted(() => {
         />
       </section>
 
-      <!-- ③ 记忆条目列表（P0 只读 + 三态 + 分页） -->
+      <!-- ③.5 待裁决冲突区（P1，D9——处理事项优先可见；policy=auto_time_first 恒空/零冲突
+           整区不渲染，无空区块惯例） -->
+      <section v-if="store.conflicts.length > 0" class="sec" data-testid="memory-conflict-section">
+        <h2 class="sec-title">
+          {{ $t('memory.conflictTitle') }}
+          <span class="badge badge-warning conflict-count">{{ $t('memory.conflictCount', { n: store.conflicts.length }) }}</span>
+        </h2>
+        <div class="conflict-stack">
+          <MemoryConflictCard
+            v-for="c in store.conflicts"
+            :key="c.memory_id"
+            :conflict="c"
+            @resolved="onConflictResolved"
+          />
+        </div>
+      </section>
+
+      <!-- ④ 记忆条目列表（P1 行级编辑/删除/恢复 + 三态 + 分页 + 手工添加入口） -->
       <section class="sec">
-        <h2 class="sec-title">{{ $t('memory.sectionItems') }}</h2>
+        <div class="sec-head-row">
+          <h2 class="sec-title">{{ $t('memory.sectionItems') }}</h2>
+          <!-- 手工添加入口（§4.5；403001 门控投影——memory_enabled=false 禁用） -->
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="memory-add"
+            :aria-label="$t('memory.addItem')"
+            :disabled="addDisabled"
+            @click="openAdd"
+          >
+            <UiIcon name="i-plus" size="sm" />{{ $t('memory.addItem') }}
+          </button>
+        </div>
 
         <!-- 加载骨架（设计稿 A 板 skel-card 形态） -->
         <div v-if="store.loadingItems" data-testid="memory-skeleton">
@@ -227,9 +419,14 @@ onMounted(() => {
           <div class="e-t">{{ $t('memory.empty') }}</div>
         </div>
 
-        <!-- 列表（只读卡） -->
+        <!-- 列表（P1 行级操作卡） -->
         <template v-else>
-          <MemoryList :items="store.items" />
+          <MemoryList
+            :items="store.items"
+            @edit="onRowEdit"
+            @remove="onRowRemove"
+            @restore="onRowRestore"
+          />
           <div v-if="store.totalPages > 1" class="pagi-wrap" data-testid="memory-pagination">
             <KbDocPagination
               :page="store.currentPage"
@@ -240,6 +437,58 @@ onMounted(() => {
           </div>
         </template>
       </section>
+
+      <!-- P1 模态编排：MemoryEditModal（create/edit 两用） -->
+      <MemoryEditModal
+        :open="editModalOpen"
+        :mode="editMode"
+        :initial-text="editTarget?.text"
+        :initial-category="editTarget?.category"
+        :submitting="editSubmitting"
+        @close="editModalOpen = false"
+        @submit="onEditSubmit"
+      />
+
+      <!-- 删除确认（§4.7 物理删除唯一出口——alertdialog 二次确认，ThreadModal 壳） -->
+      <ThreadModal
+        :open="deleteOpen"
+        :title="$t('memory.deleteConfirmTitle')"
+        role="alertdialog"
+        @update:open="deleteOpen = $event"
+        @close="deleteOpen = false"
+      >
+        <div v-if="deleteTarget !== null" data-testid="memory-delete-modal">
+          <p class="del-preview">{{ deletePreviewText }}</p>
+          <p class="del-warn">{{ $t('memory.deleteConfirm') }}</p>
+          <div class="del-foot">
+            <button
+              type="button"
+              class="btn btn-bordered btn-sm"
+              data-testid="memory-delete-cancel"
+              @click="deleteOpen = false"
+            >
+              {{ $t('common.cancel') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              data-testid="memory-delete-confirm"
+              :disabled="deleteSubmitting"
+              @click="onDeleteConfirm"
+            >
+              {{ $t('memory.delete') }}
+            </button>
+          </div>
+        </div>
+      </ThreadModal>
+
+      <!-- 清空二次确认（§4.8；scope 两档，缺省 auto） -->
+      <ClearConfirmModal
+        :open="clearOpen"
+        :submitting="clearSubmitting"
+        @close="clearOpen = false"
+        @confirm="onClearConfirm"
+      />
     </div>
   </section>
 </template>
@@ -384,6 +633,85 @@ onMounted(() => {
 }
 .pagi-wrap {
   margin-top: var(--space-4);
+}
+/* 开关区 + P1 侧列（设计稿 sw-side 照稿：导出/清空纵向靠右） */
+.sw-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+.sw-layout .sw-row {
+  flex: 1;
+  min-width: 0;
+}
+.sw-side {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  flex: none;
+}
+.clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--color-danger);
+}
+.clear-btn:hover {
+  color: var(--color-danger);
+}
+/* 冲突区（P1 D9） */
+.conflict-count {
+  margin-left: var(--space-2);
+  vertical-align: 2px;
+}
+.conflict-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+/* 条目区头行（标题 + 手工添加入口） */
+.sec-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.sec-head-row .sec-title {
+  margin-bottom: 0;
+}
+/* 删除确认弹窗正文（物理删除唯一出口警示） */
+.del-preview {
+  background: var(--color-surface-hover);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  line-height: 1.7;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+  margin-bottom: var(--space-3);
+}
+.del-warn {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  line-height: 1.7;
+  margin-bottom: var(--space-3);
+}
+.del-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+@media (max-width: 900px) {
+  .sw-layout {
+    flex-direction: column;
+  }
+  .sw-side {
+    flex-direction: row;
+  }
 }
 @media (max-width: 720px) {
   .page-inner {

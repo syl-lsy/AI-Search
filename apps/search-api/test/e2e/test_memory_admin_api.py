@@ -11,9 +11,10 @@ SQL 全参数绑定（%s 占位符）+ 内联单行完整语句字面量（零�
 message 文案细节（integration 已锁中文措辞）。e2e 数据自清理：每用例 finally 删本
 文件种下的 store 行（prefix 定界）+ settings 行还原缺省（脏状态不跨用例残留）。
 
-P1 端点红线（本批零触碰）：POST/PATCH/DELETE items、clear、export、PUT profile、
-extraction jobs 族、restore、conflicts 族——路由面不存在（405/404 纯框架形态，
-非 404001 业务形态）——批次 5 落地 P1 面后本用例翻改。
+P1 写面（M6 批次 5 翻改）：POST/PATCH/DELETE items、clear、export、PUT profile、
+restore、conflicts ×2 九端点真 HTTP 正向契约断言（创建/编辑经真嵌入通道——与 live
+链同源）；**extraction jobs ×3 仍归批次 6**——路由面不存在（404 纯框架形态）红线
+保留为负向断言。
 """
 import json
 import os
@@ -312,33 +313,258 @@ def test_profile_get_placeholder_and_existing_doc() -> None:
         _teardown(conn)
 
 
-# ---- P1 端点红线（本批零触碰——路由面不存在，框架 405/404 形态） ----
+# ---- P1 写面九端点（M6 批次 5；真 HTTP + 真服务 + 真 store 行正向契约） ----
 
 
-def test_p1_endpoints_not_served() -> None:
+def test_p1_create_item_201_duplicate_and_pii_gate() -> None:
+    conn, _cursor = _setup()
+    try:
+        with httpx.Client(base_url=BASE_URL, timeout=60) as client:
+            # §4.5 新建：201 + 17 键 face（origin=user_manual）
+            resp = client.post(
+                "/api/v1/memory/items",
+                json={"text": "e2e 手工添加的部署环境偏好", "category": "fact"},
+            )
+            assert resp.status_code == 201
+            body = resp.json()
+            assert body["code"] == "0"
+            item = body["data"]
+            assert set(item.keys()) == _ITEM_KEYS
+            assert item["origin"] == "user_manual" and item["confidence"] == 1.0
+            assert item["thread_id"] is None and item["turn_id"] is None
+            # 精确去重：同文本 → 既有条目 201（BE-1 清偿：契约 §4.5 仅定义 201 单一形态）
+            dup = client.post(
+                "/api/v1/memory/items", json={"text": "e2e 手工添加的部署环境偏好"}
+            )
+            assert dup.status_code == 201
+            assert dup.json()["data"]["memory_id"] == item["memory_id"]
+            # PII 门手工路径：400001 直拒（不列举类目）
+            pii = client.post(
+                "/api/v1/memory/items", json={"text": "我的手机号是13812345678请记住"}
+            )
+            assert pii.status_code == 400
+            pii_body = pii.json()
+            assert pii_body["code"] == "400001"
+            assert pii_body["message"] == "含敏感信息，未保存"
+            # 校验面：空串/超 500/枚举越界 → 400001
+            for bad in ({"text": ""}, {"text": "x" * 501},
+                        {"text": "合法", "category": "bogus"}):
+                bad_resp = client.post("/api/v1/memory/items", json=bad)
+                assert bad_resp.status_code == 400, bad
+                assert bad_resp.json()["code"] == "400001", bad
+    finally:
+        _teardown(conn)
+
+
+def test_p1_patch_delete_clear_roundtrip() -> None:
+    conn, _cursor = _setup()
+    try:
+        with httpx.Client(base_url=BASE_URL, timeout=60) as client:
+            created = client.post(
+                "/api/v1/memory/items", json={"text": "e2e 待编辑条目", "category": "fact"}
+            )
+            assert created.status_code == 201
+            key = created.json()["data"]["memory_id"]
+            # §4.6 编辑：origin→user_edit、text 更新
+            patched = client.patch(f"/api/v1/memory/items/{key}", json={"text": "e2e 编辑后"})
+            assert patched.status_code == 200
+            patched_body = patched.json()
+            assert patched_body["code"] == "0"
+            assert patched_body["data"]["text"] == "e2e 编辑后"
+            assert patched_body["data"]["origin"] == "user_edit"
+            # PII 门编辑路径 + 空体校验
+            pii = client.patch(f"/api/v1/memory/items/{key}",
+                               json={"text": "邮箱是foo@bar.com备查"})
+            assert pii.status_code == 400 and pii.json()["code"] == "400001"
+            empty = client.patch(f"/api/v1/memory/items/{key}", json={})
+            assert empty.status_code == 400 and empty.json()["code"] == "400001"
+            # 跨用户越权：404001 同形（不泄漏存在性）
+            probe = client.patch(
+                f"/api/v1/memory/items/{uuid.uuid4()}", json={"text": "改"}
+            )
+            assert probe.status_code == 404 and probe.json()["code"] == "404001"
+            # §4.7 删除：物理删除 + 复删 404001
+            deleted = client.delete(f"/api/v1/memory/items/{key}")
+            assert deleted.status_code == 200
+            assert deleted.json()["data"] == {"deleted": True}
+            again = client.delete(f"/api/v1/memory/items/{key}")
+            assert again.status_code == 404 and again.json()["code"] == "404001"
+            # §4.8 清空：缺省 scope=all + auto 形态
+            cleared = client.post("/api/v1/memory/clear", json={"scope": "auto"})
+            assert cleared.status_code == 200
+            assert set(cleared.json()["data"].keys()) == {"deleted"}
+            cleared_all = client.post("/api/v1/memory/clear")
+            assert cleared_all.status_code == 200
+            assert set(cleared_all.json()["data"].keys()) == {"deleted"}
+            # 非法 scope → 400001
+            bad_scope = client.post("/api/v1/memory/clear", json={"scope": "bogus"})
+            assert bad_scope.status_code == 400 and bad_scope.json()["code"] == "400001"
+    finally:
+        _teardown(conn)
+
+
+def test_p1_export_contract() -> None:
+    conn, _cursor = _setup()
+    try:
+        with httpx.Client(base_url=BASE_URL, timeout=60) as client:
+            created = client.post(
+                "/api/v1/memory/items", json={"text": "e2e 导出条目", "category": "fact"}
+            )
+            assert created.status_code == 201
+            resp = client.get("/api/v1/memory/export")
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("application/json")
+            disposition = resp.headers["content-disposition"]
+            assert "attachment" in disposition and "memories_" in disposition
+            body = resp.json()
+            assert body["schema_version"] == 1  # 顶层键——未走 /api/ 成功信封
+            assert body["user_id"] == _SEED_USER_ID
+            assert body["exported_at"]
+            assert body["profile"] == {"markdown": ""}
+            texts = {i["text"] for i in body["items"]}
+            assert "e2e 导出条目" in texts
+            assert all(set(i.keys()) == _ITEM_KEYS for i in body["items"])
+    finally:
+        _teardown(conn)
+
+
+def test_p1_put_profile_contract() -> None:
+    conn, _cursor = _setup()
+    try:
+        with httpx.Client(base_url=BASE_URL, timeout=30) as client:
+            # profile_enabled 缺省 false：非空 markdown → 403001 画像功能未开启
+            denied = client.put("/api/v1/memory/profile", json={"markdown": "e2e 画像内容"})
+            assert denied.status_code == 403
+            assert denied.json()["code"] == "403001"
+            # 开启画像开关 → 写入 200 + 回读
+            assert client.put(
+                "/api/v1/memory/settings", json={"profile_enabled": True}
+            ).status_code == 200
+            written = client.put(
+                "/api/v1/memory/profile", json={"markdown": "e2e 画像内容"}
+            )
+            assert written.status_code == 200
+            assert written.json()["code"] == "0"
+            assert set(written.json()["data"].keys()) == {"markdown", "updated_at"}
+            assert client.get("/api/v1/memory/profile").json()["data"]["markdown"] == "e2e 画像内容"
+            # PII 门：命中 400001 直拒不落库
+            pii = client.put(
+                "/api/v1/memory/profile",
+                json={"markdown": "联系邮箱是foo@bar.com请记好"},
+            )
+            assert pii.status_code == 400 and pii.json()["code"] == "400001"
+            # 校验面：超 2000 / 缺 markdown → 400001
+            for bad in ({"markdown": "x" * 2001}, {}):
+                bad_resp = client.put("/api/v1/memory/profile", json=bad)
+                assert bad_resp.status_code == 400, bad
+                assert bad_resp.json()["code"] == "400001", bad
+            # 空 markdown=清空画像（200；store 键清除 → GET 空文档占位）
+            cleared = client.put("/api/v1/memory/profile", json={"markdown": ""})
+            assert cleared.status_code == 200
+            assert cleared.json()["data"]["markdown"] == ""
+            assert client.get("/api/v1/memory/profile").json()["data"] == {
+                "markdown": "",
+                "updated_at": None,
+            }
+    finally:
+        _teardown(conn)
+
+
+def test_p1_restore_contract() -> None:
+    conn, cursor = _setup()
+    try:
+        now = datetime.now(timezone.utc)
+        old_key = str(uuid.uuid4())
+        new_key = str(uuid.uuid4())
+        _seed_store_row(cursor, _MEM_PREFIX, old_key,
+                        _mem_value("e2e 旧事实", validity="superseded") | {"superseded_by": new_key}, now)
+        _seed_store_row(cursor, _MEM_PREFIX, new_key, _mem_value("e2e 新事实"), now)
+        conn.commit()
+        with httpx.Client(base_url=BASE_URL, timeout=60) as client:
+            # §4.15：superseded → current + 链上翻转
+            resp = client.post(f"/api/v1/memory/items/{old_key}/restore")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["code"] == "0"
+            assert body["data"]["memory_id"] == old_key
+            assert body["data"]["validity"] == "current"
+            assert body["data"]["superseded_by"] is None
+            # 幂等版本语义：已 current 条目再 restore → 400001
+            again = client.post(f"/api/v1/memory/items/{old_key}/restore")
+            assert again.status_code == 400 and again.json()["code"] == "400001"
+            # 不存在 → 404001
+            missing = client.post(f"/api/v1/memory/items/{uuid.uuid4()}/restore")
+            assert missing.status_code == 404 and missing.json()["code"] == "404001"
+    finally:
+        _teardown(conn)
+
+
+def test_p1_conflicts_list_and_resolve_contract() -> None:
+    conn, cursor = _setup()
+    try:
+        now = datetime.now(timezone.utc)
+        old_key = str(uuid.uuid4())
+        new_key = str(uuid.uuid4())
+        _seed_store_row(cursor, _MEM_PREFIX, old_key, _mem_value("e2e 用户喜欢喝咖啡"), now)
+        _seed_store_row(
+            cursor, _MEM_PREFIX, new_key,
+            _mem_value("e2e 用户讨厌喝咖啡", category="fact", validity="pending_review")
+            | {
+                "review": {
+                    "against": old_key,
+                    "created_at": "2026-12-05T00:00:00+00:00",
+                    "deadline": "2026-12-12T00:00:00+00:00",
+                },
+            },
+            now,
+        )
+        conn.commit()
+        with httpx.Client(base_url=BASE_URL, timeout=60) as client:
+            # §4.16 列表 face
+            resp = client.get("/api/v1/memory/conflicts")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["code"] == "0"
+            assert body["data"]["total"] == 1
+            conflict = body["data"]["items"][0]
+            assert set(conflict.keys()) == {"memory_id", "text_head", "against", "review", "policy"}
+            assert conflict["memory_id"] == new_key
+            assert conflict["against"]["memory_id"] == old_key
+            assert conflict["policy"] == "hybrid"
+            # status 越界 → 400001
+            bad = client.get("/api/v1/memory/conflicts", params={"status": "bogus"})
+            assert bad.status_code == 400 and bad.json()["code"] == "400001"
+            # §4.17 resolve：verdict=new → 200 {"resolved": true}
+            resolved = client.post(
+                f"/api/v1/memory/conflicts/{new_key}/resolve",
+                json={"verdict": "new", "note": "e2e 备注"},
+            )
+            assert resolved.status_code == 200
+            assert resolved.json()["data"] == {"resolved": True}
+            # 幂等：已裁决再 resolve → 400001
+            twice = client.post(
+                f"/api/v1/memory/conflicts/{new_key}/resolve", json={"verdict": "old"}
+            )
+            assert twice.status_code == 400 and twice.json()["code"] == "400001"
+            # verdict 枚举越界 → 400001；不存在 → 404001
+            bad_verdict = client.post(
+                f"/api/v1/memory/conflicts/{new_key}/resolve", json={"verdict": "bogus"}
+            )
+            assert bad_verdict.status_code == 400 and bad_verdict.json()["code"] == "400001"
+            missing = client.post(
+                f"/api/v1/memory/conflicts/{uuid.uuid4()}/resolve", json={"verdict": "new"}
+            )
+            assert missing.status_code == 404 and missing.json()["code"] == "404001"
+    finally:
+        _teardown(conn)
+
+
+def test_p1_extraction_jobs_still_not_served() -> None:
+    """批次 6 红线保留：extraction jobs ×3 路由面不存在（§4.12~4.14 归批次 6）。"""
     with httpx.Client(base_url=BASE_URL, timeout=30) as client:
-        # 路径存在但方法未注册 → 405（GET items / GET profile 已注册）
-        assert client.post("/api/v1/memory/items", json={"text": "x"}).status_code == 405
-        assert client.patch(
-            "/api/v1/memory/items/00000000-0000-4000-8000-000000000001",
-            json={"text": "x"},
-        ).status_code == 405
-        assert client.delete(
-            "/api/v1/memory/items/00000000-0000-4000-8000-000000000001"
-        ).status_code == 405
-        assert client.put(
-            "/api/v1/memory/profile", json={"markdown": "x"}
-        ).status_code == 405
-        # restore 路径整体无路由 → 404
-        assert client.post(
-            "/api/v1/memory/items/00000000-0000-4000-8000-000000000001/restore"
-        ).status_code == 404
-        # clear/export/extraction jobs/conflicts 族本批未交付 → 路径无路由 404
-        assert client.post("/api/v1/memory/clear", json={"scope": "all"}).status_code == 404
-        assert client.get("/api/v1/memory/export").status_code == 404
         assert client.get("/api/v1/memory/extraction/jobs").status_code == 404
+        assert client.get(f"/api/v1/memory/extraction/jobs/{uuid.uuid4()}").status_code == 404
         assert client.post(
             "/api/v1/memory/extraction/jobs", json={"thread_id": str(uuid.uuid4())}
         ).status_code == 404
-        assert client.get("/api/v1/memory/conflicts").status_code == 404
 

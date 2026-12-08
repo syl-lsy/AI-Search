@@ -1,11 +1,13 @@
 <script setup lang="ts">
 /**
- * MemoryItemRow — 记忆条目只读卡（frontend-api.md §5 MemoryView 行 v1.51 P0 ③）。
- * 形态照稿（07 §⑥ mem-card，D5 卡片列表采纳）：text 主体 + category/origin 徽标 +
- * validity 六态视觉区分（D6：生效=success 绿点 / 待裁决=琥珀脉冲 / 已被替代·已陈旧·已归档=
- * 灰 outline 灰显卡 / 已过期=中性 outline）+ importance/confidence/usage_count 弱化元数据 +
+ * MemoryItemRow — 记忆条目卡（frontend-api.md §5 MemoryView 行 v1.51 P0 ③ + v1.52 P1 行级
+ * 操作批次 5 落位）。形态照稿（07 §⑥ mem-card，D5 卡片列表采纳）：text 主体 + category/
+ * origin 徽标 + validity 六态视觉区分（D6）+ importance/confidence/usage_count 弱化元数据 +
  * 来源会话追溯链（thread_id/turn_id 非空时展示——REQ-032 可追溯）。
- * M5 只读约束（A16 GWT#4）：卡片内零操作钮、零编辑/删除/restore 入口（P1 归批次 5/6）。
+ * P1 行级操作（批次 5，modal 编排归 MemoryView——本组件只 emit）：
+ *  - 编辑（§4.6）/删除（§4.7 物理删除唯一出口，视图确认弹窗前置）：全条目可见；
+ *  - 恢复（§4.15）：仅可恢复态 superseded/stale/expired/archived 可见（current 无可恢复态
+ *    400001、pending_review 归冲突卡 §4.16 分域——均不渲染恢复钮）。
  * 文本渲染 = 文本插值（Vue 模板转义）+ DOMPurify 纵深（红线「条目文本一律过 DOMPurify」）——
  * text 为 1~500 字符纯文本，插值前经 sanitize 归一（沿 SnapshotModal excerpt 先例语义）。
  */
@@ -18,7 +20,18 @@ import type { MemoryItem, MemoryValidity } from '@/types/api'
 
 const props = defineProps<{ item: MemoryItem }>()
 
+/** 行级操作事件（载荷=条目本身；确认弹窗/写动作编排归 MemoryView） */
+const emit = defineEmits<{
+  edit: [item: MemoryItem]
+  remove: [item: MemoryItem]
+  restore: [item: MemoryItem]
+}>()
+
 const { t } = useI18n()
+
+/** §4.15 可恢复态（restore 钮可见性；current/pending_review 不渲染） */
+const RESTORABLE: MemoryValidity[] = ['superseded', 'stale', 'expired', 'archived']
+const restorable = computed(() => RESTORABLE.includes(props.item.validity))
 
 /** 条目文本纵深消毒（Vue 文本插值本身已转义；DOMPurify 层防契约回归混入 HTML 形态——
  * 「一律过 DOMPurify」红线；结果仍走插值承载、不用 v-html） */
@@ -113,6 +126,40 @@ const hasSource = computed(() => props.item.thread_id !== null && props.item.tur
         <UiIcon name="i-chat" size="sm" />{{ $t('memory.sourceThread') }}
       </RouterLink>
     </div>
+    <!-- P1 行级操作（批次 5；确认弹窗/写动作编排归 MemoryView，本组件仅 emit） -->
+    <div class="mem-actions">
+      <button
+        type="button"
+        class="icon-btn row-action"
+        data-testid="memory-row-edit"
+        :aria-label="$t('memory.edit')"
+        :title="$t('memory.edit')"
+        @click="emit('edit', item)"
+      >
+        <UiIcon name="i-pencil" size="sm" />
+      </button>
+      <button
+        type="button"
+        class="icon-btn row-action is-danger"
+        data-testid="memory-row-delete"
+        :aria-label="$t('memory.delete')"
+        :title="$t('memory.delete')"
+        @click="emit('remove', item)"
+      >
+        <UiIcon name="i-trash" size="sm" />
+      </button>
+      <button
+        v-if="restorable"
+        type="button"
+        class="icon-btn row-action"
+        data-testid="memory-row-restore"
+        :aria-label="$t('memory.restore')"
+        :title="$t('memory.restore')"
+        @click="emit('restore', item)"
+      >
+        <UiIcon name="i-refresh" size="sm" />
+      </button>
+    </div>
   </li>
 </template>
 
@@ -188,5 +235,15 @@ a.mem-src:hover {
   border-radius: var(--radius-full);
   margin-right: 4px;
   vertical-align: 1px;
+}
+/* P1 行级操作钮（设计稿 .mem-actions 照稿；icon-btn=tokens 全局类） */
+.mem-actions {
+  margin-top: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.row-action.is-danger:hover {
+  color: var(--color-danger);
 }
 </style>

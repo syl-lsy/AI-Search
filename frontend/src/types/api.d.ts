@@ -866,7 +866,8 @@ export interface SnapshotData {
 }
 
 /* =============================================================
- * 6. 记忆域（memory-api.md v1.4 §4/§5 镜像；api.md §8 指认其为字段级唯一事实源）
+ * 6. 记忆域（memory-api.md §4/§5 镜像〔上游现行 v1.9；M6 批次 5 补齐 P1 端点族冲突裁决族
+ *    与 MemoryClearData 镜像——frontend-api.md §8.5 v1.52；api.md §8 指认其为字段级唯一事实源〕）
  * =========================================================== */
 
 /** memory-data-model.md §1（category 枚举，注入分流依据） */
@@ -947,6 +948,11 @@ export interface ClearMemoryRequest {
   scope: 'all' | 'auto'
 }
 
+/** §4.8 响应 data（删除条数；scope=all 联动清空 profile——v1.6，服务端侧） */
+export interface MemoryClearData {
+  deleted: number
+}
+
 /** §4.9 导出文件（200 FileResponse，不走信封） */
 export interface MemoryExportFile {
   schema_version: number
@@ -1019,6 +1025,63 @@ export interface TriggerExtractionRequest {
 export interface TriggerExtractionData {
   job_id: Uuid
   status: 'pending'
+}
+
+/* ---- 冲突裁决族（§4.15~4.17 P1，v1.5 增三端点；frontend-api.md §8.5 v1.52 批次 5 落型） ---- */
+
+/** memory-data-model.md §6/ADR-M5（conflict policy 三值：默认 hybrid=importance≥0.8 或
+ * category∈{fact,style} 升级人工审批；auto_time_first=时间新者优先自动裁决——该值下
+ * GET conflicts 恒空） */
+export type MemoryConflictPolicy = 'hybrid' | 'ask_user' | 'auto_time_first'
+
+/** §4.17 请求体 verdict 四值（new=新事实 current / old=新条 superseded / both=非真冲突两条转
+ * current / dismiss=新条丢弃） */
+export type MemoryConflictVerdict = 'new' | 'old' | 'both' | 'dismiss'
+
+/** §4.16 冲突对方（现行条目投影；text_head ≤80 字符服务端截断） */
+export interface MemoryConflictAgainst {
+  memory_id: Uuid
+  text_head: string
+}
+
+/** §4.16 HITL 审批态投影（review={created_at, deadline}——memory-data-model §1 review jsonb
+ * 去掉 against 后的 API 面；deadline=7 天超时回落时点，前端纯展示零本地超时动作） */
+export interface MemoryConflictReview {
+  created_at: IsoTimestamp
+  deadline: IsoTimestamp
+}
+
+/** §4.16 待裁决冲突条目（HITL 审批面数据源；policy=auto_time_first 时列表恒空；
+ * text_head 为纯文本——前端文本插值渲染、禁 v-html） */
+export interface MemoryConflictItem {
+  /** 新条 key（待裁决条） */
+  memory_id: Uuid
+  text_head: string
+  against: MemoryConflictAgainst
+  review: MemoryConflictReview
+  policy: MemoryConflictPolicy
+}
+
+/** §4.16 响应 data（{total, items[]} 信封内形态） */
+export interface MemoryConflictsData {
+  total: number
+  items: MemoryConflictItem[]
+}
+
+/** §4.16 query 参数（status 缺省 pending——现行契约唯一登记值） */
+export interface MemoryConflictsQuery {
+  status?: 'pending'
+}
+
+/** §4.17 请求体（verdict 必填；note 可选备注，随裁决留审计——缺省不携带键） */
+export interface ResolveConflictRequest {
+  verdict: MemoryConflictVerdict
+  note?: string
+}
+
+/** §4.17 响应 data */
+export interface ResolveConflictData {
+  resolved: boolean
 }
 
 /* =============================================================

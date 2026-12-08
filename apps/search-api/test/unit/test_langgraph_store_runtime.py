@@ -197,6 +197,39 @@ async def test_get_checkpointer_lazy_singleton_pool(monkeypatch: pytest.MonkeyPa
     await close_checkpointer()
 
 
+async def test_close_checkpointer_survives_wedged_pool_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """批次 5 余红修复（2026-12-08 全量 make test 实证）：b2_runtime setup 对上测
+    旧 loop 残留池收口时，psycopg_pool close() 内部 agather→wait_for 以
+    **CancelledError** 形态爆出——Python 3.12 起 CancelledError 挂 BaseException 族，
+    既有 `except Exception` 护栏拦不住，Escaped 后 fixture setup 成批 ERROR
+    （全量跑 95 errors 全部 ERROR at setup of b2_runtime 消费面，分批单跑不可复现）。
+
+    收口契约：吞掉 CancelledError（与既有 Exception 同等「非关键路径失败不阻塞
+    复位」），且单例/池指针必须复位——下测 provisioning 在当前 loop 重建。
+    """
+    import asyncio
+
+    class _WedgedPool:
+        """旧 loop 残留池实态：close() 卡死在已死 worker 队列上被取消。"""
+
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            raise asyncio.CancelledError()
+
+    wedged = _WedgedPool()
+    monkeypatch.setattr(langgraph_store, "_checkpointer", object())
+    monkeypatch.setattr(langgraph_store, "_checkpointer_pool", wedged)
+    await close_checkpointer()  # 不得抛——收口非关键路径
+    assert wedged.close_calls == 1
+    assert langgraph_store._checkpointer is None  # 单例复位
+    assert langgraph_store._checkpointer_pool is None  # 池指针复位（下测重建）
+
+
 # ---- dependencies 出口 ----
 
 

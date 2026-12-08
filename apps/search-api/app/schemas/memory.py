@@ -18,16 +18,29 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 __all__ = [
     "MemoryCategory",
+    "MemoryClearRequest",
+    "MemoryClearResponse",
+    "MemoryConflictAgainst",
+    "MemoryConflictItem",
+    "MemoryConflictListResponse",
+    "MemoryConflictResolveRequest",
+    "MemoryConflictReview",
+    "MemoryDeleteResponse",
+    "MemoryItemCreateRequest",
     "MemoryItemListResponse",
     "MemoryItem",
+    "MemoryItemUpdateRequest",
     "MemoryItemValue",
     "MemoryOrigin",
     "MemoryProfileResponse",
+    "MemoryProfileUpdateRequest",
+    "MemoryResolveResponse",
     "MemoryReviewState",
     "MemoryScope",
     "MemorySettingsResponse",
     "MemorySettingsUpdateRequest",
     "MemoryValidity",
+    "MemoryVerdict",
 ]
 
 #: category 七值枚举（§3.2；注入分流依据——memory-api.md §2：source/language/region
@@ -208,3 +221,108 @@ class MemoryProfileResponse(BaseModel):
 
     markdown: str = ""
     updated_at: datetime | None = None
+
+
+# ---- P1 写面九端点 DTO（M6 批次 5；memory-api.md §4.5~4.11/§4.15~4.17；与 ORM
+# 严格分离铁律不变——store value/请求/响应三种形态互不混用） ----
+
+#: 冲突裁决四值（§4.17：new=新事实 current；old=新条 superseded；both=非真冲突两条
+#: 均 current；dismiss=新条丢弃——软失效）
+MemoryVerdict = Literal["new", "old", "both", "dismiss"]
+
+#: 冲突裁决 note 防御上限（契约只标「可选备注」未定长——实现侧收敛防审计 reason
+#: 无界落库；非契约字段约束，评审可调）
+_NOTE_MAX_CHARS = 200
+
+
+class MemoryItemCreateRequest(BaseModel):
+    """POST /api/v1/memory/items 请求体（§4.5）：text 1~500 字符、category 七值枚举
+    （越界=400001）；category 缺省 fact（§3.1 同款缺省）。"""
+
+    text: str = Field(min_length=1, max_length=500)
+    category: MemoryCategory = "fact"
+
+
+class MemoryItemUpdateRequest(BaseModel):
+    """PATCH /api/v1/memory/items/{memory_id} 请求体（§4.6）：text/category 均可选、
+    至少一个；text 不可为空串（min_length=1——空串 400001）。"""
+
+    text: str | None = Field(default=None, min_length=1, max_length=500)
+    category: MemoryCategory | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one_field(self) -> "MemoryItemUpdateRequest":
+        if self.text is None and self.category is None:
+            raise ValueError("至少提供一个编辑字段（text / category）")
+        return self
+
+
+class MemoryClearRequest(BaseModel):
+    """POST /api/v1/memory/clear 请求体（§4.8）：all（默认，全部）| auto（仅
+    origin=extracted，保留显式/手工记忆）。"""
+
+    scope: Literal["all", "auto"] = "all"
+
+
+class MemoryDeleteResponse(BaseModel):
+    """DELETE /api/v1/memory/items/{memory_id} 响应 data（§4.7）。"""
+
+    deleted: bool
+
+
+class MemoryClearResponse(BaseModel):
+    """POST /api/v1/memory/clear 响应 data（§4.8：删除条数）。"""
+
+    deleted: int
+
+
+class MemoryResolveResponse(BaseModel):
+    """POST /api/v1/memory/conflicts/{memory_id}/resolve 响应 data（§4.17）。"""
+
+    resolved: bool
+
+
+class MemoryConflictResolveRequest(BaseModel):
+    """POST /api/v1/memory/conflicts/{memory_id}/resolve 请求体（§4.17）：verdict
+    四值枚举必填（越界=400001）；note 可选备注（防御上限 200 字符）。"""
+
+    verdict: MemoryVerdict
+    note: str | None = Field(default=None, max_length=_NOTE_MAX_CHARS)
+
+
+class MemoryProfileUpdateRequest(BaseModel):
+    """PUT /api/v1/memory/profile 请求体（§4.11）：markdown ≤2000 字符；空串=清空
+    画像（不受 profile_enabled/memory_enabled 限制，§4.2 v1.6）。"""
+
+    markdown: str = Field(max_length=2000)
+
+
+class MemoryConflictAgainst(BaseModel):
+    """冲突对方（旧条）投影（§4.16 against 键：memory_id + text_head ≤80 字符）。"""
+
+    memory_id: str
+    text_head: str
+
+
+class MemoryConflictReview(BaseModel):
+    """审批态投影（§4.16 review 键：created_at/deadline——value.review 双时点直投）。"""
+
+    created_at: datetime
+    deadline: datetime
+
+
+class MemoryConflictItem(BaseModel):
+    """待裁决冲突列表项（§4.16 冻结 face 五键）。"""
+
+    memory_id: str
+    text_head: str
+    against: MemoryConflictAgainst
+    review: MemoryConflictReview
+    policy: str
+
+
+class MemoryConflictListResponse(BaseModel):
+    """GET /api/v1/memory/conflicts 响应 data（§4.16：{total, items}）。"""
+
+    total: int
+    items: list[MemoryConflictItem]
