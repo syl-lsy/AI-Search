@@ -54,9 +54,11 @@ search_fanout_targets: list[str] = ["web_search", "merge_dedupe", "synthesis", "
 #: 子图内扩展主图零改动 ADR-012 第三例；G3 缺省关闭=分支不可达现状逐字节）
 _GATE_TARGET: str = "kb_gate"
 
-#: kb_gate 出条件边目标表（route_after_gate：await→approval_wait｜web_only→web Send×N｜
-#: hybrid→现状 web+kb 双 Send——Send 动态目标不进静态表，本表为图校验声明面）
-_GATE_OUT_TARGETS: list[str] = ["approval_wait", "web_search", "kb_search"]
+#: kb_gate 出条件边目标表（route_after_gate：await→approval_wait｜pure_kb→merge_dedupe
+#: 〔REQ-073/A59 三段置信带——KB 候选已由门节点写入 candidates，零 web/kb Send〕｜
+#: web_only→web Send×N｜hybrid→现状 web+kb 双 Send——Send 动态目标不进静态表，本表为图
+#: 校验声明面）
+_GATE_OUT_TARGETS: list[str] = ["approval_wait", "merge_dedupe", "web_search", "kb_search"]
 
 #: START 条件入口目标表（route_by_approval：无 approval_choice=rewrite〔阶段 1〕｜
 #: 阶段 2：kb_only→merge_dedupe 零 kb Send〔KB 候选随初始 state 注入〕｜web_only→
@@ -104,7 +106,8 @@ def build_fast_graph() -> Any:
     # kb_first/kb_only=单 kb Send；direct/recall 直达 synthesis——目标复用，子图内改；
     # B22 hitl armed=kb_gate 门分支）
     builder.add_conditional_edges("rewrite", search_fanout, [*search_fanout_targets, _GATE_TARGET])
-    # B22 门出条件边三叉（await→approval_wait｜web_only→web Send×N｜hybrid→现状双 Send）
+    # B22 门出条件边四叉（await→approval_wait｜pure_kb→merge_dedupe｜
+    # web_only→web Send×N｜hybrid→现状双 Send；REQ-073/A59 zones 三段后四出）
     builder.add_conditional_edges(_GATE_TARGET, route_after_gate, _GATE_OUT_TARGETS)
     builder.add_edge("web_search", "merge_dedupe")
     builder.add_edge("kb_search", "merge_dedupe")  # B19：merge_dedupe=唯一汇聚节点（WS→MG←KS）

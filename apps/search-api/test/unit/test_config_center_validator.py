@@ -2372,7 +2372,292 @@ class TestHitlSpecRules:
                 validate_asset(SPEC_DATA_ID, payload)
 
 
-class TestMemoryPiiGateSpecRules:
+class TestHitlZonesSpecRules:
+    """§3 hitl.zones 子节（v1.64 REQ-073/A59，门三段置信带路由）校验规则
+    （nacos-config.md §3 v1.64 校验规则条；zone-OQ-01~14 已裁决）。
+
+    形态纪律：enabled/ladder.enabled 严格布尔；pure_kb_min / gray_min 均 (0,1]
+    （**v1.66 二元化：gray_min 与 pure_kb_min 大小关系不受约束、不告警**——双轴
+    判定树下任意值语义确定）；widen_top_k_mult 2~4；widen_rerank_cap 1~30；
+    **硬拒收 zone-OQ-11（保留不动）：zones.enabled=true ∧
+    noise_floor.rerank_top1_min ≥ gray_min**（地板吞灰区的最坏失效方向）；子节/
+    ladder 缺失=合法（回落 enabled=false 灰度安全）。
+    """
+
+    def test_defaults_seed_zones_legal(self):
+        """L4 种子自合法：zones 缺省 enabled=false + 阈值 + ladder 内嵌。"""
+        zones = BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["zones"]
+        assert zones["enabled"] is False
+        assert zones["pure_kb_min"] == 0.95
+        assert zones["gray_min"] == 0.80
+        assert zones["ladder"] == {
+            "enabled": True,
+            "widen_top_k_mult": 2,
+            "widen_rerank_cap": 20,
+        }
+        assert validate_asset(SPEC_DATA_ID, BUILTIN_DEFAULTS[SPEC_DATA_ID]) == (
+            BUILTIN_DEFAULTS[SPEC_DATA_ID]
+        )
+
+    def test_zones_subsection_missing_allowed(self):
+        """zones 子节缺失=合法（None——消费面回落 enabled=false，G3 灰度安全）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["hitl"].pop("zones"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_ladder_missing_allowed(self):
+        """ladder 子节缺失=合法（zones 开则按内嵌缺省 true）。"""
+        payload = _mutated(SPEC_DATA_ID, lambda p: p["hitl"]["zones"].pop("ladder"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_unknown_key_accepted_extra_allow(self):
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p: p["hitl"]["zones"].update({"future_key": 1})
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    @pytest.mark.parametrize("bad", ["true", 1, "false", None])
+    def test_zones_enabled_strict_bool_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID, lambda p, b=bad: p["hitl"]["zones"].update({"enabled": b})
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize("bad", ["true", 1, "false", None])
+    def test_zones_ladder_enabled_strict_bool_rejected(self, bad: Any):
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, b=bad: p["hitl"]["zones"]["ladder"].update({"enabled": b}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize(
+        "value, legal",
+        [(0.95, True), (1.0, True), (0.5, True), (0.0, False), (1.01, False), (-0.1, False)],
+    )
+    def test_zones_pure_kb_min_bounds(self, value: float, legal: bool):
+        # v1.66 二元化后 pure_kb_min 值域独立校验——与 gray_min 大小关系不参与
+        # 判据（不再需要压低 gray_min 规避 gray<pure 拒收）
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, v=value: p["hitl"]["zones"].update({"pure_kb_min": v}),
+        )
+        if legal:
+            assert validate_asset(SPEC_DATA_ID, payload) == payload
+        else:
+            with pytest.raises(AssetValidationError):
+                validate_asset(SPEC_DATA_ID, payload)
+
+    def test_zones_gray_min_bounds_independent_of_pure(self):
+        """v1.66 二元化：gray_min 仅值域 (0,1]——`gray_min ≥ pure_kb_min` 合法
+        （双轴判定树下语义确定，不拒收不告警）；≤0 / >1 仍拒收。"""
+        for bad in (0.0, -0.1, 1.01):
+            payload = _mutated(
+                SPEC_DATA_ID,
+                lambda p, v=bad: p["hitl"]["zones"].update({"gray_min": v}),
+            )
+            with pytest.raises(AssetValidationError):
+                validate_asset(SPEC_DATA_ID, payload)
+        # 合法：gray < pure 与 gray ≥ pure 两形态均放行
+        for legal_value in (0.5, 0.80, 0.95, 0.99, 1.0):
+            payload = _mutated(
+                SPEC_DATA_ID,
+                lambda p, v=legal_value: p["hitl"]["zones"].update({"gray_min": v}),
+            )
+            assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_gray_equals_pure_boundary_legal(self):
+        """gray_min == pure_kb_min 边界合法（v1.66：大小关系不受约束）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: p["hitl"]["zones"].update(
+                {"enabled": True, "pure_kb_min": 0.60, "gray_min": 0.60}
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_runtime_point_full_config_legal(self):
+        """REQ-073 v1.66 运行点全量配置合法通过：pure 0.42 / gray 0.80 /
+        vector 0.70 + noise_floor.rerank_top1_min 0.44（floor 0.44 < gray 0.80
+        ——跨节硬拒收不触发；`gray > pure` 本身合法）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update(
+                    {
+                        "enabled": True,
+                        "pure_kb_min": 0.42,
+                        "gray_min": 0.80,
+                        "vector_pure_min": 0.70,
+                    }
+                ),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.44}
+                ),
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_floor_at_or_above_gray_still_rejected_under_dual_axis(self):
+        """v1.66 二元化不动跨节硬拒收：运行点阈值下 floor 提到 ≥ gray（0.80）
+        仍整版拒收（只撤 gray<pure，不撤 floor≥gray）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update(
+                    {
+                        "enabled": True,
+                        "pure_kb_min": 0.42,
+                        "gray_min": 0.80,
+                        "vector_pure_min": 0.70,
+                    }
+                ),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.80}
+                ),
+            ),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize(
+        "field", ["pure_kb_min", "gray_min", "vector_pure_min"]
+    )
+    def test_zones_threshold_bool_form_rejected(self, field: str):
+        """bool 是 int 子类会被 pydantic coerce 成 1.0 绕过值域——三键 before-validator
+        一律拒收（否则发布成功但运行面 `_threshold` 拒 bool → zones 静默关闭=失效
+        方向错位）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p, f=field: p["hitl"]["zones"].update({f: True}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    @pytest.mark.parametrize(
+        "field, low_ok, low_bad, high_ok, high_bad",
+        [
+            ("widen_top_k_mult", 2, 1, 4, 5),
+            ("widen_rerank_cap", 1, 0, 30, 31),
+        ],
+    )
+    def test_zones_ladder_numeric_bounds(
+        self, field: str, low_ok: int, low_bad: int, high_ok: int, high_bad: int
+    ):
+        for value, legal in (
+            (low_ok, True),
+            (high_ok, True),
+            (low_bad, False),
+            (high_bad, False),
+        ):
+            payload = _mutated(
+                SPEC_DATA_ID,
+                lambda p, f=field, v=value: p["hitl"]["zones"]["ladder"].update({f: v}),
+            )
+            if legal:
+                assert validate_asset(SPEC_DATA_ID, payload) == payload
+            else:
+                with pytest.raises(AssetValidationError):
+                    validate_asset(SPEC_DATA_ID, payload)
+
+    def test_zones_vector_pure_min_default_and_bounds(self):
+        """v1.65 双轴：`zones.vector_pure_min` 缺键缺省 0.70（种子值；不做缺键退
+        单轴）；显式值域 (0,1]——越界/布尔/NaN/inf 拒收。"""
+        from app.config_center.validator import HitlZonesSpec
+
+        base = dict(BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["zones"])
+        base.pop("vector_pure_min", None)
+        assert HitlZonesSpec.model_validate(base).vector_pure_min == 0.70
+
+        for value, legal in (
+            (0.5, True),
+            (0.70, True),
+            (1.0, True),
+            (0.0, False),
+            (-0.1, False),
+            (1.01, False),
+            (True, False),
+            (float("nan"), False),
+            (float("inf"), False),
+        ):
+            payload = _mutated(
+                SPEC_DATA_ID,
+                lambda p, v=value: p["hitl"]["zones"].update({"vector_pure_min": v}),
+            )
+            if legal:
+                assert validate_asset(SPEC_DATA_ID, payload) == payload
+            else:
+                with pytest.raises(AssetValidationError):
+                    validate_asset(SPEC_DATA_ID, payload)
+
+    def test_zones_hard_reject_noise_floor_at_or_above_gray_min(self):
+        """硬拒收 zone-OQ-11：zones.enabled=true ∧ noise_floor.rerank_top1_min ≥
+        gray_min → 整版拒收（地板吞灰区=最坏失效方向）。边界=恰等于也拒收。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update({"enabled": True, "gray_min": 0.80}),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.80}
+                ),
+            ),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+        # 略高于 gray_min 亦拒收
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update({"enabled": True, "gray_min": 0.80}),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.85}
+                ),
+            ),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, payload)
+
+    def test_zones_noise_floor_below_gray_min_accepted(self):
+        """noise_floor.rerank_top1_min < gray_min 且 zones.enabled → 合法。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update({"enabled": True, "gray_min": 0.80}),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.42}
+                ),
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_noise_floor_reject_skipped_when_floor_disabled(self):
+        """P3-13（修复轮）：地板 `enabled=false` 时 `rerank_top1_min ≥ gray_min` 不拒收
+        ——阈值 0.0/未激活语义下地板腿不生效（与 docstring「地板未启用时不触发」对齐；
+        运行面第二道防线见 `_zones_params`）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update({"enabled": True, "gray_min": 0.80}),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": False, "rerank_top1_min": 0.90}
+                ),
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_zones_noise_floor_reject_skipped_when_zones_disabled(self):
+        """zones.enabled=false 时地板吞灰区无意义——不触发硬拒收（G3 缺省安全）。"""
+        payload = _mutated(
+            SPEC_DATA_ID,
+            lambda p: (
+                p["hitl"]["zones"].update({"enabled": False}),
+                p["hitl"]["noise_floor"].update(
+                    {"enabled": True, "rerank_top1_min": 0.90}
+                ),
+            ),
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
     """§3 v1.44 memory.pii_gate 子节（REQ-068，双评审 P2 顺手清）：发布口
     check_regex_rule 同族校验——compile + ReDoS 灾难性回溯形态静态拒收（运行面
     扫描走线程+超时包络，坏正则不得进发布）；非空与去重为本门专属判据

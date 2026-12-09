@@ -465,6 +465,8 @@ class TestHitlSeedDefaults:
             "noise_floor",
             # v1.59（REQ-071）专名字面验证子节
             "literal_vet",
+            # v1.64（REQ-073）门三段置信带路由子节
+            "zones",
         }
         assert hitl["enabled"] is False
         assert hitl["deep_enabled"] is False
@@ -489,6 +491,20 @@ class TestHitlSeedDefaults:
         vet = BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["literal_vet"]
         assert vet == {"enabled": False, "stoplist": []}
 
+    def test_hitl_zones_seed_is_behaviorally_unset(self):
+        """zones 缺省态（§3 v1.64 REQ-073 门三段置信带路由 + v1.65 双轴向量门）：
+        enabled=false=现状二值逐字节 G3；阈值 0.95/0.80 + **vector_pure_min 0.70**
+        （pure 判定的向量必要条件）+ ladder 内嵌 enabled=true（zones 开时缺省开）。
+        zone-OQ-01~14 已裁决默认值。"""
+        zones = BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]["zones"]
+        assert zones == {
+            "enabled": False,
+            "pure_kb_min": 0.95,
+            "gray_min": 0.80,
+            "vector_pure_min": 0.70,
+            "ladder": {"enabled": True, "widen_top_k_mult": 2, "widen_rerank_cap": 20},
+        }
+
     def test_hitl_seed_field_names_avoid_secret_sniff(self):
         """命名纪律（§2 嗅探联动）：hitl 节键名零敏感字段名（key/secret/token/password）。"""
         import re
@@ -499,6 +515,10 @@ class TestHitlSeedDefaults:
         for field in hitl["noise_floor"]:
             assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
         for field in hitl["literal_vet"]:
+            assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
+        for field in hitl["zones"]:
+            assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
+        for field in hitl["zones"]["ladder"]:
             assert not re.search(r"key|secret|token|password", field, re.IGNORECASE), field
 
 

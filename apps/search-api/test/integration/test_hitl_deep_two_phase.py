@@ -681,3 +681,58 @@ async def test_deep_resume_note_reaches_writer_user_section(
     assert prompt.endswith("\n\n重点对比扩展性与成本")
     # note 在整段消息中恰出现一次（模板主体不含 note——用户角色段独立于材料面）
     assert prompt.count("重点对比扩展性与成本") == 1
+
+# ---- REQ-073/A59 批次 3：deep 门三段置信带 pure 直答（审计行 status=pure_kb）----
+
+
+class _PureDeepRerank:
+    """rerank top1 ≥ pure_kb_min（0.95）——驱动 deep pure 带直送 research。"""
+
+    async def __call__(
+        self, query: str, documents: list[str], *, model_alias: str, timeout_s: float
+    ) -> list[float | None]:
+        return [0.97] * len(documents)
+
+
+async def test_deep_zones_pure_direct_answer_audit_row(
+    monkeypatch: pytest.MonkeyPatch, migrated_db: Any
+) -> None:
+    """REQ-073/A59（zone-OQ-05/06/12 deep 同构）：zones.enabled=true + shadow=false +
+    分数落 pure 带 → deep 门 action=pure_kb + approval_choice=kb_only 直送 research
+    （图一次跑完 completed、零 awaiting、零 approval_requested），审计行
+    status=pure_kb（verdict=has_hit、gate_payload 带 zones zone=pure、mode=deep）。"""
+    _seed(migrated_db)
+    recorder = _Recorder()
+    scheduler = _make_scheduler(
+        monkeypatch,
+        recorder,
+        _FakeRetriever(),
+        hitl_overrides={
+            "shadow": False,
+            "zones": {
+                "enabled": True,
+                "pure_kb_min": 0.95,
+                "gray_min": 0.80,
+                "ladder": {
+                    "enabled": True,
+                    "widen_top_k_mult": 2,
+                    "widen_rerank_cap": 20,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr("app.agent.nodes.kb_gate.rerank_via_gateway", _PureDeepRerank())
+    await _run_phase1(scheduler, migrated_db)
+
+    row = _turn_row(migrated_db)
+    assert row is not None and row["status"] == "completed"  # 图一次跑完不中断
+    assert recorder.planner_calls == 1 and recorder.research_calls == 1  # 直送 research
+    events = _events(migrated_db)
+    assert not [t for t, _ in events if t == "approval_requested"]  # 零弹窗
+    approval = _approval(migrated_db)
+    assert approval is not None
+    assert approval["status"] == "pure_kb" and approval["verdict"] == "has_hit"
+    payload = approval["gate_payload"]
+    assert payload["form"] == "audit" and payload["mode"] == "deep"
+    assert payload["zones"]["enabled"] is True
+    assert payload["zones"]["zone"] == "pure"

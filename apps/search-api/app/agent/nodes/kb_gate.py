@@ -34,13 +34,15 @@
   `enabled=false` 或子节缺失=零探测零查询零新键（G3 现状逐字节）。
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, get_args
 
 import asyncio
 import math
+import re
+import unicodedata
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
@@ -53,6 +55,7 @@ from app.agent.nodes.kb_literal_vet import (
     LITERAL_VET_TIMEOUT_S,
     LiteralVetOutcome,
     extract_proper_terms,
+    literal_match_forms,
     literal_vet_outcome,
 )
 from app.agent.nodes.kb_search import _candidate_from_row, attach_image_descriptors
@@ -67,6 +70,10 @@ from app.rag.retrieval import KbRetriever, kb_available, kb_channels_enabled
 __all__ = [
     "GATE_CONCURRENCY_LIMIT",
     "GateQueryResult",
+    "ZONE_GRAY",
+    "ZONE_LOW",
+    "ZONE_NO_HIT",
+    "ZONE_PURE",
     "approval_wait",
     "deep_hitl_gate_armed",
     "deep_kb_gate",
@@ -76,9 +83,12 @@ __all__ = [
     "evaluate_noise_floor",
     "hitl_gate_armed",
     "kb_gate",
+    "literal_hit_in_entries",
     "retrieve_top_k_single_query",
+    "round_zone_of",
     "route_after_gate",
     "route_by_approval",
+    "zone_of",
 ]
 
 #: RRF 分轴通道序（rrf_fuse_kb weights=[bm25_w, vec_w] 契约形态的兜底档）
@@ -198,6 +208,546 @@ def _literal_observations(
     if outcome is None:
         return None, None
     return outcome.state, outcome.term_count
+
+
+# ---- 门三段置信带路由（REQ-073/A59，v1.64；zone-OQ-01~14）----
+#
+# 判定零 LLM：分区纯函数（zone_of/round_zone_of）+ step1 片段级字面命中纯函数
+# （literal_hit_in_entries）+ step2 加宽召回复用既有 retrieve_top_k_single_query 管线。
+# 轴固定 rerank_top1、不设轴键（zone-OQ-01）；与 noise_floor 并存不替换（地板仍是
+# 「该子问题视同空」的唯一清空机制、低带下界=「未被地板清空」）。
+#
+# 2026-12-09 修复轮用户裁决（覆盖方案原文）：
+# ①阶梯只在灰带跑——`[gray_min, pure_kb_min)` 进阶梯；low 带（`[noise_floor,
+#   gray_min)`）不进阶梯、直接弹窗（安全审计 P1 低带无分数前提的字面升格=fail-open）；
+# ②轮级聚合保守化——pure 直答仅当全部子问题 zone=pure；任一非 pure → 整轮弹窗
+#   （审计落各子题 zone 原值）。
+
+ZONE_PURE = "pure"
+ZONE_GRAY = "gray"
+ZONE_LOW = "low"
+ZONE_NO_HIT = "no_hit"
+#: 子问题被地板/字面 absent/阶梯降格清空时占位（不参与轮级分区判定）
+_ZONE_EMPTY = "empty"
+
+_ZONE_RANK: dict[str, int] = {ZONE_LOW: 0, ZONE_GRAY: 1, ZONE_PURE: 2}
+
+#: 升级阶梯总包络（秒；**代码常量非 Nacos 键**——P2-7 修复轮：阶梯整体受同一
+#: `asyncio.timeout` 包络，超时=各灰带子问题维持 gray→弹窗；R57 的 ≤3s 验证面
+#: 挂审计 `zones.ladder_ms`）。灰带子问题并发执行（gather），上界与子题数解耦。
+LADDER_TIMEOUT_S = 3.0
+
+#: step1 片段级字面命中的 ASCII term 最短长度（≤3 字符 ASCII term 不参与——
+#: 评审 P1-1：「AI」类短缩写对 said/main 等无关文本的假阳性面过大）
+_STEP1_ASCII_MIN_LEN = 4
+#: 纯 ASCII 字母数字 term 判据（含常见复合分隔符；命中走整词边界）
+_STEP1_ASCII_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\- ]*\Z")
+
+
+@dataclass(frozen=True)
+class _ZonesConfig:
+    """hitl.zones 键族安全读取结果（validator 拒收之外的运行面第二道防线）。
+
+    `enabled=False` = 判定树退化现状二值逐字节（审计 payload 整键省略 zones）。
+    `ladder_*` 仅 enabled 时有意义；ladder 子节缺失按内嵌缺省（enabled=True/2/20）。
+    `noise_floor_rerank`（2026-12-09 用户裁决 step2 降格拆分）= 阶梯降格判定线：
+    step2 扩档后新 rerank top1 `< 本值` → 降格视同空；`[本值, gray_min)` → 维持
+    gray→弹窗。取 `hitl.noise_floor.rerank_top1_min`（地板 rerank 腿阈值），
+    **仅地板启用且阈值 > 0 时生效，否则 0.0=无「地板之下」概念**（低分一律维持
+    gray→弹窗——「0~floor 仍有概率，要问用户」）。
+    `vector_pure_min`（v1.65 双轴向量门）= pure 判定的第二必要条件：仅当
+    `rerank_top1 ≥ pure_kb_min ∧ 向量 top1 ≥ 本值` 才判 pure；缺键缺省 0.70
+    （种子值——**不做缺键退单轴**，键在节里缺失时运行面取种子）。**阶梯升格路径
+    除外**：step1 字面命中（不要求向量腿）与 step2 加宽重排可把灰带升 pure
+    （契约 zones.ladder v1.66 形态注 / R55 观测面）——上句仅指首轮分区。
+    """
+
+    enabled: bool
+    pure_kb_min: float
+    gray_min: float
+    ladder_enabled: bool
+    widen_top_k_mult: int
+    widen_rerank_cap: int
+    noise_floor_rerank: float = 0.0
+    vector_pure_min: float = 0.70
+
+
+def _zones_params(
+    section: Mapping[str, Any] | None,
+    *,
+    noise_floor: Mapping[str, Any] | None = None,
+) -> _ZonesConfig:
+    """`hitl.zones` 键族安全读取（严格布尔 + 阈值值域 + 地板一致性守卫）。
+
+    畸形（非 Mapping / pure_kb_min 越界 / gray_min 越界 / vector_pure_min 越界）→
+    `enabled=False` 回落缺省=行为等价「不设」（validator 硬拒收之外的运行面第二道
+    防线，最坏失效方向=不生效）。**v1.66 二元化：`gray_min` 与 `pure_kb_min` 的
+    大小关系合法不受限**——原「gray≥pure → 整节失效」分支已撤销（双轴判定树天然
+    兼容，保留会使标定运行点 0.42/0.80 在运行面静默退化为二值门）。**OQ-11 运行面
+    第二道防线（P2-10）**：地板 rerank 腿激活（`noise_floor.enabled=true ∧
+    rerank_top1_min > 0`）且阈值 ≥ `gray_min` → zones 整节失效（该配置会让灰区被
+    地板静默清空成 no_hit=最坏失效方向）；地板关闭时同一阈值无意义、不触发。
+    `vector_pure_min` 缺键=0.70 种子值（v1.65 双轴——键在节里缺失时取缺省，不退回
+    单轴）。
+    """
+    sec = section if isinstance(section, Mapping) else {}
+    enabled = sec.get("enabled") is True
+
+    def _threshold(key: str, default: float) -> tuple[float, bool]:
+        """返回 (值, 是否畸形)。缺席=用缺省且非畸形；在场但越界/非数值=畸形。"""
+        if key not in sec:
+            return default, False
+        value = sec.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default, True
+        value = float(value)
+        if not (0.0 < value <= 1.0):
+            return default, True
+        return value, False
+
+    pure, pure_bad = _threshold("pure_kb_min", 0.95)
+    gray, gray_bad = _threshold("gray_min", 0.80)
+    vector_pure, vector_pure_bad = _threshold("vector_pure_min", 0.70)
+    if pure_bad or gray_bad or vector_pure_bad:
+        # 运行面第二道防线：畸形态整节失效（阈值不可信→不启用分区，最坏失效方向）
+        # v1.66：gray≥pure 不再计入畸形（大小关系合法不受限）
+        return _ZonesConfig(
+            enabled=False,
+            pure_kb_min=0.95,
+            gray_min=0.80,
+            ladder_enabled=True,
+            widen_top_k_mult=2,
+            widen_rerank_cap=20,
+            noise_floor_rerank=0.0,
+            vector_pure_min=0.70,
+        )
+    # 阶梯降格判定线（2026-12-09 用户裁决 step2 降格拆分）：地板启用且 rerank 腿
+    # 阈值 > 0 时取该阈值；否则 0.0=不设降格下界（低分一律维持 gray→弹窗）
+    floor_enabled, _floor_vec, floor_rerank = _floor_params(noise_floor)
+    noise_floor_rerank = (
+        floor_rerank if (floor_enabled and floor_rerank > 0) else 0.0
+    )
+    # OQ-11 运行面第二道防线：地板吞灰区（validator 硬拒收之外的纵深兜底）
+    if enabled and floor_enabled and floor_rerank > 0 and floor_rerank >= gray:
+        AgentLog(
+            message=(
+                "hitl.zones 运行面守卫：noise_floor.rerank_top1_min ≥ gray_min——"
+                "分区整节失效（防地板吞灰区）"
+            ),
+            graph="kb_gate",
+            node="kb_gate",
+        ).warning()
+        return _ZonesConfig(
+            enabled=False,
+            pure_kb_min=pure,
+            gray_min=gray,
+            ladder_enabled=True,
+            widen_top_k_mult=2,
+            widen_rerank_cap=20,
+            noise_floor_rerank=0.0,
+            vector_pure_min=0.70,
+        )
+    ladder = sec.get("ladder")
+    ladder = ladder if isinstance(ladder, Mapping) else {}
+    # 严格布尔读法：仅显式 False 关闭（缺省 true——zones 开时缺省开）
+    ladder_enabled = ladder.get("enabled") is not False
+    mult_raw = ladder.get("widen_top_k_mult")
+    mult = (
+        int(mult_raw)
+        if isinstance(mult_raw, int) and not isinstance(mult_raw, bool) and 2 <= mult_raw <= 4
+        else 2
+    )
+    cap_raw = ladder.get("widen_rerank_cap")
+    cap = (
+        int(cap_raw)
+        if isinstance(cap_raw, int) and not isinstance(cap_raw, bool) and 1 <= cap_raw <= 30
+        else 20
+    )
+    return _ZonesConfig(
+        enabled,
+        pure,
+        gray,
+        ladder_enabled,
+        mult,
+        cap,
+        noise_floor_rerank,
+        vector_pure,
+    )
+
+
+def zone_of(
+    top1_rerank: float | None,
+    *,
+    pure_kb_min: float,
+    gray_min: float,
+    top1_vector_sim: float | None = None,
+    vector_pure_min: float | None = None,
+) -> str:
+    """单子问题分区标签（纯函数零 LLM；v1.65 双轴：rerank 带 × 向量门）。
+
+    **双轴形态**（传入 `vector_pure_min` 时，v1.65 生产路径）：
+    - `top1_rerank ≥ pure_kb_min` **且** 向量 top1 有限且 `≥ vector_pure_min` →
+      `pure`（严格 AND 合取——直答是系统静默选 KB，缺一路证据不直答）；
+    - rerank 达 pure 线但向量不足/缺分（None/NaN/INF=管道缺口）→ `gray`（弹窗）；
+    - `≥ gray_min`（且 < pure）→ `gray`（**仅 gray_min < pure_kb_min 时可达**；
+      gray≥pure 形态（v1.66 运行点 0.42/0.80）下灰带=「达线向量不足」单一来源）；
+      其余 → `low`（低带不进阶梯，2026-12-09 用户裁决①的 fail-open 守卫不变）。
+    **单轴回退形态**（`vector_pure_min is None`——历史/纯函数直调）：pure 只看
+    rerank ≥ pure_kb_min 的旧三段判定逐字节不变。
+    非有限 rerank（NaN/INF）防御归 low（GateQueryResult.top1_rerank 已滤非有限，
+    双保险）；`top1_rerank=None` 归 low（「管道缺口不是零命中」）。
+    """
+    if top1_rerank is None:
+        return ZONE_LOW
+    value = float(top1_rerank)
+    if not math.isfinite(value):
+        return ZONE_LOW
+    if value >= pure_kb_min:
+        if vector_pure_min is None:
+            return ZONE_PURE
+        if _vector_confirms_pure(top1_vector_sim, vector_pure_min):
+            return ZONE_PURE
+        return ZONE_GRAY
+    if value >= gray_min:
+        return ZONE_GRAY
+    return ZONE_LOW
+
+
+def _vector_confirms_pure(
+    top1_vector_sim: float | None, vector_pure_min: float
+) -> bool:
+    """双轴向量门（v1.65）：向量 top1 在场 ∧ 有限 ∧ ≥ 门限 → pure 的向量必要条件。
+
+    缺分（None）/非有限（NaN/INF）=向量腿管道缺口——**不确认**（走 gray 弹窗，
+    多问一次而不静默直答）；布尔/非数值形态防御性拒认（运行面已由 config 读取侧
+    守卫，此处为纯函数双保险）。
+    """
+    if top1_vector_sim is None:
+        return False
+    if isinstance(top1_vector_sim, bool) or not isinstance(
+        top1_vector_sim, (int, float)
+    ):
+        return False
+    value = float(top1_vector_sim)
+    if not math.isfinite(value):
+        return False
+    return value >= vector_pure_min
+
+
+def round_zone_of(zones: Sequence[str]) -> str:
+    """轮级分区（**保守聚合**，2026-12-09 用户裁决②——取代「一通全通」取最高者）。
+
+    - **全部子问题 pure** → `pure`（唯一的静默直答形态）；
+    - **全空** → `no_hit`；
+    - 含 gray 子问题 → `gray`；
+    - 其余（含 low / pure 与 low·empty 混杂）→ `low`。
+    行为映射：pure→pure_kb 直答 / no_hit→web 直达 / gray·low→弹窗（任一非 pure
+    子问题都要问用户——审计各子题 zone 原值，分析器按 gray+low 汇总弹窗分子）。
+    """
+    known = [zone for zone in zones if zone in _ZONE_RANK]
+    if not known:
+        return ZONE_NO_HIT
+    if len(known) == len(zones) and all(zone == ZONE_PURE for zone in known):
+        return ZONE_PURE
+    if ZONE_GRAY in known:
+        return ZONE_GRAY
+    return ZONE_LOW
+
+
+def _entry_haystack(entry: Mapping[str, Any]) -> str:
+    """条目匹配文本（content + title + heading_path 联结）——供 step1 字面命中。"""
+    parts = [str(entry.get("content") or ""), str(entry.get("title") or "")]
+    heading = entry.get("heading_path")
+    if isinstance(heading, (list, tuple)):
+        parts.append(" > ".join(str(seg) for seg in heading))
+    return " ".join(parts)
+
+
+def _is_ascii_term(term: str) -> bool:
+    """纯 ASCII 字母数字形态 term（走整词边界 + 最短长度门槛）。"""
+    return bool(_STEP1_ASCII_RE.match(term))
+
+
+def _ascii_form_pattern(form: str) -> re.Pattern[str]:
+    """ASCII 匹配形的整词边界正则（边界=ASCII 字母数字；`said`/`main` 内 `ai` 不命中）。"""
+    return re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])"
+    )
+
+
+def literal_hit_in_entries(
+    terms: Sequence[str], entries: Sequence[Mapping[str, Any]]
+) -> bool:
+    """step1 片段级字面命中（纯函数零 IO 零 LLM；zone-OQ-02 推荐形态）。
+
+    该子问题专名 term 的任一匹配形（原形/空格形/压扁形，经 `literal_match_forms`
+    派生并 NFKC+casefold）出现在传入条目（**rerank 后 preview 子集**——评审 P1-1
+    命中面收窄）的 content/title/heading 文本里即命中。零 term=miss。
+
+    **匹配硬化（评审 P1-1）**：纯 ASCII 字母数字 term 走整词边界匹配（`\\b` 等价
+    自定义 lookaround，避免 `"AI"` 命中 `said`/`main` 的假阳性）且最短 4 字符（≤3
+    字符 ASCII term 不参与 step1）；中文/混合 term 维持子串匹配（中文无词边界，
+    `extract_proper_terms` 已注记无引号专名探测盲区）。**不依赖
+    `hitl.literal_vet.enabled`**（阶梯自持，zone-OQ-03）。
+    """
+    if not terms or not entries:
+        return False
+    haystack = unicodedata.normalize(
+        "NFKC", "\n".join(_entry_haystack(entry) for entry in entries)
+    ).casefold()
+    if not haystack.strip():
+        return False
+    for term in terms:
+        stripped = str(term).strip()
+        if not stripped:
+            continue
+        ascii_term = _is_ascii_term(stripped)
+        if ascii_term and len(stripped) < _STEP1_ASCII_MIN_LEN:
+            continue  # 短 ASCII term 不参与（假阳性面过大）
+        for form in literal_match_forms(term):
+            if not form:
+                continue
+            if ascii_term:
+                if _ascii_form_pattern(form).search(haystack):
+                    return True
+            elif form in haystack:
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class _ZonesJudgement:
+    """三段置信带判定结果（fast/deep 两门共享形态，REQ-073/A59）。
+
+    - `results`：答案候选（step2 扩档升格/仍灰的子问题已换扩档条目——zone-OQ-04）；
+    - `final_zones` / `zone_srcs`：阶梯后逐子问题分区与来源（base|literal|widen|
+      widen_drop；被清空子问题 zone_src=widen_drop、不进 audit zone 键）；
+    - `round_before` / `round_after`：阶梯前后轮级分区（**保守聚合**——全部 pure 才
+      pure、全空 no_hit、含 gray→gray、其余 low；2026-12-09 用户裁决②）；
+    - `block`：审计 payload.zones 快照（enabled/阈值/zone/zone_before/ladder/
+      ladder_ms[/score]——与 fast v1.39 契约形态逐键同构）。
+    """
+
+    results: list[GateQueryResult]
+    final_zones: list[str]
+    zone_srcs: list[str]
+    round_before: str
+    round_after: str
+    block: dict[str, Any]
+
+
+async def _evaluate_zones_ladder(
+    *,
+    results: Sequence[GateQueryResult],
+    queries: Sequence[str],
+    zones_cfg: _ZonesConfig,
+    widen_pass: Callable[[int, str], Awaitable[GateQueryResult]],
+    node_label: str,
+    graph: str,
+    stoplist: Sequence[str] = (),
+) -> _ZonesJudgement:
+    """三段置信带判定 + 零 LLM 升级阶梯（fast/deep 共享——两门语义逐键同构）。
+
+    判定零 LLM（ADR-019 决策②）：分区纯函数（zone_of/round_zone_of）+ step1 片段级
+    字面命中（literal_hit_in_entries）；step2 由调用方注入加宽检索闭包（首轮同参 +
+    per_query_top_k×mult + rerank 截取同步放宽——zone-OQ-04）。`node_label`/`graph`
+    仅用于阶梯失败日志（fast="kb_gate"/"fast"、deep="deep_kb_gate"/"deep"），
+    判定与留痕形态零差异；`stoplist` 与 `_run_literal_vet` 同源（`hitl.literal_vet.
+    stoplist`——P2-9）。
+
+    **阶梯只在灰带跑（2026-12-09 用户裁决①，修复轮 P1-1）**：只有灰带子问题进阶梯
+    （gray 带两种来源：rerank 达 pure 线但向量不足；或 gray_min<pure_kb_min 时落
+    `[gray_min, pure_kb_min)`——v1.66 二元化下后者仅在 gray<pure 形态存在）；low 带
+    **不进阶梯**、直接弹窗（安全审计 P1：低带无分数前提的字面升格=空前提 fail-open，
+    不得发生）。
+    轮级行为按保守聚合（用户裁决②）：全部 pure 才直答，任一非 pure → 弹窗。
+
+    **step2 降格拆分（2026-12-09 用户裁决，微修复）**：灰带子问题扩档后新 top1
+    不再「< gray_min 一律降格视同空」，而按地板拆两段——`< zones_cfg.
+    noise_floor_rerank`（地板 rerank 腿阈值之下）→ 降格视同空（轮级全空→web_only
+    直达）；`[noise_floor_rerank, gray_min)` → **维持 gray→弹窗**（扩档已给 KB
+    第二次机会，仍高于地板=还有概率，问用户）。地板关闭/阈值 0.0 → 无降格下界
+    （低分一律维持弹窗，最坏方向仍是多问一次）。
+
+    失败方向纪律（zone-OQ-09/R55~R57）：step1 纯函数无失败面（零 term=miss）；
+    step2 异常/通道失败 → 该子问题维持灰带（升级为弹窗——不降格、不判无）；
+    阶梯**总包络** `LADDER_TIMEOUT_S` 超时 → 全部灰带子问题维持原分区（→ 弹窗）。
+    任一失败只会**多弹一次窗**，不会静默选 KB 或静默跳过 KB。
+
+    **v1.65 双轴**：分区经 `zone_of(..., top1_vector_sim=..., vector_pure_min=...)`
+    （fast/deep 同源）——pure = rerank ≥ pure_kb_min **∧** 向量 ≥ vector_pure_min；
+    rerank 达 pure 线但向量门不足/缺分 → gray 弹窗。step2 扩档同样按双轴重判
+    （扩档向量腿照常检索，`top1_vector_sim` 随 widen 结果携带）；step2 降格下界
+    （`noise_floor_rerank`）与低带不进阶梯的守卫均不变。
+    """
+    started = perf_counter()
+    base_zones: list[str] = [
+        _ZONE_EMPTY
+        if result.top_k_count == 0
+        else zone_of(
+            result.top1_rerank,
+            pure_kb_min=zones_cfg.pure_kb_min,
+            gray_min=zones_cfg.gray_min,
+            top1_vector_sim=result.top1_vector_sim,
+            vector_pure_min=zones_cfg.vector_pure_min,
+        )
+        for result in results
+    ]
+    final_zones: list[str] = list(base_zones)
+    zone_srcs: list[str] = ["base"] * len(results)
+    enriched_results: list[GateQueryResult] = list(results)
+    step1_any_hit = False
+    step2_outcomes: list[str] = []
+    # 灰带子问题（阶梯唯一作用域——用户裁决①）；并发执行（P2-7）
+    gray_indices = [
+        idx for idx, zone in enumerate(base_zones) if zone == ZONE_GRAY
+    ]
+
+    async def _ladder_one(idx: int) -> tuple[int, str, str, GateQueryResult | None]:
+        """单子问题阶梯：step1 命中即升 pure，否则 step2 扩档。返回
+        (idx, step1, step2, widened)；step2 失败/通道失败返回 failed。"""
+        terms = extract_proper_terms(str(queries[idx]), stoplist=stoplist)
+        # 命中面=rerank 后 preview 子集（评审 P1-1：收窄到与答案供给同批条目）
+        if literal_hit_in_entries(terms, results[idx].preview_entries):
+            return idx, "hit", "skipped", None
+        try:
+            widened = await widen_pass(idx, str(queries[idx]))
+        except Exception as exc:  # noqa: BLE001 —— 阶梯失败=升弹窗（多弹一次窗）
+            # TimeoutError 与其它异常同族处置：step2 失败=维持灰带→弹窗（不降格、
+            # 不判无——「不知道」≠「没有」，评审 P3-3 认可语义）。
+            AgentLog(
+                message=(
+                    f"{node_label} 阶梯 step2 扩档失败维持灰带（升级为弹窗）："
+                    f"{type(exc).__name__}"
+                ),
+                graph=graph,
+                node="kb_gate",
+            ).warning()
+            return idx, "miss", "failed", None
+        if widened.status == "channel_failed":
+            return idx, "miss", "failed", None
+        if widened.top_k_count == 0:
+            new_zone = _ZONE_EMPTY
+        elif widened.top1_rerank is None:
+            # 管道缺口不是零命中（原则 3）：扩档有候选但 rerank 未产分→维持 gray→弹窗
+            new_zone = ZONE_GRAY
+        else:
+            new_zone = zone_of(
+                widened.top1_rerank,
+                pure_kb_min=zones_cfg.pure_kb_min,
+                gray_min=zones_cfg.gray_min,
+                top1_vector_sim=widened.top1_vector_sim,
+                vector_pure_min=zones_cfg.vector_pure_min,
+            )
+        if new_zone == ZONE_PURE:
+            return idx, "miss", "upgraded", widened
+        if new_zone == _ZONE_EMPTY:
+            # 扩档零命中/被地板清空 → 视同空
+            return idx, "miss", "dropped", None
+        # ZONE_LOW：2026-12-09 用户裁决 step2 降格拆分——只看 rerank top1（zone-OQ-10，
+        # 不要求向量腿同判）：`< noise_floor_rerank`（地板之下）→ 降格视同空；
+        # `[noise_floor_rerank, gray_min)` → 维持 gray→弹窗（扩档已给 KB 第二次机会，
+        # 仍高于地板=还有概率，问用户）。地板关闭/阈值 0.0 → 无降格下界（一律弹窗）。
+        if (
+            widened.top1_rerank is not None
+            and widened.top1_rerank < zones_cfg.noise_floor_rerank
+        ):
+            return idx, "miss", "dropped", None
+        return idx, "miss", "stayed", widened  # [floor, gray) → 维持弹窗
+
+    if zones_cfg.ladder_enabled and gray_indices:
+        try:
+            async with asyncio.timeout(LADDER_TIMEOUT_S):
+                ladder_outcomes = await asyncio.gather(
+                    *(_ladder_one(idx) for idx in gray_indices)
+                )
+        except TimeoutError:
+            # 总包络超时=各灰带子问题维持原分区→弹窗（保守方向；部分已完成结果
+            # 一并丢弃——宁可多弹一次窗，不静默选 KB）
+            AgentLog(
+                message=(
+                    f"{node_label} 阶梯总包络超时（{LADDER_TIMEOUT_S}s）——"
+                    "灰带子问题维持原分区→弹窗"
+                ),
+                graph=graph,
+                node="kb_gate",
+            ).warning()
+            step2_outcomes.append("failed")
+            ladder_outcomes = []
+        for idx, step1_trace, step2_trace, widened in ladder_outcomes:
+            if step1_trace == "hit":
+                final_zones[idx] = ZONE_PURE
+                zone_srcs[idx] = "literal"
+                step1_any_hit = True
+                continue
+            if step2_trace == "upgraded" and widened is not None:
+                final_zones[idx] = ZONE_PURE
+                zone_srcs[idx] = "widen"
+                enriched_results[idx] = widened  # 答案候选换扩档条目（zone-OQ-04）
+                step2_outcomes.append("upgraded")
+            elif step2_trace == "dropped":
+                final_zones[idx] = _ZONE_EMPTY
+                zone_srcs[idx] = "widen_drop"
+                step2_outcomes.append("dropped")
+            elif step2_trace == "stayed" and widened is not None:
+                final_zones[idx] = ZONE_GRAY
+                zone_srcs[idx] = "widen"
+                enriched_results[idx] = widened
+                step2_outcomes.append("stayed")
+            elif step2_trace == "failed":
+                step2_outcomes.append("failed")
+
+    round_before = round_zone_of(base_zones)
+    round_after = round_zone_of(final_zones)
+    # 阶梯漏斗留痕（审计 payload.ladder）：step1 hit/miss/off；step2 优先级
+    # upgraded>dropped>stayed>failed>skipped（skipped=有灰带但全部 step1 命中/无需
+    # step2）。**off=阶梯未执行**（ladder.enabled=false 或本轮无灰带子问题——用户
+    # 裁决①后 low 带不进阶梯，此时 zone_before 可判别原因）。
+    if not zones_cfg.ladder_enabled or not gray_indices:
+        step1_trace, step2_trace = "off", "off"
+    else:
+        step1_trace = "hit" if step1_any_hit else "miss"
+        if "upgraded" in step2_outcomes:
+            step2_trace = "upgraded"
+        elif "dropped" in step2_outcomes:
+            step2_trace = "dropped"
+        elif "stayed" in step2_outcomes:
+            step2_trace = "stayed"
+        elif "failed" in step2_outcomes:
+            step2_trace = "failed"
+        else:
+            step2_trace = "skipped"
+    # 轮级分数=未清空子问题 top1_rerank 最大值（全空省略、非有限不入——键可省口径；
+    # 保守聚合下 score 仅供标定参考，轮级行为由 round_after 决定）
+    score_vals = [
+        float(r.top1_rerank)
+        for r, z in zip(results, base_zones)
+        if z != _ZONE_EMPTY
+        and r.top1_rerank is not None
+        and math.isfinite(float(r.top1_rerank))
+    ]
+    block: dict[str, Any] = {
+        "enabled": True,
+        "pure_kb_min": zones_cfg.pure_kb_min,
+        "gray_min": zones_cfg.gray_min,
+        # v1.65 双轴：向量门消费值快照（键可省口径的姊妹键恒在——判定时消费值）
+        "vector_pure_min": zones_cfg.vector_pure_min,
+        "zone": round_after,
+        "zone_before": round_before,
+        "ladder": {"step1": step1_trace, "step2": step2_trace},
+        # P2-8：阶梯耗时单列（gate_ms 维持阶梯前结算；R57 的 ≤3s 验证面挂本键）
+        "ladder_ms": int((perf_counter() - started) * 1000),
+    }
+    if score_vals:
+        block["score"] = max(score_vals)
+    return _ZonesJudgement(
+        results=enriched_results,
+        final_zones=final_zones,
+        zone_srcs=zone_srcs,
+        round_before=round_before,
+        round_after=round_after,
+        block=block,
+    )
 
 
 @dataclass(frozen=True)
@@ -577,10 +1127,13 @@ def route_by_approval(state: Mapping[str, Any]) -> str | list[Send]:
 
 
 def route_after_gate(state: Mapping[str, Any]) -> str | list[Send]:
-    """kb_gate 出条件边三叉（plan §3.2）：
+    """kb_gate 出条件边**四叉**（plan §3.2；REQ-073/A59 v1.60 增 pure_kb）：
 
     - `await`（enforce 有命中）→ `approval_wait`（空操作终结——图自然 END，TurnRunner
       落 awaiting + 载荷后协程返回）；
+    - `pure_kb`（enforce 三段置信带 pure 带，REQ-073/A59）→ 直达 `merge_dedupe`
+      （零 web/kb Send——KB 候选已由门节点写入 candidates，复用 kb_only 下游消费面，
+      不落 awaiting、不开阶段 2、零弹窗）；
     - `web_only`（enforce 全空）→ web Send×N（图一次跑完不中断；KB 候选不进
       candidates——门节点已丢弃）；
     - `hybrid`（shadow 观测 / 通道失败回落 / 门内异常回落 / 前置竞态防御）→ 现状
@@ -590,6 +1143,8 @@ def route_after_gate(state: Mapping[str, Any]) -> str | list[Send]:
     action = state.get("kb_gate_action")
     if action == "await":
         return "approval_wait"
+    if action == "pure_kb":
+        return "merge_dedupe"
     queries = [str(q) for q in (state.get("rewritten_queries") or [])]
     if not queries:
         return "merge_dedupe"  # 防御：无子问题直达汇聚（前置已在扇出边判定）
@@ -699,18 +1254,23 @@ def _audit_payload(
     query_type: str | None,
     noise_floor: Mapping[str, Any] | None,
     literal_vet: Mapping[str, Any] | None = None,
+    zones: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """审计形态 gate_payload（data-model §1.20 v1.24 / v1.32；shadow / no_hit 行专用）。
 
     **为 SSE `extra.hitl` 判定帧的超集**（判定帧四键 gate/verdict/subqueries/
     gate_ms 之外增 schema_version/form/mode/noise_floor），落库自含（标定脚本不
     依赖 SSE 帧/turn_events）：`{schema_version, form, mode, gate, verdict,
-    subqueries, gate_ms, query_type, noise_floor[, literal_vet]}`——`form="audit"` 恒在，
+    subqueries, gate_ms, query_type, noise_floor[, literal_vet][, zones]}`——`form="audit"` 恒在，
     与阶段 2 恢复形态按键集互斥（恢复形态无 form 键、本形态无
     kb_candidates/rewritten_queries/planner）。`noise_floor` 为判定时刻实际消费的
     sanitized 三键快照（`_floor_params` 输出值，非 Nacos 原文——畸形值已回落
     0.0/false）；`literal_vet` **仅启用时携带** `{enabled: true}`（v1.32 键可省
-    口径——enabled=false/子节缺失时整个键省略，不置 null）。`subqueries` 浅拷贝
+    口径——enabled=false/子节缺失时整个键省略，不置 null）；`zones` **仅
+    `zones.enabled=true` 时携带**（v1.39 键可省口径——整键省略=存量审计行逐字节
+    G3），其内为判定时刻快照 `{enabled, pure_kb_min, gray_min, zone, zone_before,
+    ladder: {step1, step2}, ladder_ms[, score]}`（`ladder_ms`=升级阶梯耗时单列，
+    R57 ≤3s 验证面；`gate_ms` 维持阶梯前结算）。`subqueries` 浅拷贝
     （与 hits_summary 等值但非同一对象——防未来就地修改双向漂移）。纯落痕：
     verdict/action/事件面零触碰（G3）。
     """
@@ -734,6 +1294,10 @@ def _audit_payload(
     if literal_enabled:
         # 键可省口径（data-model §1.20 v1.32）：未启用时整个键省略
         payload["literal_vet"] = {"enabled": True}
+    # v1.39（REQ-073）：zones 键仅在 enabled=true 时携带（整键省略=存量审计行逐字节
+    # 不变 G3）；快照为判定时刻运行时消费值（非 Nacos 原文——畸形已回落）
+    if isinstance(zones, Mapping) and zones.get("enabled") is True:
+        payload["zones"] = dict(zones)
     return payload
 
 
@@ -754,6 +1318,11 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
        candidates、payload=None（no_hit 轻量无载荷）、errors[] `hitl_no_hit`；
     6. **任一有值** → has_hit：enforce=await（弹窗，approval_wait END）；shadow=
        现状 hybrid（行为一律现状、零弹窗零直达）。
+    7. **三段置信带（REQ-073/A59 修复轮口径）**：`hitl.zones.enabled=true` 时按
+       **轮级保守聚合**四出——全部子问题 pure→pure_kb 直答 / 全空→web_only /
+       其余→await（弹窗）。**阶梯只在灰带跑**（`[gray_min, pure_kb_min)`；low 带
+       `[noise_floor, gray_min)` 直接弹窗不进阶梯）；shadow 期分区与阶梯真跑、
+       只记反事实（verdict/all_empty/previews/payload 一律按首轮结果）。
 
     留痕面：`stage(rewrite, done).extra.hitl` 判定帧（gate=triggered|shadow +
     verdict + subqueries + gate_ms——第二帧 done 同 key 多次出现合法 §7.2，SSE/
@@ -786,6 +1355,21 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
     preview_chars = _int_or(hitl.get("preview_chars"), 200)
     query_type = str(state.get("query_type") or "other")
     weights = _weights_for(kb_section, query_type)
+    zones_cfg = _zones_params(
+        hitl.get("zones"), noise_floor=hitl.get("noise_floor")
+    )  # REQ-073：enabled=false=现状二值逐字节；OQ-11 运行面第二道防线随读
+    # 门内检索参数（首轮与 step2 加宽共源——语义不变，仅 step2 覆盖 per_query_top_k/
+    # preview_rerank_cap，zone-OQ-04 必须同步放宽 rerank 截取否则扩档白做）
+    base_top_k = _int_or(kb_section.get("per_query_top_k"), 30)
+    base_rrf_k = _int_or(kb_section.get("rrf_k"), 60)
+    base_fuse_top_k = _int_or(kb_section.get("kb_fuse_top_k"), 20)
+    dual_timeout = float(kb_section.get("dual_channel_timeout_s") or 3)
+    rerank_alias = str(
+        (configurable.get("model_mapping") or MODEL_MAPPING_CONFIG).get("rerank")
+        or MODEL_MAPPING_CONFIG["rerank"]
+    )
+    rerank_timeout = float(kb_section.get("rerank_timeout_s") or 2)
+    guard_cfg = load_content_guard_config(spec)
     if retriever is None:
         # 装配缺失（灰度安全同 kb_search kb_retriever_unwired 判读）→ 回落现状 hybrid
         AgentLog(
@@ -823,20 +1407,43 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
                     query_index=index,
                     es_on=es_on,
                     vec_on=vec_on,
-                    per_query_top_k=_int_or(kb_section.get("per_query_top_k"), 30),
-                    rrf_k=_int_or(kb_section.get("rrf_k"), 60),
-                    kb_fuse_top_k=_int_or(kb_section.get("kb_fuse_top_k"), 20),
+                    per_query_top_k=base_top_k,
+                    rrf_k=base_rrf_k,
+                    kb_fuse_top_k=base_fuse_top_k,
                     type_weights=weights,
-                    dual_channel_timeout_s=float(kb_section.get("dual_channel_timeout_s") or 3),
-                    rerank_alias=str(
-                        (configurable.get("model_mapping") or MODEL_MAPPING_CONFIG).get("rerank")
-                        or MODEL_MAPPING_CONFIG["rerank"]
-                    ),
-                    rerank_timeout_s=float(kb_section.get("rerank_timeout_s") or 2),
+                    dual_channel_timeout_s=dual_timeout,
+                    rerank_alias=rerank_alias,
+                    rerank_timeout_s=rerank_timeout,
                     preview_rerank_cap=preview_count,
                     noise_floor=hitl.get("noise_floor"),
-                    guards=load_content_guard_config(spec),
+                    guards=guard_cfg,
                     literal_vet=_PendingLiteralVet(literal_task, index),
+                )
+
+        async def _widen_pass(index: int, query: str) -> GateQueryResult:
+            """step2 加宽召回重排（REQ-073/A59 zone-OQ-04）：per_query_top_k × mult
+            且 rerank 截取同步放宽到 `min(widen_rerank_cap, kb_fuse_top_k)`——
+            否则多召回的条目进不了 rerank、扩档白做。其余参数与首轮同源（语义不变）。
+            """
+            async with semaphore:
+                return await retrieve_top_k_single_query(
+                    retriever,
+                    query,
+                    user_id=state.get("user_id"),
+                    query_index=index,
+                    es_on=es_on,
+                    vec_on=vec_on,
+                    per_query_top_k=base_top_k * zones_cfg.widen_top_k_mult,
+                    rrf_k=base_rrf_k,
+                    kb_fuse_top_k=base_fuse_top_k,
+                    type_weights=weights,
+                    dual_channel_timeout_s=dual_timeout,
+                    rerank_alias=rerank_alias,
+                    rerank_timeout_s=rerank_timeout,
+                    preview_rerank_cap=min(zones_cfg.widen_rerank_cap, base_fuse_top_k),
+                    noise_floor=hitl.get("noise_floor"),
+                    guards=guard_cfg,
+                    literal_vet=None,
                 )
 
         results = list(await asyncio.gather(*(_one(i, q) for i, q in enumerate(queries))))
@@ -881,11 +1488,115 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
             entry["literal_vet"] = result.literal_vet
             entry["term_count"] = result.literal_term_count
         subqueries.append(entry)
-    all_empty = all(result.top_k_count == 0 for result in results)
+
+    def _recovery_payload(
+        kb_candidates: list[dict[str, Any]],
+        zones: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """阶段 2 恢复载荷（await/pure_kb 共用形态；pure_kb 无阶段 2 仅作载荷留痕）。
+
+        **v1.39 修复轮（评审 P1-3，P1-4）**：enforce 弹窗轮增可选 `zones` 快照
+        （阶段 2 按键读取、审计标定面在 approved/expired/canceled/pending 全态可读；
+        `schema_version` 维持 1 不变——键可省口径，关闭 zones 时整键省略=存量形态）。
+        """
+        payload: dict[str, Any] = {
+            "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
+            "rewritten_queries": queries,
+            "query_type": query_type,
+            "time_range": state.get("time_range"),
+            "query_lang": state.get("query_lang"),
+            "kb_candidates": kb_candidates,
+        }
+        if isinstance(zones, Mapping) and zones.get("enabled") is True:
+            payload["zones"] = dict(zones)
+        return payload
+
+    # ---- 门三段置信带判定与升级阶梯（REQ-073/A59；仅 zones.enabled——否则现状二值
+    # 逐字节 G3）。shadow 期分区与阶梯**真跑**、只记反事实不改行为（§6）。----
+    zones_block: dict[str, Any] | None = None
+    audit_subqueries: list[dict[str, Any]] = subqueries
+    enriched_results: list[GateQueryResult] = list(results)
+    round_after: str | None = None
+    final_zones: list[str] | None = None
+    if zones_cfg.enabled:
+        # 判定与阶梯收敛共享助手（fast/deep 同构——REQ-073 批次 3 复用不复制逻辑）
+        _, step1_stoplist = _literal_vet_params(hitl.get("literal_vet"))
+        judgement = await _evaluate_zones_ladder(
+            results=results,
+            queries=queries,
+            zones_cfg=zones_cfg,
+            widen_pass=_widen_pass,
+            node_label="kb_gate",
+            graph="fast",
+            stoplist=step1_stoplist,  # P2-9：与 _run_literal_vet 同源停用词
+        )
+        enriched_results = judgement.results
+        round_after = judgement.round_after
+        final_zones = judgement.final_zones
+        zones_block = judgement.block
+        # subqueries 审计副本（带 zone?/zone_src?——仅进审计 payload，不进 SSE 帧）
+        audit_subqueries = []
+        for idx, sub in enumerate(subqueries):
+            enriched = dict(sub)
+            enriched["zone_src"] = judgement.zone_srcs[idx]
+            if judgement.final_zones[idx] != _ZONE_EMPTY:
+                enriched["zone"] = judgement.final_zones[idx]
+            audit_subqueries.append(enriched)
+
+    # 全空判定：enforce 取阶梯后轮级分区；**shadow 一律取首轮**（评审 P1-2：阶梯
+    # 反事实不得改写 verdict/all_empty/payload/previews）
+    if zones_cfg.enabled and not shadow:
+        all_empty = round_after == ZONE_NO_HIT
+    else:
+        all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
 
     errors: list[dict[str, Any]] = []
-    if all_empty:
+    payload: dict[str, Any] | None = None
+    pure_candidates: list[dict[str, Any]] | None = None
+    # 弹窗/直答消费的候选集：enforce 面按阶梯后分区过滤（降格视同空——P2-6
+    # 「await 用 enriched_results」）；shadow 面沿首轮（行为现状）
+    popup_results: list[GateQueryResult] = results
+    if zones_cfg.enabled and not shadow and final_zones is not None:
+        popup_results = [
+            result
+            for result, zone in zip(enriched_results, final_zones)
+            if zone != _ZONE_EMPTY
+        ]
+    if zones_cfg.enabled and not shadow:
+        # enforce 三段置信带四出（api/PRD REQ-073 用户表；轮级保守聚合）
+        if round_after == ZONE_PURE:
+            action = "pure_kb"
+            pure_candidates = _dedupe_candidates(popup_results)
+            # 描述符挂接先于写 candidates（与 await 分支同一助手——2026-12-09 缺陷不复发）
+            await attach_image_descriptors(
+                pure_candidates,
+                retriever=retriever,
+                spec=spec,
+                user_id=state.get("user_id"),
+                log_node="kb_gate",
+            )
+            payload = _recovery_payload(pure_candidates, zones=zones_block)
+        elif round_after == ZONE_NO_HIT:
+            action = "web_only"
+            errors.append(_gate_error("hitl_no_hit", {"subqueries": subqueries}))
+        else:  # gray / low（阶梯关或阶梯失败仍低带）→ 弹窗
+            action = "await"
+            kb_candidates = _dedupe_candidates(popup_results)
+            await attach_image_descriptors(
+                kb_candidates,
+                retriever=retriever,
+                spec=spec,
+                user_id=state.get("user_id"),
+                log_node="kb_gate",
+            )
+            payload = _recovery_payload(kb_candidates, zones=zones_block)
+    elif zones_cfg.enabled and shadow:
+        # shadow：行为一律现状 hybrid（分区/阶梯只落痕）；payload 形态沿 has_hit 首轮候选
+        action = "hybrid"
+        if not all_empty:
+            payload = _recovery_payload(_dedupe_candidates(results))
+    elif all_empty:
         action = "hybrid" if shadow else "web_only"
         if not shadow:
             # web 直达轮诊断留痕（enforce 专属——shadow 行为现状 KB 未被跳过）
@@ -897,9 +1608,8 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         if action == "await":
             # 2026-12-09 缺陷修复（REQ-072 × B22 enforce 轮零出图）：阶段 2 kb_only
             # 不跑 kb_search（route_by_approval 直达 merge_dedupe），门载荷候选是
-            # state.candidates 唯一来源——描述符必须在此挂接（与 kb_search 共享同一
-            # 助手，候选行同出自 `_candidate_from_row`）。shadow 无注入消费面，不
-            # 白跑描述符查询（行为面零触碰）。
+            # state.candidates 唯一来源——描述符必须在此挂接。shadow 无注入消费面，
+            # 不白跑描述符查询（行为面零触碰）。
             await attach_image_descriptors(
                 kb_candidates,
                 retriever=retriever,
@@ -907,16 +1617,10 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
                 user_id=state.get("user_id"),
                 log_node="kb_gate",
             )
-        payload = {
-            "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
-            "rewritten_queries": queries,
-            "query_type": query_type,
-            "time_range": state.get("time_range"),
-            "query_lang": state.get("query_lang"),
-            "kb_candidates": kb_candidates,
-        }
+        payload = _recovery_payload(kb_candidates)
 
-    # 判定面留痕帧（第二帧 stage(rewrite,done)——同 key 多次出现合法 §7.2）
+    # 判定面留痕帧（第二帧 stage(rewrite,done)——同 key 多次出现合法 §7.2）。
+    # **SSE 面零新键**：subqueries 不带 zone（落痕只进审计 payload——REQ-073）。
     emit_stage(
         "rewrite",
         "done",
@@ -930,29 +1634,45 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         },
     )
 
+    if action == "pure_kb":
+        # 纯 KB 直达 search 帧对（zone-OQ-08）：running 由门节点发、done 由 TurnRunner
+        # 流收尾条件扩 pure_kb（turn_service.py）。与 kb_only 恢复形态同形，且**必须
+        # 后于判定帧**（评审 P1-4/api.md §7.4 v1.60：rewrite done(hitl) → search running）。
+        emit_stage("search", "running", label="检索知识库")
+
     update: dict[str, Any] = {
         "kb_gate_action": action,
         "kb_gate_verdict": verdict,
         "kb_gate_subqueries": subqueries,
         "kb_gate_ms": gate_ms,
-        # v1.24 审计形态（shadow/no_hit 行 gate_payload 持久化源；verdict 聚合后
-        # 方可装配——subqueries 与 hits_summary 同内容（_audit_payload 内浅拷贝））
+        # 审计形态（shadow/no_hit/pure_kb 行 gate_payload 持久化源；zones 键仅启用时带，
+        # subqueries 审计副本带 zone?/zone_src?——均只进审计、不进 SSE 帧）
         "kb_gate_audit": _audit_payload(
             mode="fast",
             gate="shadow" if shadow else "triggered",
             verdict=verdict,
-            subqueries=subqueries,
+            subqueries=audit_subqueries,
             gate_ms=gate_ms,
             query_type=_audit_query_type(state.get("query_type")),
             noise_floor=hitl.get("noise_floor"),
             literal_vet=hitl.get("literal_vet"),
+            zones=zones_block,
         ),
     }
+    if action == "pure_kb" and pure_candidates is not None:
+        # pure 直答：门内同次执行写 candidates（复用 kb_only 下游消费面——zone-OQ-12）
+        # + 置内部 kb_only 语义；快照级复核：summarize 节点在上游（子图前）已跑、
+        # 本轮 approval_choice 于轮初重置为 ""，故此处置位不污染阶段 2 判据。
+        update["candidates"] = pure_candidates
+        update["approval_choice"] = "kb_only"
     if not all_empty:
-        # 预览物化仅 has_hit 形态（no_hit 无预览、shadow 有值留预览供观测——
-        # §2.5 approval shadow 形态 previews 不投影，本键为 TurnRunner 投影源）
+        # 预览物化仅非空形态（no_hit 无预览；pure_kb 供审计行 traceability，前端不渲染）
+        # popup_results：enforce 面已剔除阶梯降格子问题（P2-6 降格视同空口径统一）；
+        # zones 关/shadow 面=首轮结果（G3/反事实纪律）
         update["kb_gate_previews"] = _materialize_previews(
-            results, preview_count=preview_count, preview_chars=preview_chars
+            popup_results,
+            preview_count=preview_count,
+            preview_chars=preview_chars,
         )
         update["kb_gate_payload"] = payload
     else:
@@ -1051,12 +1771,21 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
        （零命中子代理 kb_search 桩化归第二段）；payload=None、errors[] hitl_no_hit；
     6. **任一有值** → has_hit：enforce=await（approval_wait END，TurnRunner 落
        awaiting）；shadow=hybrid（research 照跑）。
+    7. **三段置信带（REQ-073/A59，批次 3 与 fast 同构）**：`hitl.zones.enabled=true`
+       时轮级分区 pure→action=pure_kb（置 `approval_choice=kb_only` 直送 research；
+       **deep 无 candidates 注入通道/图片消费面**——零候选写入零描述符挂接，零命中
+       web 桩化由 `resolve_tool_scope` 既有机制表达）/ gray·低带→await（弹窗）/
+       全空→web_only；零 LLM 升级阶梯（step1 片段级字面命中 / step2 加宽召回重排）
+       由共享助手 `_evaluate_zones_ladder` 承载。缺节/`enabled=false` = 上述现状
+       二值逐字节（G3）。
 
     留痕面：`stage(plan, done).extra.hitl` 判定帧（gate=triggered|shadow + verdict +
     subqueries + gate_ms——同 key 多次出现合法 §7.2；deep 侧 plan 帧归属随批次 4
     契约增量钉正，api.md §7.4:1723 挂账注）；AgentLog graph="deep"。**v1.24 落痕
     增量**：state `kb_gate_audit`（审计形态 dict，mode="deep"）与
-    `hits_summary[].top1_vector_sim?`——纯观测、不参与判定（G3）。
+    `hits_summary[].top1_vector_sim?`——纯观测、不参与判定（G3）。**v1.39 增量**
+    （REQ-073）：zones 启用时审计 payload 带 `zones` 快照 + `subqueries[].zone?/
+    zone_src?`（**只进审计行，不进 SSE 帧**）。
     """
     ensure_not_canceled(config)  # 门在阶段 1 内有协程——节点边界取消感知
     spec = state.get("spec")
@@ -1082,6 +1811,21 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
     preview_chars = _int_or(hitl.get("preview_chars"), 200)
     query_type = str(state.get("query_type") or "other")
     weights = _weights_for(kb_section, query_type)
+    zones_cfg = _zones_params(
+        hitl.get("zones"), noise_floor=hitl.get("noise_floor")
+    )  # REQ-073 批次 3：deep 同构（OQ-11 运行面第二道防线随读）
+    # 门内检索参数（首轮与 step2 加宽共源——与 fast 同形：语义不变，仅 step2 覆盖
+    # per_query_top_k/preview_rerank_cap，zone-OQ-04 必须同步放宽 rerank 截取）
+    base_top_k = _int_or(kb_section.get("per_query_top_k"), 30)
+    base_rrf_k = _int_or(kb_section.get("rrf_k"), 60)
+    base_fuse_top_k = _int_or(kb_section.get("kb_fuse_top_k"), 20)
+    dual_timeout = float(kb_section.get("dual_channel_timeout_s") or 3)
+    rerank_alias = str(
+        (configurable.get("model_mapping") or MODEL_MAPPING_CONFIG).get("rerank")
+        or MODEL_MAPPING_CONFIG["rerank"]
+    )
+    rerank_timeout = float(kb_section.get("rerank_timeout_s") or 2)
+    guard_cfg = load_content_guard_config(spec)
     if retriever is None:
         AgentLog(
             message="deep_kb_gate kb_retriever 未注入——回落现状路径",
@@ -1117,20 +1861,44 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
                     query_index=index,
                     es_on=es_on,
                     vec_on=vec_on,
-                    per_query_top_k=_int_or(kb_section.get("per_query_top_k"), 30),
-                    rrf_k=_int_or(kb_section.get("rrf_k"), 60),
-                    kb_fuse_top_k=_int_or(kb_section.get("kb_fuse_top_k"), 20),
+                    per_query_top_k=base_top_k,
+                    rrf_k=base_rrf_k,
+                    kb_fuse_top_k=base_fuse_top_k,
                     type_weights=weights,
-                    dual_channel_timeout_s=float(kb_section.get("dual_channel_timeout_s") or 3),
-                    rerank_alias=str(
-                        (configurable.get("model_mapping") or MODEL_MAPPING_CONFIG).get("rerank")
-                        or MODEL_MAPPING_CONFIG["rerank"]
-                    ),
-                    rerank_timeout_s=float(kb_section.get("rerank_timeout_s") or 2),
+                    dual_channel_timeout_s=dual_timeout,
+                    rerank_alias=rerank_alias,
+                    rerank_timeout_s=rerank_timeout,
                     preview_rerank_cap=preview_count,
                     noise_floor=hitl.get("noise_floor"),
-                    guards=load_content_guard_config(spec),
+                    guards=guard_cfg,
                     literal_vet=_PendingLiteralVet(literal_task, index),
+                )
+
+        async def _widen_pass(index: int, subtopic: str) -> GateQueryResult:
+            """step2 加宽召回重排（REQ-073/A59 zone-OQ-04，与 fast 同形）：per_query_top_k
+            ×mult 且 rerank 截取同步放宽到 `min(widen_rerank_cap, kb_fuse_top_k)`；
+            其余参数与首轮同源（deep 探针管线与 fast 同一 retrieve_top_k_single_query，
+            无形态差异——零降级方案需求）。
+            """
+            async with semaphore:
+                return await retrieve_top_k_single_query(
+                    retriever,
+                    subtopic,
+                    user_id=state.get("user_id"),
+                    query_index=index,
+                    es_on=es_on,
+                    vec_on=vec_on,
+                    per_query_top_k=base_top_k * zones_cfg.widen_top_k_mult,
+                    rrf_k=base_rrf_k,
+                    kb_fuse_top_k=base_fuse_top_k,
+                    type_weights=weights,
+                    dual_channel_timeout_s=dual_timeout,
+                    rerank_alias=rerank_alias,
+                    rerank_timeout_s=rerank_timeout,
+                    preview_rerank_cap=min(zones_cfg.widen_rerank_cap, base_fuse_top_k),
+                    noise_floor=hitl.get("noise_floor"),
+                    guards=guard_cfg,
+                    literal_vet=None,
                 )
 
         results = list(await asyncio.gather(*(_one(i, s) for i, s in enumerate(subtopics))))
@@ -1174,24 +1942,59 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
             entry["literal_vet"] = result.literal_vet
             entry["term_count"] = result.literal_term_count
         subqueries.append(entry)
-    all_empty = all(result.top_k_count == 0 for result in results)
+    # ---- 门三段置信带判定与升级阶梯（REQ-073/A59 批次 3——deep 同构 fast；
+    # 仅 zones.enabled，否则现状二值逐字节 G3）。shadow 期分区与阶梯真跑、只记
+    # 反事实不改行为（plan §6）。----
+    zones_block: dict[str, Any] | None = None
+    audit_subqueries: list[dict[str, Any]] = subqueries
+    enriched_results: list[GateQueryResult] = list(results)
+    round_after: str | None = None
+    final_zones: list[str] | None = None
+    if zones_cfg.enabled:
+        _, step1_stoplist = _literal_vet_params(hitl.get("literal_vet"))
+        judgement = await _evaluate_zones_ladder(
+            results=results,
+            queries=subtopics,
+            zones_cfg=zones_cfg,
+            widen_pass=_widen_pass,
+            node_label="deep_kb_gate",
+            graph="deep",
+            stoplist=step1_stoplist,  # P2-9：与 _run_literal_vet 同源停用词
+        )
+        enriched_results = judgement.results
+        round_after = judgement.round_after
+        final_zones = judgement.final_zones
+        zones_block = judgement.block
+        # subqueries 审计副本（带 zone?/zone_src?——仅进审计 payload，不进 SSE 帧）
+        audit_subqueries = []
+        for idx, sub in enumerate(subqueries):
+            enriched = dict(sub)
+            enriched["zone_src"] = judgement.zone_srcs[idx]
+            if judgement.final_zones[idx] != _ZONE_EMPTY:
+                enriched["zone"] = judgement.final_zones[idx]
+            audit_subqueries.append(enriched)
+
+    # 全空判定：enforce 取阶梯后轮级分区；shadow 一律取首轮（评审 P1-2 反事实纪律）
+    if zones_cfg.enabled and not shadow:
+        all_empty = round_after == ZONE_NO_HIT
+    else:
+        all_empty = all(result.top_k_count == 0 for result in results)
     verdict = "no_hit" if all_empty else "has_hit"
 
-    errors: list[dict[str, Any]] = []
-    if all_empty:
-        action = "hybrid" if shadow else "web_only"
-        if not shadow:
-            errors.append(_gate_error("hitl_no_hit", {"subqueries": subqueries}))
-        payload = None  # no_hit 轻量无载荷（data-model §1.20 gate_payload null）
-    else:
-        action = "hybrid" if shadow else "await"
-        payload = {
+    def _recovery_payload(
+        kb_candidates: list[dict[str, Any]],
+        zones: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """阶段 2 恢复载荷（await 形态；pure_kb 无阶段 2 不构造——deep 无 candidates
+        注入通道）。**修复轮 P1-4**：可选 `zones` 快照（enforce 标定全态可读；
+        `schema_version=1` 不变——键可省，关闭时整键省略=存量形态）。"""
+        payload: dict[str, Any] = {
             "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
             "rewritten_queries": subtopics,
             "query_type": query_type,
             "time_range": state.get("time_range"),
             "query_lang": state.get("query_lang"),
-            "kb_candidates": _dedupe_candidates(results),
+            "kb_candidates": kb_candidates,
             # R30 兼容扩展：planner 产物持久化（阶段 2 跳过 planner——ARCH §4.2
             # 分期注「planner 产物（subtopics/outline，体量小）持久化进 gate_payload」；
             # schema_version=1 不变——data-model §1.20 :622 planner? 预留键承载）；
@@ -1203,6 +2006,50 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
                 "needs_code_exec": bool(state.get("needs_code_exec")),
             },
         }
+        if isinstance(zones, Mapping) and zones.get("enabled") is True:
+            payload["zones"] = dict(zones)
+        return payload
+
+    errors: list[dict[str, Any]] = []
+    payload: dict[str, Any] | None = None
+    pure_choice: str | None = None
+    popup_results: list[GateQueryResult] = results
+    if zones_cfg.enabled and not shadow and final_zones is not None:
+        popup_results = [
+            result
+            for result, zone in zip(enriched_results, final_zones)
+            if zone != _ZONE_EMPTY
+        ]
+    if zones_cfg.enabled and not shadow:
+        # enforce 三段置信带三出（PRD REQ-073 用户表；deep：pure 直送 research；
+        # 轮级保守聚合——全部子课题 pure 才直答）
+        if round_after == ZONE_PURE:
+            action = "pure_kb"
+            # deep 无 candidates 注入通道/无图片消费面（fast 专用，既有裁决）——
+            # 只置内部 kb_only 语义：resolve_tool_scope → web 工具桩化（R36 既有机制，
+            # 零新增）；deep_route_after_gate 非 await 即 research（零路由改动）。
+            pure_choice = "kb_only"
+        elif round_after == ZONE_NO_HIT:
+            action = "web_only"
+            errors.append(_gate_error("hitl_no_hit", {"subqueries": subqueries}))
+        else:  # gray / low（阶梯关或阶梯失败仍低带）→ 弹窗
+            action = "await"
+            payload = _recovery_payload(
+                _dedupe_candidates(popup_results), zones=zones_block
+            )
+    elif zones_cfg.enabled and shadow:
+        # shadow：行为一律现状 hybrid（分区/阶梯只落痕）；payload 形态沿 has_hit
+        action = "hybrid"
+        if not all_empty:
+            payload = _recovery_payload(_dedupe_candidates(results))
+    elif all_empty:
+        action = "hybrid" if shadow else "web_only"
+        if not shadow:
+            errors.append(_gate_error("hitl_no_hit", {"subqueries": subqueries}))
+        payload = None  # no_hit 轻量无载荷（data-model §1.20 gate_payload null）
+    else:
+        action = "hybrid" if shadow else "await"
+        payload = _recovery_payload(_dedupe_candidates(results))
 
     # 判定面留痕帧（deep 侧 plan 帧——api.md §7.4:1723 挂账注批次 4 契约增量随批钉正）
     emit_stage(
@@ -1223,21 +2070,28 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
         "kb_gate_verdict": verdict,
         "kb_gate_subqueries": subqueries,
         "kb_gate_ms": gate_ms,
-        # v1.24 审计形态（deep 门同构；mode 硬编码本门标识）
+        # v1.24 审计形态（deep 门同构；mode 硬编码本门标识；zones 键仅启用时带）
         "kb_gate_audit": _audit_payload(
             mode="deep",
             gate="shadow" if shadow else "triggered",
             verdict=verdict,
-            subqueries=subqueries,
+            subqueries=audit_subqueries,
             gate_ms=gate_ms,
             query_type=_audit_query_type(state.get("query_type")),
             noise_floor=hitl.get("noise_floor"),
             literal_vet=hitl.get("literal_vet"),
+            zones=zones_block,
         ),
     }
+    if pure_choice is not None:
+        # pure 直送 research（zone-OQ-12 同裁决）：内部 kb_only 语义供子代理工具桩化
+        # 消费；不写 candidates（deep 无该通道）。
+        update["approval_choice"] = pure_choice
     if not all_empty:
         update["kb_gate_previews"] = _materialize_previews(
-            results, preview_count=preview_count, preview_chars=preview_chars
+            popup_results,  # enforce 面剔除阶梯降格子问题（P2-6）；其余沿首轮
+            preview_count=preview_count,
+            preview_chars=preview_chars,
         )
         update["kb_gate_payload"] = payload
     else:

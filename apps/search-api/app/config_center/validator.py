@@ -26,6 +26,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -1472,6 +1473,86 @@ class HitlLiteralVetSpec(BaseModel):
         return value
 
 
+class HitlZonesLadderSpec(BaseModel):
+    """§3 hitl.zones.ladder（v1.64 REQ-073——零 LLM 升级阶梯；zone-OQ-01~14）。
+
+    - `enabled`：严格布尔，缺省 True（zones 开时缺省开；false=灰带不升不降、直接弹窗）；
+    - `widen_top_k_mult`：整数 2~4（step2 加宽召回：`per_query_top_k × mult`）；
+    - `widen_rerank_cap`：整数 1~30（step2 扩档 pass 的 rerank 截取条数，运行面夹取
+      `min(widen_rerank_cap, kb_fuse_top_k)`——必须同步放宽 rerank 截取否则扩档白做）。
+    子节缺失=合法（消费面按内嵌缺省 true/2/20）。键名严禁含 key/secret/token/password。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = True
+    widen_top_k_mult: int = Field(default=2, ge=2, le=4)
+    widen_rerank_cap: int = Field(default=20, ge=1, le=30)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+
+class HitlZonesSpec(BaseModel):
+    """§3 hitl.zones（v1.64 REQ-073——门三段置信带路由；HitlNoiseFloorSpec 形态先例；
+    v1.65 双轴：pure 判定 = rerank 带 ∧ 向量门）。
+
+    判定零 LLM（ADR-019 决策②维持）——与 `noise_floor` **并存不替换**（地板仍是「该
+    子问题视同空」的唯一清空机制、低带下界=「未被地板清空」）。**v1.65 起 pure 判定
+    为严格双轴（AND 合取）**：`rerank_top1 ≥ pure_kb_min ∧ 向量通道 top1 相似度 ≥
+    vector_pure_min`；rerank 达 pure 线但向量门不足/缺分 → gray 弹窗（直答是系统静默
+    选 KB 的最危险方向，缺一路证据即不直答）。**v1.66 二元化**：`gray_min` 与
+    `pure_kb_min` 大小关系不受约束、不告警（v1.66 分区轴）——`gray<pure` 时
+    `gray_min` 为 low/gray 分界（低带不升格的 fail-open 守卫不变）；`gray≥pure` 时
+    `gray_min` 不参与首轮分区，灰带=「达线向量不足」单一来源。**阶梯升格路径除外**：
+    step1 字面命中（不要求向量腿）与 step2 加宽重排可把灰带升 pure（契约 zones.ladder
+    v1.66 形态注 / R55 观测面）——上句「双轴齐备才 pure」仅指首轮分区。
+    - `enabled`：严格布尔，**缺省 false**——false/子节缺失=判定树退化现状二值逐字节
+      （审计 payload 整键省略 zones，存量审计行逐字节不变）；G3 用 kill switch 不用
+      哨兵值；
+    - `pure_kb_min`：(0,1]，缺省 0.95——rerank_top1 ≥ 本值=纯 kb_only 直答的 rerank
+      必要条件（用户意图值待 shadow 分位校准下调，非定稿值）；
+    - `gray_min`：(0,1]，缺省 0.80——**v1.66 二元化：与 `pure_kb_min` 大小关系不受
+      约束、不告警**（双轴判定树下任意值语义确定）：`gray_min < pure_kb_min` 时
+      `[gray_min, pure_kb_min)`=灰带（进升级阶梯，未升格则弹窗）；`gray_min ≥
+      pure_kb_min` 时该键不参与首轮分区，灰带=「达线向量不足」（见 nacos-config
+      v1.66 分区轴）；剩余作用面=floor×gray 硬拒收条与 step2 维持弹窗区间上界；
+    - `vector_pure_min`：(0,1]，缺省 0.70——pure 判定的向量必要条件（双轴第二轴；
+      标定依据：向量轴 pure P25=0.739/gray P75=0.759 分离度远优于 rerank 轴；
+      **缺键缺省 0.70，不做缺键退单轴**）；
+    - `ladder`：内嵌升级阶梯（缺失=按内嵌缺省 true）。
+    **跨子节硬拒收（zone-OQ-11）**：`enabled=true ∧ noise_floor.rerank_top1_min ≥
+    gray_min` 由 HitlSpec 整版拒收（地板吞灰区=最坏失效方向，不应只告警）。
+    键名严禁含 key/secret/token/password。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    pure_kb_min: float = Field(default=0.95, gt=0, le=1)
+    gray_min: float = Field(default=0.80, gt=0, le=1)
+    vector_pure_min: float = Field(default=0.70, gt=0, le=1)
+    ladder: HitlZonesLadderSpec | None = None
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @field_validator("pure_kb_min", "gray_min", "vector_pure_min", mode="before")
+    @classmethod
+    def _check_threshold_numeric_form(cls, value: Any, info: ValidationInfo) -> Any:
+        """阈值三键布尔形态一律拒收（bool 是 int 子类，pydantic 会 coerce 成 1.0
+        绕过值域——`pure_kb_min: true` 会过校验而运行面 `_threshold` 拒 bool →
+        发布成功但 zones 静默关闭，失效方向错位）。非数值形态交给字段类型面；
+        NaN/inf 由 `gt/le` 拒收（§3 v1.65/v1.66 校验规则）。"""
+        if isinstance(value, bool):
+            raise ValueError(
+                f"hitl.zones.{info.field_name} 须为数字（布尔形态拒收——值域 0~1）"
+            )
+        return value
+
+
 class HitlSpec(BaseModel):
     """§3 hitl 节（v1.50 B22 HITL 审批门；REQ-069/A54；ADR-019）。
 
@@ -1510,6 +1591,8 @@ class HitlSpec(BaseModel):
     noise_floor: HitlNoiseFloorSpec | None = None
     #: §3 v1.59（REQ-071）：专名字面验证子节（缺失回落代码缺省——G3 灰度安全）
     literal_vet: HitlLiteralVetSpec | None = None
+    #: §3 v1.64（REQ-073）：门三段置信带路由子节（缺失回落 enabled=false——G3 灰度安全）
+    zones: HitlZonesSpec | None = None
 
     @field_validator("enabled", "deep_enabled", "shadow", mode="before")
     @classmethod
@@ -1527,6 +1610,28 @@ class HitlSpec(BaseModel):
                 f"hitl.skip_query_types 须为 8 值枚举子集，越界值 {unknown}"
             )
         return value
+
+    @model_validator(mode="after")
+    def _check_zones_floor_coherence(self) -> "HitlSpec":
+        """硬拒收（zone-OQ-11，§3 v1.64）：`zones.enabled=true ∧ noise_floor.
+        rerank_top1_min ≥ zones.gray_min` → 整版拒收（该配置让本该弹窗的灰区被地板
+        静默清空成 no_hit=最坏失效方向，不应只告警）。zones 关闭时地板吞灰区无意义，
+        不触发拒收（G3 缺省安全）；**地板 `enabled=false` 时阈值 0.0/腿未激活，
+        同样不拒收**（修复轮 P3-13——与 `evaluate_noise_floor` 腿激活语义对齐；
+        运行面第二道防线见 `kb_gate._zones_params`）。"""
+        if (
+            self.zones is not None
+            and self.zones.enabled is True
+            and self.noise_floor is not None
+            and self.noise_floor.enabled is True
+            and self.noise_floor.rerank_top1_min >= self.zones.gray_min
+        ):
+            raise ValueError(
+                "hitl.zones 硬拒收：noise_floor.rerank_top1_min"
+                f"（{self.noise_floor.rerank_top1_min}）须 < zones.gray_min"
+                f"（{self.zones.gray_min}）——否则地板吞掉灰区弹窗带（zone-OQ-11）"
+            )
+        return self
 
 
 class VisionSpec(BaseModel):

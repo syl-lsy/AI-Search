@@ -189,7 +189,7 @@ class MainState(TypedDict, total=False):
     # B22 HITL 审批门（v1.83 §4.1——门节点产出/阶段 2 恢复输入，R14① 投影同步）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）——synthesis 用户角色消费
-    kb_gate_action: str  # 门节点判定动作：await|web_only|hybrid（route_after_gate 消费）
+    kb_gate_action: str  # 门节点判定动作：await|web_only|hybrid|pure_kb（REQ-073 四叉；route_after_gate 消费）
     kb_gate_verdict: str  # 门判定面：has_hit|no_hit（extra.hitl + turn_approvals 投影源）
     kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?, top1_vector_sim?}]
     kb_gate_previews: list[dict[str, Any]]  # 预览物化 ≤preview_count 条（§7.2 previews 形态）
@@ -285,7 +285,7 @@ class FastState(TypedDict, total=False):
     # B22 HITL 审批门（v1.83 §4.1——门节点产出/阶段 2 恢复输入，与 MainState 同名投影）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）——synthesis 用户角色消费
-    kb_gate_action: str  # 门节点判定动作：await|web_only|hybrid（route_after_gate 消费）
+    kb_gate_action: str  # 门节点判定动作：await|web_only|hybrid|pure_kb（REQ-073 四叉；route_after_gate 消费）
     kb_gate_verdict: str  # 门判定面：has_hit|no_hit
     kb_gate_subqueries: list[dict[str, Any]]
     kb_gate_previews: list[dict[str, Any]]
@@ -354,7 +354,7 @@ class DeepState(TypedDict, total=False):
     # B22 批次 4（deep 门独立灰度——与 MainState/FastState 同名投影，R14①）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）
-    kb_gate_action: str  # deep 门节点判定动作：await|web_only|hybrid（deep_route_after_gate 消费）
+    kb_gate_action: str  # deep 门节点判定动作：await|web_only|hybrid|pure_kb（REQ-073 三段置信带；deep_route_after_gate 消费）
     kb_gate_verdict: str  # 门判定面：has_hit|no_hit（extra.hitl + turn_approvals 投影源）
     kb_gate_subqueries: list[dict[str, Any]]  # hits_summary：[{query_index, top_k_count, top1_score?, top1_vector_sim?}]
     kb_gate_previews: list[dict[str, Any]]  # 预览物化 ≤preview_count 条（§7.2 previews 形态）

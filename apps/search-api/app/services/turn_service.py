@@ -922,7 +922,9 @@ async def get_turn_detail(
     # 自身定义：data-model §1.20 status 注 vs §2.5 decided 形态）；no_hit/shadow
     # 原样；canceled 行契约四形态未列——同按省略承载（anomalies 上报）
     approval_projection: dict[str, Any] | None = None
-    if approval_row is not None and approval_row.status != "canceled":
+    # v1.39（REQ-073/A59 zone-OQ-07）：pure_kb 行（系统静默 pure 直答）不投影
+    # approval 键——用户从未被问、无待裁决/裁决形态可投影（前端零改动）。
+    if approval_row is not None and approval_row.status not in ("canceled", "pure_kb"):
         row_status = approval_row.status
         if row_status == "pending":
             approval_projection = {
@@ -5508,6 +5510,17 @@ class ThreadScheduler:
                 }
                 await self._publish_and_persist(ctx, "stage", search_done)
                 self._absorb_stage(ctx, search_done)
+        elif final_state.get("kb_gate_action") == "pure_kb" and is_fast_mode:
+            # REQ-073/A59 门三段置信带 pure 直答（zone-OQ-08）：门节点已发
+            # stage(search,running,label=检索知识库)、零 web/kb Send——流收尾在此配对
+            # done（与 kb_only 阶段 2 恢复同形）。fast 专属（deep 无 candidates 注入面）。
+            search_done_pure: dict[str, Any] = {
+                "stage_key": "search",
+                "status": "done",
+                "detail": "KB 门内候选注入",
+            }
+            await self._publish_and_persist(ctx, "stage", search_done_pure)
+            self._absorb_stage(ctx, search_done_pure)
         # B22 门轮 rewrite 条目 extra.hitl 补写（timing 面 gate_ms 观测，评审 R2）——
         # 非门轮 no-op；awaiting 挂起快照/终态落库两路共用
         _merge_gate_hitl_extra(ctx, final_state)
@@ -5526,6 +5539,14 @@ class ThreadScheduler:
             # 图一次跑完不中断，行随终态流程并行落库，评审 high#2）
             await self._persist_gate_audit_row(
                 ctx, final_state, row_status="no_hit"
+            )
+        elif final_state.get("kb_gate_action") == "pure_kb":
+            # REQ-073/A59 门三段置信带 pure 直答轮审计行（zone-OQ-05）：系统静默
+            # 替用户选了 KB（R28 同类事后无处可查风险面）——enforce 下 pure 轮落一行
+            # status=pure_kb 供抽样；载荷为审计形态（含 zones 键）；REST §2.5 对该
+            # 行不投影 approval 键（zone-OQ-07，前端零改动）。轮照常 completed。
+            await self._persist_gate_audit_row(
+                ctx, final_state, row_status="pure_kb"
             )
         elif "kb_gate_verdict" in final_state:
             # shadow 观测态审计行（data-model §1.20 六态含 shadow——行为一律现状

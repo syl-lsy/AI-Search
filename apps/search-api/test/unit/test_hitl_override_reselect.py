@@ -200,6 +200,35 @@ def test_deep_route_after_planner_absent_g3_unchanged() -> None:
     assert deep_route_after_planner(_state(off)) == "research"
 
 
+def test_override_bypasses_zones_judgement_fast() -> None:
+    """P3-17：`hitl_scope_override` × `hitl.zones` 交互锁死——override 轮在
+    `hitl_gate_armed` 之前分流（`search_fanout`），zones 三段判定（含阶梯/pure 直答）
+    整轮不执行、按 override 范围直跑（与 B22 重选工单语义一致，api.md §2.1 v1.46）。"""
+    spec = _spec(hitl_enabled=True)
+    spec["hitl"]["zones"] = {"enabled": True, "pure_kb_min": 0.95, "gray_min": 0.80}
+    sends = search_fanout(_state(spec, hitl_scope_override="both"))
+    assert [s.node for s in sends] == [
+        "web_search",
+        "web_search",
+        "kb_search",
+        "kb_search",
+    ]
+    # 对照组：override 缺席同 spec 仍进门（zones 判定在门内执行）
+    assert search_fanout(_state(spec)) == "kb_gate"
+
+
+def test_override_bypasses_zones_judgement_deep() -> None:
+    """P3-17（deep 同构）：override 在场 → `deep_route_after_planner` 直达 research
+    （zones 判定不执行）；缺席且 armed → kb_gate。"""
+    spec = _deep_spec(deep_enabled=True)
+    spec["hitl"]["zones"] = {"enabled": True, "pure_kb_min": 0.95, "gray_min": 0.80}
+    assert (
+        deep_route_after_planner(_state(spec, hitl_scope_override="kb_only"))
+        == "research"
+    )
+    assert deep_route_after_planner(_state(spec)) == "kb_gate"
+
+
 # ---- ③ 纠错回边抑制（kb_route.py:99-100/:159-160 定案落点）----
 
 

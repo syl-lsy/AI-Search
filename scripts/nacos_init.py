@@ -455,6 +455,25 @@ SPEC_CONFIG = {
         # hits_summary[].literal_vet/extra.hitl.subqueries[] 留痕、action 仍 hybrid。
         # 局限：中文无引号专名不在覆盖内（R4 仅覆盖显式引号形态）。
         "literal_vet": {"enabled": False, "stoplist": []},
+        # §3 v1.64（REQ-073 门三段置信带路由，A59）——缺省 enabled=false=现状二值
+        # 逐字节（审计 payload 整键省略）；阈值 0.95/0.80 为用户意图值、待 shadow
+        # 分位校准下调；ladder 内嵌 enabled=true（zones 开时缺省开）、widen 参数。
+        # 与 noise_floor 并存不替换（地板仍是低带下界）。硬拒收：zones.enabled=true
+        # 且地板启用时 noise_floor.rerank_top1_min 须 < gray_min（zone-OQ-11；
+        # 修复轮 P3-13：地板 enabled=false 时阈值腿未激活、不拒收）。v1.65 双轴：
+        # pure = rerank ≥ pure_kb_min ∧ 向量 ≥ vector_pure_min（严格 AND；向量轴
+        # 标定 pure P25=0.739/gray P75=0.759，rerank 轴 pure/gray 分布重合不可分）；
+        # vector_pure_min 缺键缺省 0.70、不做缺键退单轴。§3 v1.66 二元化：
+        # gray_min 与 pure_kb_min 大小关系不受约束、不告警（运行点 0.42/0.80/0.70
+        # 属运行态热更不入种子；gray≥pure 形态灰带=达线向量不足），floor≥gray
+        # 硬拒收保留。与 defaults.py 逐字一致（三源 parity）。
+        "zones": {
+            "enabled": False,
+            "pure_kb_min": 0.95,
+            "gray_min": 0.80,
+            "vector_pure_min": 0.70,
+            "ladder": {"enabled": True, "widen_top_k_mult": 2, "widen_rerank_cap": 20},
+        },
     },
     "history": {"window_turns": 6, "answer_head_chars": 200},
     # M4 批次 3 附图转写节（nacos-config.md §3 v1.55，REQ-025；与 defaults.py

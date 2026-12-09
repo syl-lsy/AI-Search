@@ -963,6 +963,135 @@ async def test_web_direct_and_shadow_audit_rows(
     assert shadow_row[2]  # previews 落库（T 标定/弹窗率观测输入）
 
 
+class _PureRerank:
+    """REQ-073：rerank top1 ≥ pure_kb_min（0.95）——驱动 pure 带直答。"""
+
+    async def __call__(
+        self, query: str, documents: list[str], *, model_alias: str, timeout_s: float
+    ) -> list[float | None]:
+        return [0.97] * len(documents)
+
+
+async def test_pure_kb_direct_answer_audit_row_and_projection(
+    monkeypatch: pytest.MonkeyPatch, migrated_db: Any
+) -> None:
+    """REQ-073/A59（zone-OQ-05/07/08/12）：zones.enabled=true + shadow=false + 分数
+    落在 pure 带 → 纯 KB 直答：图一次跑完（turn completed、零 awaiting）、候选注入
+    merge_dedupe、审计行 status=pure_kb（verdict=has_hit、gate_payload 带 zones）、
+    REST §2.5 不投影 approval 键、search 帧对（running 门发 / done 流收尾）闭合。"""
+    _seed(migrated_db)
+    recorder = _Recorder()
+    scheduler = _make_scheduler(
+        monkeypatch,
+        recorder,
+        _FakeRetriever(),
+        queries=["知识库 pure 直答"],
+        hitl_overrides={
+            "shadow": False,
+            "zones": {
+                "enabled": True,
+                "pure_kb_min": 0.95,
+                "gray_min": 0.80,
+                "ladder": {
+                    "enabled": True,
+                    "widen_top_k_mult": 2,
+                    "widen_rerank_cap": 20,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr("app.agent.nodes.kb_gate.rerank_via_gateway", _PureRerank())
+    await _run_phase1(scheduler, migrated_db)
+
+    # 图一次跑完不中断（不落 awaiting——pure 直答单阶段）
+    assert _turn_status(migrated_db) == "completed"
+    # 审计行 pure_kb（system 静默选 KB 的事后追查依据；verdict=has_hit）
+    approval = _approval(migrated_db)
+    assert approval is not None
+    assert approval["status"] == "pure_kb" and approval["verdict"] == "has_hit"
+    audit_payload = approval["gate_payload"]
+    assert audit_payload["form"] == "audit"
+    assert audit_payload["zones"]["enabled"] is True
+    assert audit_payload["zones"]["zone"] == "pure"
+    # 候选注入 merge_dedupe（门内 TopK 并集——复用 kb_only 下游消费面）
+    assert [c["chunk_id"] for c in recorder.merged_candidates] == ["x"]
+    # REST §2.5 不投影 approval 键（zone-OQ-07，前端零改动）
+    async with get_session_factory()() as session:
+        detail = await get_turn_detail(session, str(_TURN_ID), user_id=_USER_ID)
+    assert detail.approval is None
+    # search 帧对闭合（running 由门节点发、done 由 TurnRunner 流收尾）
+    events = _events(migrated_db)
+    search_stages = [
+        p for t, p in events if t == "stage" and p.get("stage_key") == "search"
+    ]
+    assert any(p.get("status") == "running" for p in search_stages)
+    assert any(p.get("status") == "done" for p in search_stages)
+    # P1-5 帧序（api.md §7.4 v1.60）：判定帧 rewrite done(hitl) 先于 search running
+    rewrite_done_idx = [
+        i
+        for i, (t, p) in enumerate(events)
+        if t == "stage" and p.get("stage_key") == "rewrite" and p.get("status") == "done"
+    ]
+    search_running_idx = [
+        i
+        for i, (t, p) in enumerate(events)
+        if t == "stage"
+        and p.get("stage_key") == "search"
+        and p.get("status") == "running"
+    ]
+    assert rewrite_done_idx and search_running_idx
+    assert max(rewrite_done_idx) < min(search_running_idx)
+
+
+class _GrayRerank:
+    """REQ-073：rerank top1 落在灰带（[gray_min, pure_kb_min)）——驱动弹窗轮。"""
+
+    async def __call__(
+        self, query: str, documents: list[str], *, model_alias: str, timeout_s: float
+    ) -> list[float | None]:
+        return [0.85] * len(documents)
+
+
+async def test_await_gate_payload_carries_zones_snapshot(
+    monkeypatch: pytest.MonkeyPatch, migrated_db: Any
+) -> None:
+    """P1-4（评审 P1-3）：enforce 弹窗轮（await/pending）恢复载荷带可选 `zones` 快照
+    ——enforce 期标定可在全态审批行上读到分区，不再断档；`schema_version=1` 不变。"""
+    _seed(migrated_db)
+    recorder = _Recorder()
+    scheduler = _make_scheduler(
+        monkeypatch,
+        recorder,
+        _FakeRetriever(),
+        queries=["知识库 灰带轮"],
+        hitl_overrides={
+            "shadow": False,
+            "zones": {
+                "enabled": True,
+                "pure_kb_min": 0.95,
+                "gray_min": 0.80,
+                "ladder": {
+                    "enabled": False,  # 灰带 + 阶梯关 → 直接弹窗
+                    "widen_top_k_mult": 2,
+                    "widen_rerank_cap": 20,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr("app.agent.nodes.kb_gate.rerank_via_gateway", _GrayRerank())
+    await _run_phase1(scheduler, migrated_db)
+
+    assert _turn_status(migrated_db) == "awaiting_approval"
+    approval = _approval(migrated_db)
+    assert approval is not None and approval["status"] == "pending"
+    payload = approval["gate_payload"]
+    assert payload["schema_version"] == 1  # 恢复形态 schema_version 不变
+    assert payload["zones"]["enabled"] is True
+    assert payload["zones"]["zone"] == "gray"
+    assert payload["zones"]["ladder"] == {"step1": "off", "step2": "off"}
+
+
+
 async def test_usage_restored_across_phases(
     two_phase_env: dict[str, Any],
 ) -> None:
