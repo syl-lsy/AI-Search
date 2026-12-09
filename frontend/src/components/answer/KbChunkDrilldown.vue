@@ -15,6 +15,12 @@
  *    UI 不进 LLM）
  *    → meta-mono 行（chunk_id/document_id
  *    恒在；node_id/node_token 可选键缺则不渲染）。
+ * 图片 chunk 展示块（v1.54 KB 图片管线批 4，REQ-072/A58——api.md §4.6 image? 块）：响应含
+ * image 时正文上方展示——src 经 kbImageUrl 构造（api/kb.ts 唯一出口）拼 API_BASE_URL
+ * （ImageCardRow kbSrc 同源惯例——评审 P2-7 归位：裸相对路径在 VITE_API_BASE_URL 配置且
+ * 无 /api 代理的生产构建下恒 404）、width/height 属性 + 固定宽高比占位容器防 CLS、懒加载、
+ * 失败占位 answer.kbImageUnavailable（不报错红/不 toast）、caption content 照常渲染于下方、
+ * 零下载钮；无 image 块零变更。
  * 「打开飞书原文」外链（v1.34）：node_token 存在 且 isHttpUrl 守卫通过才渲染（feishuJumpUrl），
  * href = https://www.feishu.cn/wiki/{node_token}、target=_blank + rel="noopener noreferrer"。
  * 404001 降级（unavailable prop）：占位卡 answer.kbChunkUnavailable——不报错红、不 toast、
@@ -25,8 +31,10 @@ import { useI18n } from 'vue-i18n'
 
 import ThreadModal from '@/components/threads/ThreadModal.vue'
 import UiIcon from '@/components/icons/UiIcon.vue'
+import { API_BASE_URL } from '@/api/client'
+import { kbImageUrl } from '@/api/kb'
 import { feishuJumpUrl } from '@/utils/kbDisplay'
-import type { KbChunkDetail, KbDocument } from '@/types/api'
+import type { KbChunkDetail, KbDocument, KbImageRef } from '@/types/api'
 
 const props = defineProps<{
   open: boolean
@@ -54,6 +62,35 @@ const catalogSegments = computed<string[]>(() => {
 
 /** 飞书外链（node_token 存在 + isHttpUrl 守卫；缺省 → null 整钮不渲染） */
 const feishuUrl = computed<string | null>(() => feishuJumpUrl(props.chunk?.node_token))
+
+/* ---------- 图片 chunk 展示块（v1.54，REQ-072/A58——api.md §4.6 image? 块消费面）----------
+ * 正文上方展示；src = API_BASE_URL + kbImageUrl(image_id)（api/kb.ts 唯一出口构造，拼前缀
+ * 惯例与 ImageCardRow kbSrc 同源——P2-7 归位）；width/height 用作属性 + 固定宽高比占位容器
+ * （防 CLS；尺寸异常回落固定比例）；懒加载（loading=lazy + decoding=async）；加载失败 →
+ * 占位块「图片不可用」不报错红、不 toast；caption content 照常渲染于下方；仅展示净化件、
+ * 零下载钮（§3 同口径）。失败态随 chunk 更新复位（换轮重开不复用上一轮失败态）。 */
+const imageFailed = ref(false)
+
+/** 图 src：kbImageUrl 同源相对路径 + API_BASE_URL 前缀（ImageCardRow kbSrc 同源——缺省空串时即相对路径本身） */
+function imageSrc(image: KbImageRef): string {
+  return `${API_BASE_URL}${kbImageUrl(image.image_id)}`
+}
+
+watch(
+  () => props.chunk?.chunk_id,
+  () => {
+    imageFailed.value = false
+  },
+)
+
+/** 固定宽高比占位（width/height 齐备且 >0 → 按值计算；否则回落 16/10 固定比例） */
+function imageFrameStyle(image: KbImageRef): Record<string, string> {
+  const ratio =
+    Number.isFinite(image.width) && Number.isFinite(image.height) && image.width > 0 && image.height > 0
+      ? `${image.width} / ${image.height}`
+      : '16 / 10'
+  return { aspectRatio: ratio }
+}
 
 /** 焦点返还（open/close 双相位；组件卸载兜底归还——SnapshotModal 先例） */
 watch(
@@ -128,6 +165,29 @@ onUnmounted(() => {
           <span class="kb-sec-label">{{ $t('answer.kbChunkLocate') }}：</span>
           <span v-if="chunk.page !== null" class="loc-pill">{{ $t('answer.kbChunkPage', { n: chunk.page }) }}</span>
           <span v-if="chunk.paragraph !== null" class="loc-pill">{{ $t('answer.kbChunkParagraph', { n: chunk.paragraph }) }}</span>
+        </div>
+        <!-- 图片 chunk 展示块（v1.54）：正文上方；仅展示净化件、零下载钮 -->
+        <div v-if="chunk.image" class="kb-image" data-testid="kb-chunk-image">
+          <div v-if="!imageFailed" class="kb-image-frame" :style="imageFrameStyle(chunk.image)">
+            <img
+              :src="imageSrc(chunk.image)"
+              :width="chunk.image.width > 0 ? chunk.image.width : undefined"
+              :height="chunk.image.height > 0 ? chunk.image.height : undefined"
+              alt=""
+              loading="lazy"
+              decoding="async"
+              @error="imageFailed = true"
+            />
+          </div>
+          <div
+            v-else
+            class="kb-image-frame kb-image-failed"
+            data-testid="kb-chunk-image-failed"
+            :style="imageFrameStyle(chunk.image)"
+          >
+            <UiIcon name="i-alert" size="sm" aria-hidden="true" />
+            <span>{{ $t('answer.kbImageUnavailable') }}</span>
+          </div>
         </div>
         <span class="kb-sec-label">{{ $t('answer.kbChunkContentLabel') }}</span>
         <div class="chunk-content" data-testid="kb-chunk-content">{{ chunk.content }}</div>
@@ -263,6 +323,30 @@ onUnmounted(() => {
   border-radius: var(--radius-full);
   border: 1px solid var(--color-border-strong);
   font-size: var(--text-xs);
+}
+/* 图片 chunk 展示块（v1.54）：固定宽高比占位容器（aspect-ratio 内联注入，防 CLS）+
+   失败占位（中性灰非报错红——与 unavailable 卡同语义；tokens 面 §8.6 不自创样式） */
+.kb-image-frame {
+  width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-ghost);
+  overflow: hidden;
+}
+.kb-image-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.kb-image-failed {
+  aspect-ratio: 16 / 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
 }
 /* content 原文：pre-wrap + max-height 200px 内滚（plan §1.3/D6 钉定） */
 .chunk-content {

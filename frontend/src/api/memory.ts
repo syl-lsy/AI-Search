@@ -1,24 +1,28 @@
 /**
- * src/api/memory.ts — 记忆域端点（memory-api.md §4 P0 五端点 + P1 九函数族；
- * frontend-api.md §4 memoryStore 行 v1.52「经 api/memory.ts 唯一出口」+ §8.5 v1.52 ③
- * P1 函数族九函数唯一出口登记（与 store 动作一一同名委托））。经 src/api/client.ts 唯一出口；
- * URL 契约完整路径（§8.4）；类型全部取 types/api.d.ts 镜像（§8.5）。
+ * src/api/memory.ts — 记忆域端点（memory-api.md §4 P0 五端点 + P1 九函数族 + 批次 6 抽取任务族；
+ * frontend-api.md §4 memoryStore 行 v1.52/v1.53「经 api/memory.ts 唯一出口」+ §8.5 v1.52 ③
+ * P1 函数族九函数 / v1.53 jobs 三函数唯一出口登记（与 store 动作一一同名委托））。
+ * 经 src/api/client.ts 唯一出口；URL 契约完整路径（§8.4）；类型全部取 types/api.d.ts 镜像（§8.5）。
  *
  * P0（批次 3）只读五函数：settings GET/PUT + items 列表/单条 + profile 查看。
  * P1（批次 5，M6）：手工添加（§4.5）/编辑（§4.6）/删除（§4.7）/清空（§4.8）/导出（§4.9）/
  * profile 编辑（§4.11）/restore（§4.15）/conflicts 列表（§4.16）/resolve（§4.17）。
- * 抽取任务族（§4.12~4.14，loadJobs）归批次 6 随批——本批不落。
+ * 抽取任务族（批次 6，M6——b3 挂账#7 核销）：列表（§4.12）/详情（§4.13）/手动触发（§4.14）。
  *
  * 错误码面（视图 toast 分支判据）：
  *  - 400001 双语义：PII 直拒（§3.2——message 契约钉死「含敏感信息，未保存」，前端按该钉值
  *    判分支走固定词条 toast、零原文回显）与参数校验（其余 message 直达 toast）；
- *  - 403001：memory_enabled=false（§4.5/§4.11/§4.17）或画像未开启（§4.11 v1.6）；
- *  - 404001：条目不存在/越权（§4.4/4.6/4.7/4.15 单条族）。
+ *  - 403001：memory_enabled=false（§4.5/§4.11/§4.14/§4.17）或画像未开启（§4.11 v1.6）；
+ *  - 404001：条目不存在/越权（§4.4/4.6/4.7/4.13/4.14/4.15 单条族）；
+ *  - 409004：该线程已有进行中的记忆抽取任务（§4.14 手动触发冲突——DB 部分唯一索引兜底）。
  */
 import { apiDelete, apiDownload, apiGet, apiPatch, apiPost, apiPut } from './client'
 import type {
   ClearMemoryRequest,
   CreateMemoryItemRequest,
+  ExtractionJob,
+  ExtractionJobDetail,
+  ExtractionJobsQuery,
   MemoryCategory,
   MemoryClearData,
   MemoryConflictsData,
@@ -33,6 +37,7 @@ import type {
   ResolveConflictData,
   ResolveConflictRequest,
   SaveMemoryProfileRequest,
+  TriggerExtractionData,
   UpdateMemorySettingsRequest,
 } from '@/types/api'
 
@@ -146,4 +151,34 @@ export function loadConflicts(query?: MemoryConflictsQuery): Promise<MemoryConfl
  * memory_enabled=false） */
 export function resolveConflict(memoryId: string, body: ResolveConflictRequest): Promise<ResolveConflictData> {
   return apiPost<ResolveConflictData>(`/api/v1/memory/conflicts/${encodeURIComponent(memoryId)}/resolve`, body)
+}
+
+/* ---------------- 抽取任务族三函数（批次 6，v1.53 ③——与 store 动作一一同名委托） ---------------- */
+
+/** §4.12 响应 data（{total, items[]} 信封内形态——memory-api.md §4.12 示例；MemoryListData 同构） */
+export interface ExtractionJobsData {
+  total: number
+  items: ExtractionJob[]
+}
+
+/** §4.12 GET /api/v1/memory/extraction/jobs —— 抽取任务列表（缺省 limit=50&offset=0；
+ * input_turn_count 只计非无痕轮〔memory-api §4.12 v1.2 注〕） */
+export function loadJobs(query: ExtractionJobsQuery = {}): Promise<ExtractionJobsData> {
+  return apiGet<ExtractionJobsData>('/api/v1/memory/extraction/jobs', {
+    params: { limit: 50, offset: 0, ...query },
+  })
+}
+
+/** §4.13 GET /api/v1/memory/extraction/jobs/{job_id} —— 任务详情（列表项字段 + applied
+ * [{op,key,reason}] + input_turn_ids[]；candidates 原始输出不进 API 面；404001） */
+export function jobDetail(jobId: string): Promise<ExtractionJobDetail> {
+  return apiGet<ExtractionJobDetail>(`/api/v1/memory/extraction/jobs/${encodeURIComponent(jobId)}`)
+}
+
+/** §4.14 POST /api/v1/memory/extraction/jobs —— 手动触发/补偿（201 {job_id, status:"pending"}；
+ * 404001 线程不存在/409004 已有 pending·running 任务/403001 memory_enabled=false；
+ * **不受** implicit_learning_enabled 限制〔用户显式动作优先于自动调度开关〕；
+ * 手动触发同样只消费非无痕轮〔§3.3 门控〕） */
+export function triggerJob(threadId: string): Promise<TriggerExtractionData> {
+  return apiPost<TriggerExtractionData>('/api/v1/memory/extraction/jobs', { thread_id: threadId })
 }

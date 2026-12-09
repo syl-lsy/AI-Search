@@ -982,3 +982,83 @@ async def test_drilldown_source_row_without_chunk_ids_404001() -> None:
     with pytest.raises(kb_service.NotFoundException) as e:
         await service.get_chunk_drilldown(_SRC_ID, user_id=_USER)
     assert ERROR_MAP[type(e.value)][0] == "404001"
+
+
+# ---------------------------------------------------------------------------
+# §4.6 image? 可选块（P1-4——api.md v1.57 五键；归属 + stored 双门）
+# ---------------------------------------------------------------------------
+
+
+def _drilldown_fixtures_with_image(
+    *,
+    image_id: str = "11111111-1111-4111-8111-00000000000a",
+    image_user: str = _USER,
+    image_status: str = "stored",
+    chunk_has_image_id: bool = True,
+) -> dict[tuple[type, str], Any]:
+    """溯源下钻 + 图片块夹具（P1-4：meta.image_id → kb_images 归属 + stored 门）。"""
+    from app.db.models import KbChunk as KbChunkRow
+    from app.db.models.kb_image import KbImage as KbImageRow
+
+    objects = _drilldown_fixtures("fs:blk:img1", doc_type="docx")
+    chunk = objects[(KbChunkRow, _CHUNK_ID)]
+    if chunk_has_image_id:
+        meta = dict(chunk.meta)
+        meta["image_id"] = image_id
+        chunk.meta = meta
+    objects[(KbImageRow, image_id)] = KbImageRow(
+        id=_uuid(image_id),
+        user_id=_uuid(image_user),
+        doc_id=_uuid(_DOC_ID),
+        node_id="fs:blk:img1",
+        parent_node_id="fs:blk:p1",
+        block_id="img1",
+        image_token="tok",
+        object_key=f"kb/{_USER}/{_DOC_ID}/img/img1.png",
+        ext="png",
+        content_type="image/png",
+        width=800,
+        height=600,
+        status=image_status,
+    )
+    return objects
+
+
+async def test_drilldown_image_block_when_stored_and_owned() -> None:
+    """命中：chunk meta.image_id + kb_images 归属且 stored → image 五键块。"""
+    image_id = "11111111-1111-4111-8111-00000000000a"
+    service = _drilldown_service(_drilldown_fixtures_with_image(image_id=image_id))
+    detail = await service.get_chunk_drilldown(_SRC_ID, user_id=_USER)
+    dumped = detail.model_dump(mode="json", exclude_unset=True)
+    assert dumped["image"] == {
+        "image_id": image_id,
+        "url": f"/api/v1/kb/images/{image_id}",
+        "width": 800,
+        "height": 600,
+        "content_type": "image/png",
+    }
+
+
+async def test_drilldown_image_block_omitted_on_cross_user() -> None:
+    """越权：kb_images.user_id != 当前用户 → image 键省略（不置 null 不报错）。"""
+    service = _drilldown_service(
+        _drilldown_fixtures_with_image(image_user="99999999-9999-4999-8999-999999999999")
+    )
+    detail = await service.get_chunk_drilldown(_SRC_ID, user_id=_USER)
+    assert "image" not in detail.model_dump(mode="json", exclude_unset=True)
+
+
+async def test_drilldown_image_block_omitted_when_not_stored() -> None:
+    """非 stored（pending/fetched/failed）→ image 键省略。"""
+    service = _drilldown_service(_drilldown_fixtures_with_image(image_status="failed"))
+    detail = await service.get_chunk_drilldown(_SRC_ID, user_id=_USER)
+    assert "image" not in detail.model_dump(mode="json", exclude_unset=True)
+
+
+async def test_drilldown_image_block_omitted_without_image_id() -> None:
+    """无 meta.image_id → 不查 kb_images、image 键省略（普通文本 chunk 零变化）。"""
+    service = _drilldown_service(
+        _drilldown_fixtures_with_image(chunk_has_image_id=False)
+    )
+    detail = await service.get_chunk_drilldown(_SRC_ID, user_id=_USER)
+    assert "image" not in detail.model_dump(mode="json", exclude_unset=True)

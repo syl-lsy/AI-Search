@@ -40,6 +40,7 @@ stage(write,running) 之间。节点纯函数：rerank 客户端可 mock，零 D
 import asyncio
 import json
 import math
+import re
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -301,6 +302,12 @@ def cap_rerank_candidates(
     return [item for item in fused if id(item) in kept_ids]
 
 
+def _kb_image_answer_enabled(kb_section: Any) -> bool:
+    """`kb.image.answer_enabled` 严格布尔（缺节/缺键/非 true → false=G3 现状）。"""
+    image = kb_section.get("image") if isinstance(kb_section, Mapping) else None
+    return isinstance(image, Mapping) and image.get("answer_enabled") is True
+
+
 def _source_item(candidate: Candidate, ref_no: int) -> dict[str, Any]:
     """候选 → §7.2 sources batch 条目（source_id 占位——TurnRunner 以行 id 回写）。
 
@@ -350,7 +357,14 @@ def _url_allowed(url: str) -> bool:
 def _image_item(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     """images_raw 描述符 → §7.2 images 条目（url 恒在；白名单键缺失或畸形则省略——
     不置 null 不伪造；类型门与 merge_dedupe.image_descriptor_from_candidate 对齐，
-    池条目旁路 descriptor 塑形直进本函数，故同样收口）。"""
+    池条目旁路 descriptor 塑形直进本函数，故同样收口）。
+
+    **KB 分支（批 3，REQ-072）**：`origin="kb"` 条目 `url` 为同源相对路径
+    `/api/v1/kb/images/{uuid}`（服务端模板生成，非外部 URL）；校验走固定形态
+    `_KB_IMAGE_URL_RE` 而非 http/https 协议白名单（web 路径零变更）。
+    """
+    if entry.get("origin") == "kb":
+        return _kb_image_item(entry)
     url = entry.get("url")
     if not isinstance(url, str) or not url or not _url_allowed(url):
         return None
@@ -369,20 +383,81 @@ def _image_item(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     return item
 
 
+#: KB 图片条目 URL 固定形态（同源相对路径；请求中无用户可控路径片段）
+_KB_IMAGE_URL_RE = re.compile(r"^/api/v1/kb/images/[0-9a-fA-F-]{36}$")
+
+
+def _kb_image_item(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """KB 图片条目塑形（api.md v1.58：`origin:"kb"` + `ref_no`；url/width/height/title
+    恒携带、`source_url` 省略不伪造）。形态非法 → None（不发射）。"""
+    url = entry.get("url")
+    ref_no = entry.get("ref_no")
+    if not isinstance(url, str) or _KB_IMAGE_URL_RE.match(url) is None:
+        return None
+    if isinstance(ref_no, bool) or not isinstance(ref_no, int) or ref_no < 1:
+        return None
+    item: dict[str, Any] = {"url": url, "origin": "kb", "ref_no": ref_no}
+    title = entry.get("title")
+    if isinstance(title, str) and title.strip():
+        item["title"] = title
+    for key in ("width", "height"):
+        value = entry.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            item[key] = value
+    return item
+
+
+def _kb_image_descriptor(
+    descriptor: Any, candidate: Mapping[str, Any], ref_no: int
+) -> dict[str, Any] | None:
+    """KB 候选内部描述符 → select_images 条目形态（路径①/② 共用）。
+
+    `url` 由服务端按固定模板生成（image_id 必须是合法 uuid）；`title` 取候选
+    heading_path 尾段；width/height 仅 int 透传（防伪造，不置 null）。
+    """
+    if not isinstance(descriptor, Mapping):
+        return None
+    image_id = descriptor.get("image_id")
+    try:
+        normalized = str(uuid.UUID(str(image_id)))
+    except (ValueError, AttributeError, TypeError):
+        return None
+    entry: dict[str, Any] = {
+        "url": f"/api/v1/kb/images/{normalized}",
+        "origin": "kb",
+        "ref_no": ref_no,
+    }
+    title = candidate.get("title")
+    if isinstance(title, str) and title.strip():
+        entry["title"] = title
+    for key in ("width", "height"):
+        value = descriptor.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            entry[key] = value
+    return entry
+
+
 def select_images(
     fused: list[Candidate],
     images_raw: list[dict[str, Any]] | None,
     *,
     limit: int = IMAGES_MAX_COUNT,
+    include_kb: bool = False,
 ) -> list[dict[str, Any]]:
     """选图（ARCH:413「按相关度取 3（OQ-6）」落地）——沿 fused 序取前 ≤limit 张：
 
     ① 主通道：直接读最终 fused 候选自带的 img_src（source_url=候选页，绑定真实）——
        descriptor 塑形复用 merge_dedupe.image_descriptor_from_candidate（单一事实源）；
+       **KB 图（批 3，include_kb=true）**：同按 fused 序参与主通道竞争——
+       `candidate["image"]`（路径①自身命中）+ `candidate["child_images"]`（路径②
+       父节点命中带出），条目加 `origin:"kb"` + `ref_no`（指向该候选来源卡 [n]）；
     ② 次级池殿后补位：images_raw 余量（topN 截断外候选图 + Tavily query_images 池）按
-       投影序填充；
-    ③ 全程过滤：URL 协议白名单 http/https、URL 去重（首见保留）、payload 只含白名单键
-       （url 恒在，source_url/title/width/height 缺则省略——不置 null 不伪造）。
+       投影序填充（**KB 图优先于 web 次级池**——img-OQ-08 缺省裁决）；
+    ③ 全程过滤：web URL 协议白名单 http/https（KB 走固定同源路径形态）、URL 去重
+       （首见保留）、payload 只含白名单键（不置 null 不伪造）。
+
+    `include_kb=false`（缺省 / `kb.image.answer_enabled=false` 投影）时 KB 描述符
+    整体不进——web 路径逐字节现状（G3）。
     """
     pool = [entry for entry in (images_raw or []) if isinstance(entry, Mapping)]
     taken_urls: set[str] = set()
@@ -397,11 +472,22 @@ def select_images(
         taken_urls.add(item["url"])
         selected.append(item)
 
-    for candidate in fused:  # 主通道：沿最终 fused 序（topN 截断/rerank 重排后）
+    for index, candidate in enumerate(fused):  # 主通道：沿最终 fused 序
         if len(selected) >= limit:
             break
         if not isinstance(candidate, Mapping):
             continue
+        ref_no = index + 1  # 与 emit_sources enumerate(fused, start=1) 同源
+        if include_kb:
+            kb_entry = _kb_image_descriptor(candidate.get("image"), candidate, ref_no)
+            if kb_entry is not None:
+                _consider(kb_entry)
+            children = candidate.get("child_images")
+            if isinstance(children, list):
+                for child in children:
+                    child_entry = _kb_image_descriptor(child, candidate, ref_no)
+                    if child_entry is not None:
+                        _consider(child_entry)
         descriptor = image_descriptor_from_candidate(dict(candidate))
         if descriptor is not None:
             _consider(descriptor)
@@ -570,8 +656,14 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
         total=len(fused),
     )
     # A6：images 事件（可选）紧邻 sources 之后发射——§7.4 快速序列 sources → images(可选)
-    # → stage(write,running)；无图不发（过滤后为空=轮内零 images 事件，合法）
-    images = select_images(fused, state.get("images_raw") or [])
+    # → stage(write,running)；无图不发（过滤后为空=轮内零 images 事件，合法）。
+    # 批 3：`kb.image.answer_enabled=true` 才接收 KB 描述符（路径①/②）；false 时
+    # KB 图整体不进、事件面逐字节现状（G3）。
+    images = select_images(
+        fused,
+        state.get("images_raw") or [],
+        include_kb=_kb_image_answer_enabled(kb_section),
+    )
     # B15 图片收口：images 出侧逐条 url_guard 全判据（url + source_url——此前只查主
     # url 协议白名单）；拒收条目剔除（topN 已选不回补——安全优先），errors url_rejected
     # 留痕；护栏动作不置 degraded（枚举封闭面零触碰）

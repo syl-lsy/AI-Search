@@ -240,6 +240,8 @@ export interface Source {
  * §7.2 images 事件条目 / §2.5 images[] 条目（v1.12：键可省——仅 url 恒在（必填），
  * source_url/title/width/height 上游缺则省略该键（不置 null、不伪造）。
  * 渲染口径：缺键不渲染对应元数据（frontend-api.md v1.13 §3 派发表 images 行）。
+ * v1.54（REQ-072/A58，KB 图片管线，api.md §7.2 v1.57）：增两可选键
+ * origin?/ref_no?——键可省、缺省省略不置 null；origin 缺省（省略）= web 图既有语义零变更。
  */
 export interface TurnImageItem {
   url: string
@@ -247,6 +249,10 @@ export interface TurnImageItem {
   title?: string
   width?: number
   height?: number
+  /** 仅 KB 图携带（字面量 kb）；缺省省略 = web 图（判别分支用 === 'kb' 收窄，禁 as 断言） */
+  origin?: 'kb'
+  /** 仅 origin === 'kb' 携带：指向同轮 sources[] 中该图片所属 KB 来源卡的 [n] 编号（int ≥1） */
+  ref_no?: number
 }
 
 /** §2.5 memory_hits / §7.2 memory 事件 items[] 条目（字段级契约 memory-api.md §5.2） */
@@ -761,6 +767,20 @@ export interface KbDocumentListQuery {
  * ----------------------------------------------------------- */
 
 /**
+ * §4.6 响应可选块 image（v1.54 增，REQ-072/A58——KB 图片管线，api.md §4.6 v1.57）：
+ * 仅该 chunk 的 meta.image_id 存在时携带（图片 caption chunk），缺则省略不置 null。
+ * url 为同源相对路径 `/api/v1/kb/images/{image_id}`（经 api/kb.ts kbImageUrl 构造消费）；
+ * content_type 六值白名单（image/png · image/jpeg · image/webp · image/gif · image/bmp · image/tiff）。
+ */
+export interface KbImageRef {
+  image_id: Uuid
+  url: string
+  width: number
+  height: number
+  content_type: string
+}
+
+/**
  * §4.6 响应 data（chunk 原文与位置物化字段；溯源内容仅进 UI 不进 LLM、前端渲染过 DOMPurify——
  * frontend-api.md §5 v1.33/v1.34 KbChunkDrilldown）。
  */
@@ -779,6 +799,8 @@ export interface KbChunkDetail {
   node_token?: string
   /** 统一寻址可选键（仅飞书源，缺则省略，api.md §4.6 v1.31）——载荷形态 fs:node:{node_token} / fs:blk:{block_id}，对齐 data-model.md §1.8 meta.node_id */
   node_id?: string
+  /** 图片 chunk 的图片引用（v1.54 增，REQ-072/A58——api.md §4.6 v1.57；仅 meta.image_id 存在时携带，缺则省略不置 null） */
+  image?: KbImageRef
 }
 
 /* -------------------------------------------------------------
@@ -987,6 +1009,19 @@ export type ExtractionTriggerType = 'thread_idle' | 'new_thread' | 'manual' | 's
 /** memory-data-model.md §2（job status 枚举；skipped=无新内容，增量输入全为无痕轮时亦 skipped） */
 export type ExtractionJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped'
 
+/**
+ * §4.12 usage 投影（memory-api.md §4.12 usage 键面两键；后端 app/schemas/memory.py
+ * MemoryJobUsage 逐键镜像——total_tokens/cost_usd **均可空**：cost_usd 沿 M2 先例
+ * USD 换算通道不可得恒 null、tokens 累计自 LiteLLM 响应 usage 为真值（FE-2 镜像
+ * 修正，2026-12-09 评审清偿）。**勿与 §7.2 done.usage 的 TokenUsage 合并**——后者为
+ * 四键恒填形态，此处两键可空且缺键投影 null，出现性契约不同（cancel_reason 2.5/SSE
+ * 双定义分立先例同款）。
+ */
+export interface ExtractionJobUsage {
+  total_tokens: number | null
+  cost_usd: number | null
+}
+
 /** §4.12/4.13 抽取任务条目 */
 export interface ExtractionJob {
   job_id: Uuid
@@ -997,7 +1032,7 @@ export interface ExtractionJob {
   input_turn_count: number
   applied_count: number
   fail_reason: string | null
-  usage: TokenUsage | null
+  usage: ExtractionJobUsage | null
   started_at: IsoTimestamp | null
   finished_at: IsoTimestamp | null
   created_at: IsoTimestamp

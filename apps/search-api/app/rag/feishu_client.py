@@ -712,8 +712,41 @@ class FeishuClient:
 
         return await self._sync(_once)
 
+    async def get_tmp_download_url(self, file_token: str) -> str:
+        """drive v1 `medias/batch_get_tmp_download_url` → 单素材临时下载 URL。
 
-# ── 默认客户端（进程内单例 = tenant token 缓存载体；凭据只从 settings 单例读）──
+        **KB 图片管线批 2（REQ-072/A58）唯一素材获取通道**：后端持自有 tenant token
+        换取 24h 单文件临时 URL 交给沙箱，沙箱直连飞书流域名下载——tenant token
+        零入沙箱（A3 临时 URL 直连形态，批 0 探针 P0-3 实证：单 URL 单文件、免鉴权头、
+        host=`internal-api-drive-stream.feishu.cn`）。
+
+        纪律：返回的 URL 本身是 bearer（24h、单素材作用域）——调用方按票据同级对待
+        （零日志、零落库明文）；本方法异常消息经 `_redact`，**零 URL 片段回显**。
+        只支持云文档素材 token（docx image block 等），云空间文件走 `download_file`。
+        """
+
+        def _once() -> str:
+            from lark_oapi.api.drive.v1.model import BatchGetTmpDownloadUrlMediaRequest
+
+            request = (
+                BatchGetTmpDownloadUrlMediaRequest.builder()
+                .file_tokens([file_token])
+                .build()
+            )
+            resp = self._call_with_backoff(
+                lambda: self._sdk.drive.v1.media.batch_get_tmp_download_url(request)
+            )
+            data = getattr(resp, "data", None)
+            urls = getattr(data, "tmp_download_urls", None) or []
+            for entry in urls:
+                token = getattr(entry, "file_token", None)
+                url = getattr(entry, "tmp_download_url", None)
+                if url and (token in (None, "", file_token)):
+                    return str(url)
+            # 空列表/无语义匹配 = 换取失败（不拼 token 原文，防 message 携带敏感标识）
+            raise FeishuClientError("临时下载链接换取失败（响应无可用 URL）")
+
+        return await self._sync(_once)
 
 _default_client: FeishuClient | None = None
 

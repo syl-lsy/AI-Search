@@ -19,6 +19,7 @@ import importlib
 import io
 import re
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from app.core.config import minio_settings
@@ -198,3 +199,180 @@ async def put_kb_object(
     except Exception as exc:
         raise IrStorageError(f"kb 对象写入失败：{type(exc).__name__}（key={object_key}）") from exc
     return object_key
+
+
+# ---------------------------------------------------------------------------
+# KB 图片管线批 2：流式读写通道（REQ-072/A58——中继上传边收边 put_object、
+# 图片代理端点边读边回浏览器；**全程零整图入内存、零落盘、零解码**）
+# ---------------------------------------------------------------------------
+
+#: 流式分块大小（中继上传与代理回读共用——64KiB 量级）
+STREAM_CHUNK_SIZE: int = 64 * 1024
+
+
+def _ensure_bucket(client: Any) -> None:
+    """建桶（缺失时；并发首写同桶竞态兜底——`_ensure_bucket_and_put_bytes` 同口径）。"""
+    bucket = minio_settings.bucket_kb
+    if not client.bucket_exists(bucket):
+        try:
+            client.make_bucket(bucket)
+        except Exception as exc:
+            if not _is_bucket_already_exists(exc):
+                raise
+
+
+class _QueueReader:
+    """同步 file-like 桥（minio-py 的 `put_object` 是阻塞 SDK，需要 `read()`）。
+
+    异步侧 `put(chunk)` 把块写入无界队列；SDK 线程 `read(n)` 阻塞取块累积到 n
+    字节返回（取尽后返回剩余部分；流关闭后返回 b""）。队列无界 = 生产侧不阻塞，
+    消费者异常（upload 提前失败）时由调用方 `cancel` 生产任务收口。
+    """
+
+    def __init__(self) -> None:
+        import queue
+
+        self._queue: Any = queue.Queue()
+        self._buffer = b""
+        self._eof = False
+
+    def put(self, chunk: bytes) -> None:
+        self._queue.put(chunk)
+
+    def close(self) -> None:
+        self._queue.put(None)
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = STREAM_CHUNK_SIZE
+        while len(self._buffer) < size and not self._eof:
+            chunk = self._queue.get()
+            if chunk is None:
+                self._eof = True
+                break
+            self._buffer += chunk
+        out, self._buffer = self._buffer[:size], self._buffer[size:]
+        return out
+
+
+async def put_kb_object_stream(
+    object_key: str,
+    chunks: AsyncIterator[bytes],
+    *,
+    length: int,
+    content_type: str = "application/octet-stream",
+    client: Any | None = None,
+) -> tuple[int, str]:
+    """kb 桶流式写入（已知长度）：边收边 `put_object`，返回 `(字节数, sha256 hex)`。
+
+    - **零落盘零解码**：块从异步迭代器直接进 SDK 的 file-like 桥；
+    - 键卫生同 `put_kb_object`（前两段 UUID，先于任何 IO）；
+    - 生产/消费双失败收口：任一侧异常 → IrStorageError（原异常链入，含 key 与
+      类名——**零字节内容回显**）；调用方据返回值对账 length（不一致=失败）。
+    """
+    import hashlib
+
+    m = _KB_KEY_PREFIX_RE.match(object_key)
+    if m is None:
+        raise ValueError(f"kb 桶键须为 kb/{{user_id}}/{{doc_id}}/<尾段> 形态：{object_key!r}")
+    _validate_ids(m.group(1), m.group(2))
+    if length <= 0:
+        raise ValueError("流式写入长度须为正数")
+
+    minio_client = client if client is not None else get_kb_minio_client()
+    reader = _QueueReader()
+    bucket = minio_settings.bucket_kb
+    digest = hashlib.sha256()
+    total = 0
+
+    async def _produce() -> None:
+        nonlocal total
+        try:
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                total += len(chunk)
+                digest.update(chunk)
+                reader.put(chunk)
+        finally:
+            reader.close()
+
+    def _upload() -> None:
+        _ensure_bucket(minio_client)
+        minio_client.put_object(
+            bucket,
+            object_key,
+            reader,
+            length=length,
+            content_type=content_type,
+        )
+
+    producer = asyncio.create_task(_produce())
+    try:
+        await asyncio.to_thread(_upload)
+        await producer
+    except Exception as exc:
+        producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
+        raise IrStorageError(
+            f"kb 流式写入失败：{type(exc).__name__}（key={object_key}）"
+        ) from exc
+    return total, digest.hexdigest()
+
+
+async def remove_kb_object(object_key: str, *, client: Any | None = None) -> None:
+    """删除 kb 桶对象（best-effort 收尾用；长度对账失败时清已落对象）。
+
+    键卫生同写入面；删除失败只抛 IrStorageError（调用方按 best-effort 吞）。
+    """
+    m = _KB_KEY_PREFIX_RE.match(object_key)
+    if m is None:
+        raise ValueError(f"kb 桶键须为 kb/{{user_id}}/{{doc_id}}/<尾段> 形态：{object_key!r}")
+    _validate_ids(m.group(1), m.group(2))
+    minio_client = client if client is not None else get_kb_minio_client()
+    try:
+        await asyncio.to_thread(
+            minio_client.remove_object, minio_settings.bucket_kb, object_key
+        )
+    except Exception as exc:
+        raise IrStorageError(f"kb 对象删除失败：{type(exc).__name__}（key={object_key}）") from exc
+
+
+async def open_kb_object_stream(object_key: str, *, client: Any | None = None) -> Any:
+    """打开 kb 桶对象读流（同步 SDK 响应对象；调用方用 `iter_kb_object_stream`
+    分块读、`close_kb_object_stream` 释放连接）。
+
+    读取失败 → IrStorageError（原异常链入）；键卫生同写入面。
+    """
+    m = _KB_KEY_PREFIX_RE.match(object_key)
+    if m is None:
+        raise ValueError(f"kb 桶键须为 kb/{{user_id}}/{{doc_id}}/<尾段> 形态：{object_key!r}")
+    _validate_ids(m.group(1), m.group(2))
+    minio_client = client if client is not None else get_kb_minio_client()
+    try:
+        return await asyncio.to_thread(
+            minio_client.get_object, minio_settings.bucket_kb, object_key
+        )
+    except Exception as exc:
+        raise IrStorageError(f"kb 对象读取失败：{type(exc).__name__}（key={object_key}）") from exc
+
+
+async def iter_kb_object_stream(
+    response: Any, *, chunk_size: int = STREAM_CHUNK_SIZE
+) -> AsyncIterator[bytes]:
+    """把同步读流分块转异步迭代（每块 `asyncio.to_thread(response.read, n)`）。"""
+    while True:
+        chunk = await asyncio.to_thread(response.read, chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
+def close_kb_object_stream(response: Any) -> None:
+    """释放读流连接（close + release_conn；缺失方法静默——SDK 版本差异面）。"""
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
+    release = getattr(response, "release_conn", None)
+    if callable(release):
+        release()

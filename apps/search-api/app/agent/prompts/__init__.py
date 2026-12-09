@@ -50,6 +50,11 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     # 占位符集 {query_lang} 唯一；内容与 defaults.py PROMPTS_CONFIG 种子逐字节一致）
     "common.vision_extract": "common/vision_extract.txt",
     "fast.followups": "fast/followups.txt",
+    # REQ-072（v1.63 §1，KB 图片管线批 3）：图片 caption 生成（VLM 兼分类；
+    # 消费方=rag/image_text.py KbImageCaptionStage）。占位符集按契约锁死：
+    # {image_classes, query_lang, caption_max_chars}；类别定义句经 image_classes
+    # 变量注入（四值 + 「不确定归截图」兜底）。
+    "kb.image_caption": "kb/image_caption.txt",
     # deep 五键（M2 批次 1 四键骨架终稿 + 批次 4 degraded_writer 增量；占位符集按契约
     # 锁死，文案随批次 2~4 节点打磨）
     "deep.planner": "deep/planner.txt",
@@ -57,6 +62,14 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     "deep.reflect": "deep/reflect.txt",
     "deep.report_writer": "deep/report_writer.txt",
     "deep.degraded_writer": "deep/degraded_writer.txt",
+    # M6 批次 6（MB4，nacos-config §1 v1.34 三键）：后台抽取管道提示词
+    # （extraction_service worker 消费；占位符集按契约锁死：
+    # memory.extract = {conversation_block} / memory.consolidate =
+    # {candidates_block, similar_block} / memory.profile_update =
+    # {profile_max_tokens, profile_block, facts_block}）
+    "memory.extract": "memory/extract.txt",
+    "memory.consolidate": "memory/consolidate.txt",
+    "memory.profile_update": "memory/profile_update.txt",
 }
 
 _BUILTIN_DIR = Path(__file__).resolve().parent

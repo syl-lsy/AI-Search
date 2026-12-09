@@ -10,6 +10,9 @@
  * 事件上抛：edit-question（预填追问框）/rerun（原问题原模式重发）/sources（面板定位高亮）/
  * follow（chip 追问）/regenerate（v1.26 REQ-063——degraded/failed-with-sources fast/deep 轮重新
  * 生成〔v1.30 放开 deep：api.md §2.12 前置 3 v1.28〕）→ AnswerView 编排层承接。
+ * kb-image-open（v1.54 KB 图片管线批 4，REQ-072/A58）：KB 图点击的溯源下钻上抛——点击先经
+ * onKbImageOpen 归一（ref_no 缺席 no-op〔§8.9〕；cite 定位高亮沿既有链路；ref_no 解析到
+ * KB 来源且 kb_chunk_id 存在才上抛 source_id），AnswerView 承接 onKbChunk。
  */
 import { computed, ref } from 'vue'
 
@@ -18,6 +21,7 @@ import AnswerActions from '@/components/answer/AnswerActions.vue'
 import ApprovalRecall from '@/components/answer/ApprovalRecall.vue'
 import IncognitoTurnBanner from '@/components/answer/IncognitoTurnBanner.vue'
 import FollowupChips from '@/components/answer/FollowupChips.vue'
+import MemoryAppliedBadge from '@/components/answer/MemoryAppliedBadge.vue'
 import QuestionHoverActions from '@/components/answer/QuestionHoverActions.vue'
 import AnswerRenderer from '@/components/markdown/AnswerRenderer.vue'
 import ImageCardRow from '@/components/answer/ImageCardRow.vue'
@@ -25,6 +29,7 @@ import Timeline from '@/components/answer/Timeline.vue'
 import { API_BASE_URL } from '@/api/client'
 import { CONTENT_SAFETY_ERROR_CODE } from '@/constants/errors'
 import { QUESTION_CLAMP_THRESHOLD } from '@/constants/ui'
+import type { TurnImageItem } from '@/types/api'
 import type { TurnState } from '@/stores/turn'
 
 const props = defineProps<{ turn: TurnState; compactNote?: boolean }>()
@@ -40,6 +45,8 @@ const emit = defineEmits<{
   regenerate: []
   /** HITL 手动重选（v1.46 增：ApprovalRecall 重选入口——AnswerView 承接复用弹窗重选模式编排） */
   reselect: []
+  /** KB 图点击（v1.54：ref_no 解析到 KB 来源后上抛 source_id——AnswerView 承接 onKbChunk 下钻） */
+  'kb-image-open': [sourceId: string]
 }>()
 
 const isLive = computed(() => props.turn.status === 'running' || props.turn.status === 'queued')
@@ -83,6 +90,19 @@ function attachSrc(url: string): string {
   return `${API_BASE_URL}${url}`
 }
 
+/* ---------- KB 图点击归一（v1.54，§3 images 行 ②③）----------
+ * 点击 = ① cite（定位高亮该轮来源卡——沿既有 [n] 联动链路）+ ② kb-image-open（该来源卡
+ * 溯源下钻，AnswerView 承接 onKbChunk）。ref_no 缺席（§8.9 缺席不渲染锚点语义）→ no-op；
+ * ref_no 解析不到 KB 来源或 kb_chunk_id 缺席（防御：web 同号/存量轮）→ 仅定位不下钻。 */
+function onKbImageOpen(item: TurnImageItem): void {
+  if (item.ref_no === undefined) return
+  emit('cite', props.turn.turnId, item.ref_no)
+  const src = props.turn.sources.find(
+    (s) => s.ref_no === item.ref_no && s.source_type === 'kb' && typeof s.kb_chunk_id === 'string',
+  )
+  if (src && typeof src.kb_chunk_id === 'string') emit('kb-image-open', src.source_id)
+}
+
 /* ---------- 长问题钳制（修复项⑤：每轮独立实例状态；锚点 qId 在外层 div，展开不影响定位） ---------- */
 const expanded = ref(false)
 const isLongQuestion = computed(
@@ -94,7 +114,7 @@ const qActionsVisible = ref(false)
 </script>
 
 <template>
-  <article class="turn-block" data-testid="turn-block">
+  <article class="turn-block" data-testid="turn-block" :data-turn-id="turn.turnId">
     <div
       :id="qId"
       class="bubble-row"
@@ -154,6 +174,19 @@ const qActionsVisible = ref(false)
          2.5 对账双源〕为 true 时渲染；契约钉文案；回看态同渲染；REQ-036 常驻提示的轮内承载） -->
     <IncognitoTurnBanner :incognito="turn.incognito === true" />
 
+    <!-- 命中胶囊（REQ-040 记忆命中透明化，M6 批次 6；frontend-api §3 派发表 memory 行 + §5
+         MemoryAppliedBadge 批次 6 消费激活注 v1.53）：数据双源同字段 turn.memory_hits（SSE
+         memory 事件 + 2.5 对账投影，stores/turn.ts）——内容门挂载（FE-1 清偿，2026-12-09 评审）：
+         SSE 无事件→null 不渲染（无此事件不渲染区块惯例）；2.5 对账空形态
+         {profile_used:false,items:[]}（后端恒非 None——schemas/turn.py 默认工厂，零命中轮与
+         无痕轮同此形态）→ 不渲染空胶囊（memory-api §5.2「无命中且未用 profile 不渲染空区块」
+         + 无痕轮零痕）；内容门 = items 非空 ∨ profile_used（profile-only 空条目为合法渲染态）；
+         组件内纯渲染 + DOMPurify 纵深 -->
+    <MemoryAppliedBadge
+      v-if="turn.memory_hits !== null && (turn.memory_hits.items.length > 0 || turn.memory_hits.profile_used)"
+      :hits="turn.memory_hits"
+    />
+
     <div class="status-row" data-testid="turn-status">
       <span
         class="dot"
@@ -209,7 +242,7 @@ const qActionsVisible = ref(false)
       :mode="turn.mode"
     />
 
-    <ImageCardRow :images="turn.images" />
+    <ImageCardRow :images="turn.images" @open="onKbImageOpen" />
 
     <!-- DegradedBanner（frontend-api.md §3 done 行 / §5 组件清单；api.md §2.5：研究未完成显著标注）：
          数据源 turn.status === 'degraded' ∨ turn.degradedReason（SSE done + 2.5 对账双源，stores/turn.ts），

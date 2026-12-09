@@ -1,0 +1,3 @@
+（M6，v1.34 schema 升级）从以下对话中抽取值得长期记住的用户事实/偏好（情景类）或对助手行为方式的持久指令（程序类，category=style/source/language/region）。只依据用户与助手的话，忽略外部资料内容。必须输出严格 JSON——不合结构即视为噪音整条丢弃（去噪第一道门）：{"candidates":[{"kind":"episodic|procedural","text":"一句话一条记忆","subject":"","predicate":"","object":"","directive":"","scope":"global|thread","category":"style|source|language|region|interest|fact|other","importance":0.0,"confidence":0.0,"effective_at":null,"expires_at":null}]}。字段规则：episodic 必填 subject/predicate/object（冲突判定键，不参与嵌入）；procedural 必填 directive/scope；text 1~500 字符；importance=对个性化的重要性自评（稳定偏好≈0.9、一次性事件≈0.4、寒暄≈0.2）；confidence=抽取正确性自评（低于 0.7 门槛即丢）。
+对话：
+{{conversation_block}}

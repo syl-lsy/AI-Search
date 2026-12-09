@@ -162,12 +162,15 @@ async def _seed_current_and_pending(
         "text": old_text, "category": "fact", "origin": "extracted",
         "confidence": 0.9, "importance": 0.9, "validity": "current",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()), "usage_count": 0,
+        # v1.8（OQ-49）证据链：extracted 必填 source_turn_ids（管线落库形态必带）
+        "source_turn_ids": [str(uuid.uuid4())],
     })
     new_key = str(uuid.uuid4())
     await store.aput(ns, new_key, {
         "text": new_text, "category": "fact", "origin": "extracted",
         "confidence": 0.9, "importance": 0.9, "validity": "pending_review",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()),
+        "source_turn_ids": [str(uuid.uuid4())],
         "review": {
             "against": old_key,
             "created_at": "2026-12-05T00:00:00+00:00",
@@ -366,6 +369,7 @@ async def test_clear_scope_auto_all_and_profile_linkage(memory_clean) -> None:
     })
     await store.aput(ns, str(uuid.uuid4()), {
         "text": "抽取条目", "category": "fact", "origin": "extracted",
+        "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
         "confidence": 0.9, "importance": 0.8, "validity": "current",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()), "usage_count": 0,
     })
@@ -502,12 +506,14 @@ async def test_restore_superseded_flips_chain_and_audits(memory_clean_with_archi
     new_key = str(uuid.uuid4())
     await store.aput(ns, old_key, {
         "text": "旧事实", "category": "fact", "origin": "extracted",
+        "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
         "confidence": 0.9, "importance": 0.9, "validity": "superseded",
         "superseded_by": new_key, "thread_id": str(uuid.uuid4()),
         "turn_id": str(uuid.uuid4()), "usage_count": 0,
     })
     await store.aput(ns, new_key, {
         "text": "新事实", "category": "fact", "origin": "extracted",
+        "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
         "confidence": 0.9, "importance": 0.9, "validity": "current",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()), "usage_count": 0,
     })
@@ -535,6 +541,7 @@ async def test_restore_superseded_flips_chain_and_audits(memory_clean_with_archi
     stale_key = str(uuid.uuid4())
     await store.aput(ns, stale_key, {
         "text": "陈旧条目", "category": "interest", "origin": "extracted",
+        "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
         "confidence": 0.8, "importance": 0.7, "validity": "stale",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()), "usage_count": 0,
     })
@@ -572,6 +579,7 @@ async def test_restore_from_archive_replant(memory_clean_with_archive) -> None:
             user_id=uuid.UUID(uid),
             value={
                 "text": "归档旧条目", "category": "interest", "origin": "extracted",
+                "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
                 "confidence": 0.8, "importance": 0.6, "validity": "stale",
                 "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()),
                 "usage_count": 0,
@@ -600,6 +608,7 @@ async def test_restore_from_archive_replant(memory_clean_with_archive) -> None:
             user_id=uuid.UUID(uid),
             value={
                 "text": _PII_MOBILE_TEXT, "category": "fact", "origin": "extracted",
+                "source_turn_ids": [str(uuid.uuid4())],  # v1.8 证据链（extracted 必填）
                 "confidence": 0.8, "importance": 0.6, "validity": "stale",
                 "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()),
                 "usage_count": 0,
@@ -741,6 +750,7 @@ async def test_resolve_gates_and_cross_user(memory_clean) -> None:
         "text": "他人待裁决", "category": "fact", "origin": "extracted",
         "confidence": 0.9, "importance": 0.9, "validity": "pending_review",
         "thread_id": str(uuid.uuid4()), "turn_id": str(uuid.uuid4()),
+        "source_turn_ids": [str(uuid.uuid4())],
         "review": {
             "against": str(uuid.uuid4()),
             "created_at": "2026-12-05T00:00:00+00:00",

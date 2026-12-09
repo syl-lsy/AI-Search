@@ -13,7 +13,7 @@
 - §2.3 GET /threads/{id}：骨架字段集与 turns[]（has_report/degraded 推导）；
 - §2.4 POST /threads/{id}/turns：请求体同 §2.1、404001/409001；
 - §2.5 GET /turns/{id}：全字段集 + sources[]/stages[] 形状、进行中可读、分期口径
-  （incognito=false / followups=null / images=[]；memory_hits 无此字段——M5 前契约口径）；
+  （incognito=false / followups=null / images=[]；memory_hits=空命中形态——M6 批次 6 起）；
 - §2.7 POST /turns/{id}/cancel：data={turn_id,status:"canceling"}、409002 终态；
 - §7.4 主干序列对账（turn_events 落库与 GET /turns 一致，token/thinking 不落库）。
 
@@ -83,7 +83,7 @@ _TURN_SKELETON_KEYS = {
     "created_at",
 }
 # §2.5 全字段（含 v1.2 incognito / v1.4 cancel_reason / v1.7 followups /
-# v1.16 feedback_helpful；无 memory_hits）
+# v1.16 feedback_helpful / v1.1 memory_hits〔M6 批次 6 REQ-040 起返回〕）
 _TURN_DETAIL_KEYS = {
     "turn_id",
     "thread_id",
@@ -109,6 +109,7 @@ _TURN_DETAIL_KEYS = {
     "cancel_reason",
     "created_at",
     "finished_at",
+    "memory_hits",  # §2.5 v1.1（M6 批次 6）：空命中形态恒在场
 }
 _SOURCE_KEYS = {
     "source_id",
@@ -297,10 +298,10 @@ async def test_post_threads_success_and_turn_events_reconciliation(
     assert isinstance(detail["duration_ms"], int) and detail["duration_ms"] >= 0
     assert detail["export_available"] is False  # fast 轮恒 false
     # 分期口径（用户裁决 2026-11-08）：incognito=false（M5）/ followups=null（0009-B7）；
-    # memory_hits 无此字段（api.md §2.5「M5 及之前无此字段」，评审 P2 勘误移除）
+    # memory_hits（§2.5 v1.1，M6 批次 6 REQ-040 起返回）：存量轮 '{}' 归一空命中形态
     assert detail["incognito"] is False
     assert detail["followups"] is None
-    assert "memory_hits" not in detail
+    assert detail["memory_hits"] == {"profile_used": False, "items": []}
     assert detail["cancel_reason"] is None
     created_at = _assert_utc_iso(detail["created_at"])
     finished_at = _assert_utc_iso(detail["finished_at"])

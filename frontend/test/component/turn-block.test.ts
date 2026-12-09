@@ -368,3 +368,64 @@ describe('TurnBlock：审批回看折叠条接线（B22 v1.40 批次 3 第三段
     nonGate.unmount()
   })
 })
+
+describe('TurnBlock：MemoryAppliedBadge 挂载（REQ-040 命中透明化，M6 批次 6）', () => {
+  it('memory_hits 非空 → 命中胶囊渲染于答案区顶部（无痕轮次条之后、状态行之前）；数据双源同字段（SSE memory 事件 + 2.5 对账投影）', () => {
+    const w = mountTurn(
+      makeTurn({
+        answer_md: '正常答案',
+        memory_hits: {
+          profile_used: false,
+          items: [
+            {
+              memory_id: '0b1f3a2e-0000-4000-8000-000000000001',
+              text_head: '回答使用中文，代码注释用英文',
+              category: 'style',
+              channel: 'prompt',
+              score: 0.62,
+            },
+          ],
+        },
+      }),
+    )
+    const badge = w.find('[data-testid="memory-applied-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('已应用 1 条个人记忆')
+    // 挂载位：无痕轮次条之后（树序）、状态行紧邻其前（v-if=false 组件根为注释节点，
+    // 树序判定用 compareDocumentPosition；紧邻性取组件根元素——testid 锚在内层 button）
+    const badgeHost = badge.element.parentElement
+    const banner = w.findComponent({ name: 'IncognitoTurnBanner' })
+    const statusRow = w.find('[data-testid="turn-status"]')
+    expect(banner.element.compareDocumentPosition(badge.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(statusRow.element.previousElementSibling).toBe(badgeHost)
+    w.unmount()
+  })
+
+  it('memory_hits 为 null（无 memory 事件且 2.5 无 memory_hits）→ 胶囊不渲染（无此事件不渲染区块惯例）', () => {
+    const w = mountTurn(makeTurn({ answer_md: '正常答案', memory_hits: null }))
+    expect(w.find('[data-testid="memory-applied-badge"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('终态回看态同渲染（reconcile 自 2.5 memory_hits 投影同字段——刷新恢复口径；profile_used 附加行数据在此验）', () => {
+    const w = mountTurn(
+      makeTurn({
+        status: 'completed',
+        answer_md: '回看答案',
+        memory_hits: { profile_used: true, items: [] },
+      }),
+    )
+    const badge = w.find('[data-testid="memory-applied-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('已应用 0 条个人记忆')
+    w.unmount()
+  })
+
+  it('真实空形态（FE-1）：零命中/无痕轮 2.5 对账后 memory_hits={profile_used:false,items:[]}（后端恒非 None，schemas/turn.py 默认工厂）→ 不渲染空胶囊（memory-api §5.2 无空区块惯例 + 无痕轮零痕）', () => {
+    const w = mountTurn(
+      makeTurn({ answer_md: '正常答案', memory_hits: { profile_used: false, items: [] } }),
+    )
+    expect(w.find('[data-testid="memory-applied-badge"]').exists()).toBe(false)
+    w.unmount()
+  })
+})

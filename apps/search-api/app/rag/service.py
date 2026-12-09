@@ -534,7 +534,43 @@ class KbService(BaseService):
             token = _feishu_node_token(doc.parse_meta)
             if token is not None:
                 payload["node_token"] = token
+        image_block = await self._chunk_image_block(meta, user_id=user_id)
+        if image_block is not None:
+            payload["image"] = image_block
         return KbChunkDetail.model_validate(payload)
+
+    async def _chunk_image_block(
+        self, meta: dict[str, Any], *, user_id: str
+    ) -> dict[str, Any] | None:
+        """图片 caption chunk 的 `image?` 块（P1-4，api.md §4.57 v1.57 五键）。
+
+        读 `meta.image_id` → `kb_images` 行（`user_id` 归属 + `status=stored` 双门）——
+        任一不满足（无 image_id / 越权 / 非 stored / 行缺失）→ None（键省略、不置 null
+        不报错）；`object_key`/`image_token`/`sha256` 一律不投影。
+        """
+        image_id = meta.get("image_id")
+        if not isinstance(image_id, str) or not image_id:
+            return None
+        try:
+            image_uuid = uuid.UUID(image_id)
+        except ValueError:
+            return None
+        from app.db.models.kb_image import KbImage  # noqa: PLC0415 —— 惰性导入防环
+
+        row = await self.db.get(KbImage, image_uuid)
+        if (
+            row is None
+            or str(row.user_id) != str(user_id)
+            or row.status != "stored"
+        ):
+            return None
+        return {
+            "image_id": str(row.id),
+            "url": f"/api/v1/kb/images/{row.id}",
+            "width": row.width,
+            "height": row.height,
+            "content_type": row.content_type,
+        }
 
     # ---- §4.5 删除级联 ----
 

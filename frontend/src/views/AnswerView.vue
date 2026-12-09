@@ -275,8 +275,12 @@ function onScrollForAnchor(): void {
 /* ---------- [n] 引用联动（REQ-003；v1.21 组作用域定位）----------
  * 定位 = 该轮组容器（data-turn-group={turnId}）内 querySelector [data-source-card]——
  * 修复全局 querySelector 命中首组同号卡缺陷（每轮 ref_no 从 1 起、跨组必然同号）。
- * turnId 走 isUuid 守卫（安全审计纵深防御：选择器拼接前收窄输入，非法 id 直接静默）。 */
+ * turnId 走 isUuid 守卫（安全审计纵深防御：选择器拼接前收窄输入，非法 id 直接静默）。
+ * v1.54 反向高亮（KB 图片管线批 4，§3 images 行 ②）：ref_no 命中该轮 KB 图
+ * （[data-turn-id] 轮作用域 + [data-kb-image] 锚点）→ 同步加 cite-hit（图片卡描边高亮），
+ * 与来源卡高亮同窗消解——「点卡 [n] 反向高亮图片」。 */
 let citeHitTimer: ReturnType<typeof setTimeout> | null = null
+let kbImageHitTimer: ReturnType<typeof setTimeout> | null = null
 async function onCite(turnId: string, refNo: number): Promise<void> {
   if (!isUuid(turnId)) return
   const panel = panelEl.value
@@ -292,6 +296,15 @@ async function onCite(turnId: string, refNo: number): Promise<void> {
   citeHitTimer = setTimeout(() => {
     card.classList.remove('cite-hit')
   }, 1_600)
+  // 反向高亮 KB 图（轮作用域——跨轮同号 ref_no 从 1 起；未命中/已失败占位为 no-op）
+  const kbImage = document.querySelector(`[data-turn-id="${turnId}"] [data-kb-image="${refNo}"]`)
+  if (kbImage instanceof HTMLElement) {
+    kbImage.classList.add('cite-hit')
+    if (kbImageHitTimer) clearTimeout(kbImageHitTimer)
+    kbImageHitTimer = setTimeout(() => {
+      kbImage.classList.remove('cite-hit')
+    }, 1_600)
+  }
 }
 
 /**
@@ -603,6 +616,7 @@ onUnmounted(() => {
   controller = null
   if (compactTimer) clearTimeout(compactTimer)
   if (citeHitTimer) clearTimeout(citeHitTimer)
+  if (kbImageHitTimer) clearTimeout(kbImageHitTimer) // 反向高亮定时器同窗消解（P3：卸载不清则跨轮泄漏）
   if (anchorRaf !== null) cancelAnimationFrame(anchorRaf)
 })
 </script>
@@ -639,6 +653,7 @@ onUnmounted(() => {
                 @follow="onFollowChip"
                 @regenerate="() => onRegenerate(turn)"
                 @reselect="() => onReselect(turn)"
+                @kb-image-open="onKbChunk"
               />
 
               <p v-if="renderableTurns.length === 0 && !loadError" class="answer-empty" role="status">

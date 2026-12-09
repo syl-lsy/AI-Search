@@ -10,7 +10,8 @@ from starlette.exceptions import HTTPException
 
 from app.agent.tools.registry import get_tools_registry, start_tools_registry
 from app.api import webhooks
-from app.api.v1 import artifacts, kb, memory, models, sources, threads, turns
+from app.api.internal import kb_image as internal_kb_image
+from app.api.v1 import artifacts, kb, kb_images, memory, models, sources, threads, turns
 from app.api.v1.health import router as health_router
 from app.config_center import start_asset_center
 from app.core.config import common_settings, nacos_settings
@@ -30,6 +31,7 @@ from app.exception.handler import exception_handler, generate_error_docs
 from app.rag.import_worker import get_import_worker
 from app.rag.pipeline import get_kb_pipeline
 from app.services.event_bus import start_event_bus
+from app.services.memory_extraction_service import get_extraction_runtime
 from app.services.turn_service import seed_seq_from_db, start_thread_scheduler
 
 
@@ -294,6 +296,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                     task="startup_hook",
                 ).error(exc)
 
+            # 记忆抽取 runtime 接线（M6 批次 6 MB4，§3.3「启动钩子恢复 pending/
+            # running job——进程内队列无持久化，对齐 KB 队列模式」）：running 复位
+            # pending（重跑整链，不以已落库 candidates 作为 apply 输入）+ worker 循环
+            # 起跑 + trigger A idle 计时器随 TurnRunner 活动钩子挂载。失败不阻塞启动
+            # （best-effort 同上口径，任务行下次重启重入队承接）。
+            try:
+                extraction_runtime = get_extraction_runtime()
+                recovered = await extraction_runtime.startup_recover()
+                extraction_runtime.start()
+            except Exception as exc:
+                CronLog(
+                    message="启动钩子 memory 抽取 runtime 启动失败——任务行下次重启重入队承接",
+                    task="startup_hook",
+                ).error(exc)
+            else:
+                CronLog(
+                    message=f"启动钩子 memory 抽取 runtime 就绪：恢复 {recovered} 条任务入队",
+                    task="startup_hook",
+                    total=recovered,
+                ).info()
+
             cron_handles = _register_cron_tasks()
             try:
                 yield
@@ -301,6 +324,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 for handle in cron_handles:
                     handle.cancel()
                 await asyncio.gather(*cron_handles, return_exceptions=True)
+                await get_extraction_runtime().stop()
                 await get_kb_pipeline().stop()
                 await get_import_worker().stop()
                 await get_memory_store_runtime().stop()  # store psycopg 连接收口
@@ -363,6 +387,12 @@ app.include_router(models.router)
 app.include_router(artifacts.router)
 app.include_router(sources.router)
 app.include_router(kb.router)
+
+# KB 图片管线批 2（REQ-072/A58，api.md §4.10 v1.57）：用户面图片代理（走 /api/ 成功
+# 信封前缀但路由自设 is_stream 逃逸——二进制流）+ 沙箱专用中继面（/internal/ 前缀，
+# 票据唯一鉴权、无用户会话、不入 OpenAPI 公开文档；公网前反代须禁止暴露）。
+app.include_router(kb_images.router)
+app.include_router(internal_kb_image.router)
 
 # 记忆域（memory-api.md §4，M5/MB1 起）：settings 双端点先行（P0 其余随 MB3）
 app.include_router(memory.router)

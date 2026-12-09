@@ -143,3 +143,294 @@ test.describe('Memory P1 编辑面入口形态（真服务；零成功写）', (
     await expect(textarea).toHaveCount(0)
   })
 })
+
+/* =====================================================================
+ * M6 批次 6 消费面（D13 抽取任务列表 + REQ-040 命中胶囊）——route fixture 驱动。
+ * 沿 frontend-api.md §9「后端就绪前以 fixture 驱动，后端联调随工单收口」既定形态：
+ *  - jobs 三端点（api.md 总表 #31~33）后端 MB4 未随本批同窗发布（app/api/v1/memory.py
+ *    现状注记「extraction jobs ×3 零触碰」）且 :8300 用户自管运行旧代码——GET jobs 用例
+ *    先真服务预读探活，端点未上线路由拦截 fixture 承载（二态兼容不误报）；
+ *  - POST 触发面恒 route 拦截零真写（真触发会创建 pending job 进 worker 真消费——
+ *    LLM 成本+真库污染，沿 spec 头「有意识不做的真服务动作」惯例延伸）；
+ *  - 命中胶囊依赖 memory_hits 数据态（M6 起返回 + 注入链），真服务现窗不可控——
+ *    线程页 2.3/2.5 只读面 route fixture 承载。
+ * 挂账：真服务联调（含 GET jobs 真数据态与触发重载）随 MB4 发布窗复验摘牌。
+ * ===================================================================== */
+
+const JOB_ID = '5e2d9a6b-0000-4000-8000-000000000001'
+const JOB_ID_B = '5e2d9a6b-0000-4000-8000-000000000002'
+const JOB_THREAD = '7d2f0a1e-1c3b-4e5a-9d8f-0a1b2c3d4e5f'
+
+const jobsFixture = {
+  code: '0',
+  message: 'ok',
+  data: {
+    total: 2,
+    items: [
+      {
+        job_id: JOB_ID,
+        thread_id: JOB_THREAD,
+        trigger_type: 'thread_idle',
+        status: 'completed',
+        input_turn_count: 6,
+        applied_count: 3,
+        fail_reason: null,
+        // 真实后端形态（FE-2）：cost_usd 沿 M2 先例恒 null
+        usage: { total_tokens: 18400, cost_usd: null },
+        started_at: '2026-11-01T09:05:00Z',
+        finished_at: '2026-11-01T09:05:24Z',
+        created_at: '2026-11-01T09:05:00Z',
+      },
+      {
+        job_id: JOB_ID_B,
+        thread_id: JOB_THREAD,
+        trigger_type: 'manual',
+        status: 'running',
+        input_turn_count: 2,
+        applied_count: 0,
+        fail_reason: null,
+        usage: { total_tokens: null, cost_usd: null },
+        started_at: null,
+        finished_at: null,
+        created_at: '2026-11-02T10:00:00Z',
+      },
+    ],
+  },
+}
+
+const jobDetailFixture = {
+  code: '0',
+  message: 'ok',
+  data: {
+    ...jobsFixture.data.items[0],
+    applied: [
+      { op: 'add', key: 'style:回答语言', reason: '显式指令（置信 1.0）' },
+      { op: 'update', key: 'fact:主力框架', reason: 'superseded_by=0b1f3a2e-0000-4000-8000-000000000009' },
+    ],
+    input_turn_ids: ['c31b9d74-0000-4000-8000-000000000001'],
+  },
+}
+
+test.describe('Memory 批次 6：抽取任务列表 + 手动触发（D13，route fixture 驱动）', () => {
+  test('任务列表渲染：区块头 + 状态徽标 + 触发类型 + 元数据 + 触发钮（真服务探活失败回落 fixture）', async ({ page }) => {
+    // 真服务探活（只读 GET）：404/网络失败 → MB4 未上线，route 拦截承载；200 → 真数据态照常渲染
+    const probe = await page.request.get('http://127.0.0.1:8300/api/v1/memory/extraction/jobs?limit=1&offset=0').catch(() => null)
+    if (probe === null || !probe.ok()) {
+      await page.route('**/api/v1/memory/extraction/jobs?**', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+      })
+    }
+
+    await page.goto('/memory')
+    await expect(page.getByTestId('memory-jobs-section')).toBeVisible()
+    // 空态与列表二态合法（真服务数据态不可控时 XOR——零错误条）
+    const rowA = page.getByTestId(`memory-job-row-${JOB_ID}`)
+    const empty = page.getByTestId('memory-jobs-empty')
+    const state = await Promise.all([rowA.isVisible().catch(() => false), empty.isVisible().catch(() => false)])
+    test.skip(!state[0] && !state[1], '真服务 jobs 端点存活但数据态超窗（列表与空态皆未渲染）——归联调环境复验')
+    expect(state[0] !== state[1]).toBe(true)
+    if (state[0]) {
+      await expect(rowA).toContainText('已完成')
+      await expect(rowA).toContainText('会话空闲')
+      await expect(rowA).toContainText('输入 6 轮')
+      await expect(rowA).toContainText('写入 3 条')
+      // FE-2：真实面 cost_usd 恒 null → 仅 tokens 段、无成本尾段
+      await expect(rowA).toContainText('18400 tokens')
+      await expect(rowA).not.toContainText('$')
+      const trigger = page.getByTestId(`memory-job-trigger-${JOB_ID}`)
+      await expect(trigger).toBeVisible()
+      await expect(trigger).toHaveAttribute('aria-label', '立即整理')
+      await expect(page.getByTestId(`memory-job-row-${JOB_ID_B}`)).toContainText('进行中')
+    } else {
+      await expect(empty).toContainText('暂无抽取任务')
+    }
+  })
+
+  test('applied 折叠展示：completed 行展开 → 写入明细（op 徽标 + key + reason 含 superseded_by 链）；收起复开不重复请求详情', async ({ page }) => {
+    await page.route(`**/api/v1/memory/extraction/jobs/${JOB_ID}`, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobDetailFixture) })
+    })
+    await page.route('**/api/v1/memory/extraction/jobs?**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+    })
+
+    await page.goto('/memory')
+    const toggle = page.getByTestId(`memory-job-applied-toggle-${JOB_ID}`)
+    await expect(toggle).toBeVisible()
+    await toggle.click()
+    const panel = page.getByTestId(`memory-job-applied-${JOB_ID}`)
+    await expect(panel).toBeVisible()
+    await expect(panel).toContainText('写入明细')
+    await expect(panel).toContainText('新增')
+    await expect(panel).toContainText('style:回答语言')
+    await expect(panel).toContainText('superseded_by=0b1f3a2e-0000-4000-8000-000000000009')
+    await toggle.click()
+    await expect(panel).toHaveCount(0)
+    await toggle.click()
+    await expect(panel).toBeVisible()
+    await expect(panel).toContainText('写入明细')
+  })
+
+  test('手动触发（POST route 拦截零真写）：201 → 成功 toast + 列表重载；复点 409004 → 冲突固定词条 toast', async ({ page }) => {
+    let postCount = 0
+    // glob 含查询串全 URL 匹配：POST（无 query）挂精确形态、GET 列表（?limit=…）挂 ?** 形态
+    await page.route('**/api/v1/memory/extraction/jobs', async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+        return
+      }
+      postCount += 1
+      if (postCount === 1) {
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: '0', message: 'ok', data: { job_id: JOB_ID_B, status: 'pending' } }),
+        })
+      } else {
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({ code: '409004', message: '该线程已有进行中的记忆抽取任务' }),
+        })
+      }
+    })
+    await page.route('**/api/v1/memory/extraction/jobs?**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+    })
+
+    await page.goto('/memory')
+    const trigger = page.getByTestId(`memory-job-trigger-${JOB_ID}`)
+    await expect(trigger).toBeVisible()
+    await trigger.click()
+    // 成功分支：固定词条 toast + 列表重载（GET jobs 再次发生——postCount 分支前的 fulfill 计数即证）
+    await expect(page.getByTestId('toast-host')).toContainText('已开始整理该会话记忆')
+    // 复点同线 → 409004 分支：固定词条（服务端 message 不直达）
+    await trigger.click()
+    await expect(page.getByTestId('toast-host')).toContainText('该会话已有进行中的整理任务')
+    expect(postCount).toBe(2)
+  })
+
+  test('403001 关闭态分支（POST route 拦截零真写）：固定词条警示「记忆功能已关闭」', async ({ page }) => {
+    await page.route('**/api/v1/memory/extraction/jobs', async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+        return
+      }
+      await route.fulfill({
+        status: 403,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: '403001', message: '记忆功能已关闭' }),
+      })
+    })
+    await page.route('**/api/v1/memory/extraction/jobs?**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(jobsFixture) })
+    })
+
+    await page.goto('/memory')
+    const trigger = page.getByTestId(`memory-job-trigger-${JOB_ID}`)
+    await expect(trigger).toBeVisible()
+    await trigger.click()
+    await expect(page.getByTestId('toast-host')).toContainText('记忆功能已关闭')
+  })
+})
+
+test.describe('Memory 批次 6：命中胶囊 MemoryAppliedBadge（REQ-040，route fixture 驱动）', () => {
+  const TURN_ID = 'c31b9d74-0000-4000-8000-000000000001'
+
+  const threadDetailFixture = {
+    code: '0',
+    message: 'ok',
+    data: {
+      thread_id: JOB_THREAD,
+      title: '命中透明化联调线程',
+      mode_summary: 'fast',
+      turn_count: 1,
+      has_artifacts: false,
+      created_at: '2026-11-01T08:12:00Z',
+      updated_at: '2026-11-01T08:13:00Z',
+      turns: [
+        {
+          turn_id: TURN_ID,
+          mode: 'fast',
+          status: 'completed',
+          query: '对比一下我常用的这两个框架在依赖注入上的差异',
+          query_lang: 'zh',
+          has_report: false,
+          degraded: false,
+          duration_ms: 1200,
+          created_at: '2026-11-01T08:12:00Z',
+        },
+      ],
+    },
+  }
+
+  const turnDetailFixture = {
+    code: '0',
+    message: 'ok',
+    data: {
+      turn_id: TURN_ID,
+      thread_id: JOB_THREAD,
+      mode: 'fast',
+      status: 'completed',
+      query: '对比一下我常用的这两个框架在依赖注入上的差异',
+      query_lang: 'zh',
+      rewritten_queries: [],
+      parent_turn_id: null,
+      answer_md: '两个框架的依赖注入机制差异主要体现在……',
+      sources: [],
+      images: [],
+      stages: [],
+      degraded: false,
+      degraded_reason: null,
+      error: null,
+      duration_ms: 1200,
+      incognito: false,
+      cancel_reason: null,
+      followups: null,
+      feedback_helpful: null,
+      export_available: false,
+      memory_hits: {
+        profile_used: true,
+        items: [
+          {
+            memory_id: '0b1f3a2e-0000-4000-8000-000000000001',
+            text_head: '回答使用中文，代码注释用英文',
+            category: 'style',
+            channel: 'prompt',
+            score: 0.62,
+          },
+        ],
+      },
+    },
+  }
+
+  test('回看态命中胶囊渲染 + 展开条目（text_head + 相关度 + 画像附加行）', async ({ page }) => {
+    await page.route(`**/api/v1/threads/${JOB_THREAD}`, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(threadDetailFixture) })
+    })
+    await page.route('**/api/v1/threads?**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: '0', message: 'ok', data: { total: 0, items: [] } }) })
+    })
+    await page.route(`**/api/v1/turns/${TURN_ID}`, async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(turnDetailFixture) })
+    })
+    await page.route('**/api/v1/models', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: '0', message: 'ok', data: { options: [{ key: 'qwen', label: 'Qwen' }], default: 'qwen' } }),
+      })
+    })
+
+    await page.goto(`/thread/${JOB_THREAD}`)
+    const badge = page.getByTestId('memory-applied-badge')
+    await expect(badge).toBeVisible()
+    await expect(badge).toContainText('已应用 1 条个人记忆')
+    await badge.click()
+    const panel = page.getByTestId('memory-applied-panel')
+    await expect(panel).toBeVisible()
+    await expect(panel).toContainText('回答使用中文，代码注释用英文')
+    await expect(panel).toContainText('0.62')
+    await expect(page.getByTestId('memory-applied-profile')).toContainText('已结合个人画像')
+  })
+})

@@ -5,11 +5,13 @@
  * P0 面（批次 3 已落）：settings（三键含 profile_enabled〔v1.6 默认 false〕+ updated_at，
  * memory-api §4.1）、记忆列表/分页（页码状态机——KbDocPagination 整页替换语义先例）/
  * profile 卡（§4.10 空文档占位）。
- * P1 面（本批，v1.52 ② 收编定名——动作与 api/memory.ts P1 九函数族一一同名委托）：
+ * P1 面（v1.52 收编定名——动作与 api/memory.ts P1 九函数族一一同名委托）：
  * addItem(body)/editItem(memoryId, body)/removeItem(memoryId)/clearAll(body)/exportMemory()/
  * saveProfile(body)/restoreItem(memoryId)/loadConflicts(query?)/resolveConflict(memoryId, body)
  * （api.md 总表 #25~30+#45~47）；v1.2 期占位签名 save()/edit(id)/remove(id)/clearAll(scope)/
- * export()/search(q) 随 v1.52 收编作废；loadJobs()（§4.12~4.14 抽取任务族）归批次 6；
+ * export()/search(q) 随 v1.52 收编作废；
+ * 抽取任务族（批次 6，v1.53 ②——loadJobs v1.2 占位签名消费落地，b3 挂账#7 核销）：
+ * loadJobs(query?)/jobDetail(jobId)/triggerJob(threadId)（api.md 总表 #31~33）；
  * 检索筛选不设独立 search 动作——复用既有 fetch()/listQuery 扩参（MemoryListQuery，api 层
  * 签名零变更，挂账#5）。
  *
@@ -32,10 +34,16 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
 import * as memoryApi from '@/api/memory'
-import type { MemoryListQuery } from '@/api/memory'
+import type { ExtractionJobsData, MemoryListQuery } from '@/api/memory'
+import { normalizeError } from '@/api/client'
+import { toast } from '@/composables/toast'
+import { i18n } from '@/i18n'
 import type {
   ClearMemoryRequest,
   CreateMemoryItemRequest,
+  ExtractionJob,
+  ExtractionJobDetail,
+  ExtractionJobsQuery,
   MemoryClearData,
   MemoryConflictItem,
   MemoryConflictsData,
@@ -48,6 +56,7 @@ import type {
   ResolveConflictData,
   ResolveConflictRequest,
   SaveMemoryProfileRequest,
+  TriggerExtractionData,
 } from '@/types/api'
 
 /** §4.3 每页 50（GET /memory/items 缺省形态；threads §2.2 / kb §4.3 每页 50 同款先例） */
@@ -329,6 +338,71 @@ export const useMemoryStore = defineStore('memory', () => {
     return result
   }
 
+  /* ---------- P1 抽取任务族（§4.12~4.14，v1.53 批次 6——b3 挂账#7 核销，api/memory.ts 同名委托） ---------- */
+
+  /** §4.12 任务列表态（MemoryView D13 任务区数据源；分页/过滤暂以缺省首屏形态消费——
+   * jobs 检索筛选 UI 契约未登记，不预落） */
+  const jobs = ref<ExtractionJob[]>([])
+  const jobsTotal = ref(0)
+  const jobsLoading = ref(false)
+
+  /**
+   * §4.12 列表（loadJobs v1.2 占位签名消费落地）：query 可选（limit 缺省 50/offset/status/
+   * thread_id 四参经 api 层缺省承载）；jobs/jobsTotal 就位。失败上抛（视图 toast 服务端
+   * message——conflicts 同款管理面显式呈现）。
+   */
+  async function loadJobs(query?: ExtractionJobsQuery): Promise<ExtractionJobsData> {
+    jobsLoading.value = true
+    try {
+      const data = await memoryApi.loadJobs(query)
+      jobs.value = data.items
+      jobsTotal.value = data.total
+      return data
+    } finally {
+      jobsLoading.value = false
+    }
+  }
+
+  /** §4.13 详情（applied/input_turn_ids 详情面；404001 上抛——视图 toast 服务端 message）。
+   * 详情为「展开即拉」瞬时消费，store 不缓存（applied 数据面随任务推进变化，缓存反成陈旧源）。 */
+  async function jobDetail(jobId: string): Promise<ExtractionJobDetail> {
+    return memoryApi.jobDetail(jobId)
+  }
+
+  /**
+   * §4.14 手动触发/补偿（201 {job_id, status:"pending"}）：成功 → 成功 toast + 任务列表重载
+   * （pending 行即时可见；重载失败不吞触发成功事实——静默）。
+   * 错误分支（store 承载固定词条，视图零重复 toast）：
+   *  - 409004 冲突（该线程已有 pending/running 任务，DB 部分唯一索引兜底）→ 固定词条
+   *    jobConflictToast、不重载列表（冲突态列表内容未变）、返回 null 不上抛（预期内良性态）；
+   *  - 403001 关闭态（memory_enabled=false）→ 固定词条警示（memoryDisabledTitle——与页面级
+   *    关闭态警示条同源文案）、返回 null 不上抛；
+   *  - 其余（404001 线程不存在/网络错）→ ApiError 原样上抛（视图服务端 message 直达）。
+   */
+  async function triggerJob(threadId: string): Promise<TriggerExtractionData | null> {
+    try {
+      const data = await memoryApi.triggerJob(threadId)
+      toast(i18n.global.t('memory.jobTriggeredToast'))
+      try {
+        await loadJobs()
+      } catch {
+        // 触发已成功；列表重载失败静默（下次进入页面重拉）
+      }
+      return data
+    } catch (error) {
+      const api = normalizeError(error)
+      if (api.code === '409004') {
+        toast(i18n.global.t('memory.jobConflictToast'))
+        return null
+      }
+      if (api.code === '403001') {
+        toast(i18n.global.t('memory.memoryDisabledTitle'))
+        return null
+      }
+      throw error
+    }
+  }
+
   return {
     // settings
     settings,
@@ -364,5 +438,12 @@ export const useMemoryStore = defineStore('memory', () => {
     conflictsLoading,
     loadConflicts,
     resolveConflict,
+    // P1 抽取任务族（§4.12~4.14，v1.53 批次 6——loadJobs v1.2 占位签名消费落地，b3 挂账#7 核销）
+    jobs,
+    jobsTotal,
+    jobsLoading,
+    loadJobs,
+    jobDetail,
+    triggerJob,
   }
 })

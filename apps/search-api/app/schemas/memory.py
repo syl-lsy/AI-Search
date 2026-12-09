@@ -17,6 +17,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = [
+    "MemoryAppliedEntry",
     "MemoryCategory",
     "MemoryClearRequest",
     "MemoryClearResponse",
@@ -31,6 +32,12 @@ __all__ = [
     "MemoryItem",
     "MemoryItemUpdateRequest",
     "MemoryItemValue",
+    "MemoryJobBrief",
+    "MemoryJobCreateRequest",
+    "MemoryJobCreateResponse",
+    "MemoryJobDetail",
+    "MemoryJobListResponse",
+    "MemoryJobUsage",
     "MemoryOrigin",
     "MemoryProfileResponse",
     "MemoryProfileUpdateRequest",
@@ -99,6 +106,10 @@ class MemoryItemValue(BaseModel):
     superseded_by: uuid.UUID | None = None  # AUDN UPDATE 时指向替代条目（store key）
     thread_id: uuid.UUID | None = None
     turn_id: uuid.UUID | None = None  # 永不为无痕轮（无痕轮不产生任何写入，§7 前置门）
+    # 支撑轮次集合证据链（§3.2 v1.8，OQ-49；向后兼容加列——存量条目零迁移，turn_id
+    # 单值语义不变；extracted 抽取条目必填、explicit/user_manual/user_edit 为 null；
+    # MDQ-3 distortion/insufficient 机械化判别的 provenance 面）
+    source_turn_ids: list[uuid.UUID] | None = None
     effective_at: datetime | None = None  # 存而不消费（OQ-48：审计与回溯消费面）
     expires_at: datetime | None = None  # sweeper 据此软失效（硬到期全 origin 生效）
     usage_count: int = Field(default=0, ge=0)
@@ -137,6 +148,15 @@ class MemoryItemValue(BaseModel):
                 raise ValueError(
                     f"origin={self.origin} 的 thread_id/turn_id 必须为 null（§3.2）"
                 )
+        # source_turn_ids 同源二分（§3.2 v1.8：extracted 抽取条目必填非空；其余 origin
+        # 为 null——证据链只对抽取条目有意义）
+        if self.origin == "extracted":
+            if not self.source_turn_ids:
+                raise ValueError("origin=extracted 的 source_turn_ids 必填（§3.2 v1.8 证据链）")
+        elif self.source_turn_ids:
+            raise ValueError(
+                f"origin={self.origin} 的 source_turn_ids 必须为 null（§3.2 v1.8）"
+            )
         # review 与 pending_review 同存同灭（§3.2「仅 validity=pending_review 时存在」）
         if self.validity == "pending_review" and self.review is None:
             raise ValueError("validity=pending_review 时 review 必填（HITL 审批态）")
@@ -326,3 +346,82 @@ class MemoryConflictListResponse(BaseModel):
 
     total: int
     items: list[MemoryConflictItem]
+
+
+# ---- MB4 抽取任务三端点 DTO（M6 批次 6；memory-api.md §4.12~4.14；与 ORM 严格
+# 分离铁律不变——ORM 行不出 service 层） ----
+
+
+class MemoryJobUsage(BaseModel):
+    """任务 usage 投影（§4.12 usage 键面：total_tokens/cost_usd 两键）。
+
+    cost_usd 沿 M2 先例恒 null（USD 换算通道不可得——价格面在网关 OTel trace；
+    tokens 为真值、累计自 LiteLLM 响应 usage）。
+    """
+
+    total_tokens: int | None = None
+    cost_usd: float | None = None
+
+
+class MemoryJobBrief(BaseModel):
+    """任务列表项（§4.12 冻结 face 十一键；input_turn_count 只计非无痕轮——无痕轮
+    物理不进 input_turn_ids，故 len(input_turn_ids) 即契约口径）。"""
+
+    job_id: str
+    thread_id: str
+    trigger_type: str
+    status: str
+    input_turn_count: int
+    applied_count: int
+    fail_reason: str | None = None
+    usage: MemoryJobUsage = Field(default_factory=MemoryJobUsage)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+
+
+class MemoryAppliedEntry(BaseModel):
+    """AUDN 决策摘要条目（§4.13 applied 键：[{op, key, reason}]）。"""
+
+    op: str
+    key: str | None = None
+    reason: str | None = None
+
+
+class MemoryJobDetail(BaseModel):
+    """任务详情（§4.13 = 列表项字段 + applied + input_turn_ids；candidates 原始
+    输出不进 API，仅供评测/排障读库）。"""
+
+    job_id: str
+    thread_id: str
+    trigger_type: str
+    status: str
+    input_turn_count: int
+    applied_count: int
+    fail_reason: str | None = None
+    usage: MemoryJobUsage = Field(default_factory=MemoryJobUsage)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    applied: list[MemoryAppliedEntry] = Field(default_factory=list)
+    input_turn_ids: list[str] = Field(default_factory=list)
+
+
+class MemoryJobListResponse(BaseModel):
+    """GET /api/v1/memory/extraction/jobs 响应 data（§4.12：{total, items}）。"""
+
+    total: int
+    items: list[MemoryJobBrief]
+
+
+class MemoryJobCreateRequest(BaseModel):
+    """POST /api/v1/memory/extraction/jobs 请求体（§4.14：thread_id 必填 UUID）。"""
+
+    thread_id: uuid.UUID
+
+
+class MemoryJobCreateResponse(BaseModel):
+    """POST /api/v1/memory/extraction/jobs 响应 data（§4.14：201 face 两键）。"""
+
+    job_id: str
+    status: str

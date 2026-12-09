@@ -808,6 +808,25 @@ class FeishuImportDocRepository:
             )
             return found is not None
 
+    async def update_feishu_parse_meta_block(
+        self, document_id: str, key: str, block: dict[str, Any]
+    ) -> None:
+        """回填 `parse_meta.feishu.<key>` 可选块（KB 图片管线批 2：`image_backfill`）。
+
+        `key` 全部为代码常量（零用户输入，无 jsonb 路径注入面）；读-改-写在 worker
+        串行消费下无并发面（流水线在 `_ingest_docx` 返回后才入队，本方法先于入队）。
+        """
+        async with get_session_factory()() as session:
+            row = await session.get(KbDocument, _as_uuid(document_id))
+            if row is None:
+                return
+            parse_meta = dict(row.parse_meta or {})
+            feishu = dict(parse_meta.get("feishu") or {})
+            feishu[key] = block
+            parse_meta["feishu"] = feishu
+            row.parse_meta = parse_meta
+            await session.commit()
+
 
 def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
@@ -1592,11 +1611,16 @@ class FeishuImportWorker:
         obj_map: dict[str, str],
         client: FeishuClient,
     ) -> str:
-        """SDK 直读入库：blocks → IR（含内容层）→ ir.json 落桶 → 建行 chunking。
+        """SDK 直读入库：blocks → IR（含内容层）→ 建行 chunking → 图片回填 → ir.json。
 
         行以 status="chunking" 建成——IR 已就位，流水线自切分段续跑（chunking →
         indexing → ready）；宕机残留行经启动钩子文档重入队承接（中间态在
         _KB_REQUEUE_STATUSES 内）。content_hash 由流水线 chunking 段写入（OQ-34）。
+
+        **KB 图片管线批 2（REQ-072/A58）**：图片占位回填须在文档行建成之后
+        （kb_images.doc_id FK→kb_documents.id），故顺序为「建行 → 图片回填 → ir.json」；
+        回填失败/关闭只保留占位（零文档级失败），ir.json 仍写完整树。行建成后的
+        任一步失败 → 级联删行后上抛（保持「失败不残留 chunking 行」的既有语义）。
         """
         doc_node, mapping, backfill = await self._build_docx_tree(
             blocks=blocks,
@@ -1612,7 +1636,6 @@ class FeishuImportWorker:
             client=client,
         )
         doc_id = uuid.uuid4()
-        await put_ir_json(user_id, str(doc_id), doc_node, client=self._minio_factory())
         degraded = dict(mapping.degraded_blocks)
         for key, count in backfill.degraded_delta().items():
             degraded[key] = degraded.get(key, 0) + count
@@ -1632,7 +1655,11 @@ class FeishuImportWorker:
         sheet_backfill_block = backfill.parse_meta_block()
         if sheet_backfill_block:
             parse_meta["feishu"]["sheet_backfill"] = sheet_backfill_block
-        return await self._docs.create(
+        # P2-3：建行前先写一版占位 ir.json（幂等可重入）——消除「建行 → ir.json」间进程
+        # 重启留下的无 ir.json chunking 行（启动钩子重入队时读得到树）；回填完成后再写
+        # 正式版（代码在 try 内 put_ir_json 覆盖）。
+        await put_ir_json(user_id, str(doc_id), doc_node, client=self._minio_factory())
+        await self._docs.create(
             {
                 "id": doc_id,
                 "user_id": _as_uuid(user_id),
@@ -1648,6 +1675,48 @@ class FeishuImportWorker:
                 "catalog_ids": list(unit.catalog_ids),
                 "catalog_path": catalog_path_string(unit.catalog_path),
             }
+        )
+        try:
+            image_report = await self._backfill_images(
+                doc_node, doc_id=str(doc_id), user_id=user_id
+            )
+            await put_ir_json(user_id, str(doc_id), doc_node, client=self._minio_factory())
+            # P3：零图片文档不写 image_backfill 块（噪音清理——total=0 时不投影）
+            image_block = (
+                image_report.parse_meta_block()
+                if image_report.enabled and image_report.total > 0
+                else None
+            )
+            if image_block:
+                await self._docs.update_feishu_parse_meta_block(
+                    str(doc_id), "image_backfill", image_block
+                )
+        except Exception:
+            # 行已建成后失败：级联删行（保持既有「失败不残留 chunking 行」语义），
+            # 由上抛进入 process_job 的失败计数面。P2-4：同时 best-effort 清 MinIO
+            # `kb/{user}/{doc}/` 前缀（覆盖 img/ 与 orig. 与原占位 ir.json——回填阶段
+            # 可能已落净化件/原图，DB 行级联删不覆盖对象）。
+            await self._docs.delete_cascade(str(doc_id), user_id=user_id)
+            try:
+                await self._purger.purge(user_id=user_id, doc_id=str(doc_id))
+            except Exception:  # noqa: BLE001 —— 对象清理失败不掩盖主异常（best-effort）
+                pass
+            raise
+        return str(doc_id)
+
+    async def _backfill_images(
+        self, doc_node: Any, *, doc_id: str, user_id: str
+    ) -> Any:
+        """图片占位回填（`kb.image.enabled=false` 时函数内部零 IO 直返关闭报告）。
+
+        零异常逃逸保证在 `backfill_image_placeholders` 内部（图片级失败不上调文档级）；
+        spec 读取走 worker 既有快照供给缝（热更对下次导入生效）。
+        """
+        from app.rag.image_backfill import backfill_image_placeholders
+
+        spec = self._spec_payload_provider() or {}
+        return await backfill_image_placeholders(
+            doc_node, doc_id=doc_id, user_id=user_id, spec=spec
         )
 
     async def _ingest_file(

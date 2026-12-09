@@ -141,6 +141,21 @@ class KbImportJobDetail(KbImportJobEntry):
     failures: list[KbImportFailure]
 
 
+class KbChunkImage(BaseModel):
+    """§4.6 `image?` 可选块（api.md v1.57，REQ-072/A58——KB 图片管线批 3）。
+
+    仅图片 caption chunk（`meta.image_id` 存在且 `kb_images` 归属 + `stored`）携带；
+    五键固定形态。`url` 为同源相对路径（§4.10 端点）；图片本体信息（对象键/token/
+    sha256）**不投影**（以 `kb_images` 表为事实源，data-model §1.23）。
+    """
+
+    image_id: str
+    url: str
+    width: int | None = None
+    height: int | None = None
+    content_type: str | None = None
+
+
 class KbChunkDetail(BaseModel):
     """§4.6 KB 来源溯源下钻响应 data（REQ-053；v1.30/v1.31 已批准——纯实现批 B19）。
 
@@ -149,6 +164,8 @@ class KbChunkDetail(BaseModel):
     先例不置 null；**修订注 2**：fs:blk: 来源保留 node_id；node_token 由文档
     parse_meta.feishu 补读、取不到才省略——GWT#2 补桥用户裁决）。
     `page`/`paragraph` 键恒出现、值可空（无定位 null——契约字面）。
+    **v1.57 增第三可选块 `image?`**（P1-4，仅图片 caption chunk 且满足归属+stored 门
+    时携带，缺则省略不置 null）。
     **溯源内容仅进 UI 不进 LLM**（content 前端渲染过 DOMPurify——frontend-api §5）。
     """
 
@@ -161,3 +178,4 @@ class KbChunkDetail(BaseModel):
     paragraph: int | None
     node_token: str | None = None
     node_id: str | None = None
+    image: KbChunkImage | None = None

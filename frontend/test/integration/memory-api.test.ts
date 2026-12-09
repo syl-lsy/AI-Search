@@ -13,11 +13,14 @@ import {
   fetchMemory,
   fetchProfile,
   fetchSettings,
+  jobDetail,
+  loadJobs,
+  triggerJob,
   updateSettings,
 } from '@/api/memory'
 import { ApiError, client } from '@/api/client'
 import { asEnvelope } from '@/mocks/envelope'
-import type { MemoryItem, MemorySettings } from '@/types/api'
+import type { ExtractionJob, MemoryItem, MemorySettings } from '@/types/api'
 
 const captured: InternalAxiosRequestConfig[] = []
 
@@ -140,5 +143,89 @@ describe('GET /api/v1/memory/profile（§4.10：空文档占位）', () => {
     const data = await fetchProfile()
     expect(captured[0]?.url).toBe('/api/v1/memory/profile')
     expect(data).toEqual({ markdown: '', updated_at: null })
+  })
+})
+
+/* ---------------- §4.12~4.14 抽取任务族（M6 批次 6，api.md 总表 #31~33） ---------------- */
+
+const JOB_ID = '5e2d9a6b-0000-4000-8000-000000000001'
+const JOB_THREAD = '7d2f0a1e-0000-4000-8000-000000000001'
+
+function jobFixture(): ExtractionJob {
+  return {
+    job_id: JOB_ID,
+    thread_id: JOB_THREAD,
+    trigger_type: 'thread_idle',
+    status: 'completed',
+    input_turn_count: 6,
+    applied_count: 3,
+    fail_reason: null,
+    usage: { total_tokens: 18400, cost_usd: null },
+    started_at: '2026-11-01T09:05:00Z',
+    finished_at: '2026-11-01T09:05:24Z',
+    created_at: '2026-11-01T09:05:00Z',
+  }
+}
+
+describe('GET /api/v1/memory/extraction/jobs（§4.12 列表）', () => {
+  it('缺省 limit/offset + status/thread_id 过滤透传 + {total, items} 信封解包', async () => {
+    client.defaults.adapter = okAdapter(asEnvelope({ total: 1, items: [jobFixture()] })) as typeof client.defaults.adapter
+    const data = await loadJobs()
+    expect(captured[0]?.url).toBe('/api/v1/memory/extraction/jobs')
+    expect(captured[0]?.params).toEqual({ limit: 50, offset: 0 })
+    expect(data.total).toBe(1)
+    expect(data.items[0]?.status).toBe('completed')
+    expect(data.items[0]?.input_turn_count).toBe(6)
+
+    await loadJobs({ status: 'failed', thread_id: JOB_THREAD })
+    expect(captured[1]?.params).toEqual({ limit: 50, offset: 0, status: 'failed', thread_id: JOB_THREAD })
+  })
+})
+
+describe('GET /api/v1/memory/extraction/jobs/{job_id}（§4.13 详情）', () => {
+  it('路径段拼接 + applied/input_turn_ids 详情面 + 404001 错误信封抛 ApiError', async () => {
+    client.defaults.adapter = okAdapter(
+      asEnvelope({ ...jobFixture(), applied: [{ op: 'add', key: 'style:lang', reason: '显式指令' }], input_turn_ids: ['c31b9d74-0000-4000-8000-000000000001'] }),
+    ) as typeof client.defaults.adapter
+    const data = await jobDetail(JOB_ID)
+    expect(captured[0]?.url).toBe(`/api/v1/memory/extraction/jobs/${JOB_ID}`)
+    expect(data.applied).toHaveLength(1)
+    expect(data.applied?.[0]?.op).toBe('add')
+    expect(data.input_turn_ids).toHaveLength(1)
+
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => ({
+      data: { code: '404001', message: '抽取任务不存在' },
+      status: 404,
+      statusText: 'Not Found',
+      headers: new AxiosHeaders(),
+      config,
+    })) as unknown as typeof client.defaults.adapter
+    await expect(jobDetail('5e2d9a6b-0000-4000-8000-0000000000ff')).rejects.toMatchObject({
+      code: '404001',
+      message: '抽取任务不存在',
+    } satisfies Partial<ApiError>)
+  })
+})
+
+describe('POST /api/v1/memory/extraction/jobs（§4.14 手动触发/补偿）', () => {
+  it('请求体 {thread_id} + 201 data {job_id, status:"pending"} + 409004 错误信封抛 ApiError', async () => {
+    client.defaults.adapter = okAdapter(asEnvelope({ job_id: JOB_ID, status: 'pending' })) as typeof client.defaults.adapter
+    const data = await triggerJob(JOB_THREAD)
+    expect(captured[0]?.method).toBe('post')
+    expect(captured[0]?.url).toBe('/api/v1/memory/extraction/jobs')
+    expect(JSON.parse(String(captured[0]?.data))).toEqual({ thread_id: JOB_THREAD })
+    expect(data.status).toBe('pending')
+
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => ({
+      data: { code: '409004', message: '该线程已有进行中的记忆抽取任务' },
+      status: 409,
+      statusText: 'Conflict',
+      headers: new AxiosHeaders(),
+      config,
+    })) as unknown as typeof client.defaults.adapter
+    await expect(triggerJob(JOB_THREAD)).rejects.toMatchObject({
+      code: '409004',
+      message: '该线程已有进行中的记忆抽取任务',
+    } satisfies Partial<ApiError>)
   })
 })

@@ -1105,6 +1105,20 @@ _KB_INT_KEYS: tuple[str, ...] = (
     "chunk_overlap",
 )
 
+#: KbImageSpec 整数键清单（v1.63 §3 kb.image，REQ-072/A58）——同形态闸面：显式 null 与
+#: 布尔形态拒收（pydantic lax 会把 True coerce 成 1，如 max_images_per_doc；与 _KB_INT_KEYS
+#: 同纪律）。值域由各字段 Field(ge/le) 承担（契约 §3 逐字）。
+_KB_IMAGE_INT_KEYS: tuple[str, ...] = (
+    "ocr_min_chars",
+    "caption_max_chars",
+    "ocr_text_max_chars",
+    "vlm_timeout_s",
+    "vlm_max_tokens",
+    "max_image_mb",
+    "max_images_per_doc",
+    "sandbox_timeout_s",
+)
+
 
 def _reject_non_int_forms(value: Any, keys: tuple[str, ...], label: str) -> Any:
     """整数键形态闸（mode="before" 共用）：显式 null 与布尔形态拒收——JSON null 与
@@ -1204,10 +1218,74 @@ class KbSupplyFloorSpec(BaseModel):
         return value
 
 
+class KbImageSpec(BaseModel):
+    """§3 kb.image KB 图片管线（v1.63 增，REQ-072/A58——用户裁决 img-OQ-01/02=A3 lease 中继、img-OQ-03=F1）。
+
+    **三段独立灰度，缺省全 false = 逐字节现状（G3）**：`enabled`（摄取：建行/开沙箱/
+    下载/落桶/回填）/ `text_enabled`（OCR+VLM → caption chunk）/ `answer_enabled`
+    （KB 图进 images 事件）。`vlm_fallback_enabled` 缺省 true（U4「VLM 兜底」）。
+    - 四布尔严格（kill switch 防形态漂移——字符串/数字形态拒收，safety 同款）；
+    - 八整型按契约值域（布尔形态与显式 null 拒收——_reject_non_int_forms 同纪律）；
+    - 子节缺失/键级缺失均合法回落代码缺省（灰度安全）；
+    - 依赖不成立组合为软校验 WARN 不拒收（`kb_image_warnings`，沿 v1.24 软校验先例）。
+    键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    text_enabled: bool = False
+    answer_enabled: bool = False
+    vlm_fallback_enabled: bool = True
+    ocr_min_chars: int = Field(default=30, ge=0, le=500)
+    caption_max_chars: int = Field(default=500, ge=100, le=2000)
+    ocr_text_max_chars: int = Field(default=1000, ge=0, le=4000)
+    vlm_timeout_s: int = Field(default=30, ge=5, le=120)
+    vlm_max_tokens: int = Field(default=1024, ge=256)
+    max_image_mb: int = Field(default=10, ge=1, le=20)
+    max_images_per_doc: int = Field(default=200, ge=1, le=1000)
+    sandbox_timeout_s: int = Field(default=120, ge=30, le=600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_non_int_forms_gate(cls, value: Any) -> Any:
+        return _reject_non_int_forms(value, _KB_IMAGE_INT_KEYS, "kb.image.")
+
+    @field_validator(
+        "enabled", "text_enabled", "answer_enabled", "vlm_fallback_enabled", mode="before"
+    )
+    @classmethod
+    def _check_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+
+def kb_image_warnings(kb_section: Mapping[str, Any]) -> list[str]:
+    """§3 v1.63 `kb.image` 依赖关系软校验（**告警不拒收**——热更窗口中间态合法）。
+
+    两条：`text_enabled=true ∧ enabled=false`（无图片行，文本化段无输入）与
+    `answer_enabled=true ∧ text_enabled=false`（无 caption chunk，出图路径①空转）。
+    返回告警文案列表（空 = 无告警）；调用方（KbSpec 校验钩子）逐条落 ConfigLog WARNING。
+    """
+    image = kb_section.get("image")
+    if not isinstance(image, Mapping):
+        return []
+    warnings: list[str] = []
+    if image.get("text_enabled") is True and image.get("enabled") is not True:
+        warnings.append(
+            "kb.image：text_enabled=true 而 enabled=false——不建图片行，文本化段无输入"
+            "（告警不拒收）"
+        )
+    if image.get("answer_enabled") is True and image.get("text_enabled") is not True:
+        warnings.append(
+            "kb.image：answer_enabled=true 而 text_enabled=false——无 caption chunk，"
+            "答案出图路径① 空转（告警不拒收）"
+        )
+    return warnings
+
+
 class KbSpec(BaseModel):
     """§3 kb 节（v1.43 M3 混合检索扩容，ADR-017）。
 
-    13 键基线（v1.46→15 键、v1.59 增 supply_floor→16 键）：现行两键保留（top_k_per_query
+    13 键基线（v1.46→15 键、v1.59 增 supply_floor→16 键、v1.63 增 image 子节→17 键面）：现行两键保留（top_k_per_query
     弃用迁移沿 type_query_map 先例——告警 + 批次 4 切 per_query_top_k 后可删）+ 新键全部
     Optional（**键缺失合法回落代码缺省并告警，extra=allow 灰度安全**——契约校验规则条款；
     存量 Nacos 运行值 = 旧 2 键形态必须继续通过校验）。键在场时范围/形态越界拒收：
@@ -1247,11 +1325,22 @@ class KbSpec(BaseModel):
     normalizer: KbNormalizerSpec | None = None
     #: §3 v1.59（REQ-071）：KB 相关性硬底线子节（缺失回落代码缺省——G3 灰度安全）
     supply_floor: KbSupplyFloorSpec | None = None
+    #: §3 v1.63（REQ-072/A58）：KB 图片管线子节（缺失回落代码缺省=三段灰度全关——G3）
+    image: KbImageSpec | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _reject_non_int_forms_gate(cls, value: Any) -> Any:
         return _reject_non_int_forms(value, _KB_INT_KEYS, "kb.")
+
+    @model_validator(mode="after")
+    def _warn_image_combination(self) -> "KbSpec":
+        """§3 v1.63：`kb.image` 依赖关系软校验（告警不拒收；热更中间态合法）。"""
+        from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
+
+        for message in kb_image_warnings(self.model_dump()):
+            ConfigLog(message=message, data_id="ai_search.agent.spec.json").warning()
+        return self
 
     @field_validator("es_enabled", mode="before")
     @classmethod

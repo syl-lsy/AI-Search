@@ -16,8 +16,6 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-from sqlalchemy import select
 
 from app.db.models import MemoryArchive
 from app.schemas.memory import MemoryProfileResponse
@@ -123,6 +121,8 @@ def _archive_row(**overrides: Any) -> Any:
         # extracted 来源列必填（§3.2 schema 门——归档快照是真实条目全量，必然携带）
         "thread_id": str(uuid.uuid4()),
         "turn_id": str(uuid.uuid4()),
+        # v1.8（OQ-49）证据链：extracted 必填 source_turn_ids（归档快照同必带）
+        "source_turn_ids": [str(uuid.uuid4())],
     }
     row = SimpleNamespace(
         memory_key=uuid.uuid4(),
@@ -171,6 +171,7 @@ async def test_list_items_archived_applies_category_origin_filters() -> None:
             "usage_count": 1,
             "thread_id": str(uuid.uuid4()),
             "turn_id": str(uuid.uuid4()),
+            "source_turn_ids": [str(uuid.uuid4())],
         }
     )
     service = _make_service(store, _fake_db(rows=[row_style, row_fact]))

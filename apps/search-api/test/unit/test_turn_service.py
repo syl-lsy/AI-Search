@@ -3711,6 +3711,109 @@ async def test_get_turn_detail_omits_label_key_when_absent() -> None:
     assert detail.stages[0].label is None
 
 
+# ---- §2.5 images 重建透传 origin/ref_no（KB 图片管线批 3 活体缺陷修复）----
+
+
+def _images_row(images: list[dict[str, Any]]) -> Any:
+    """turn_events images 行假体（payload 携带 images 数组；seq 仅占位）。"""
+    return _event_row({"images": images}, 7)
+
+
+def _detail_session_with_images(
+    turn: Any, image_rows: list[Any], thinking_rows: list[Any] | None = None
+) -> _DetailSession:
+    """按 get_turn_detail 查询序出列：turn → sources → images → done → feedback →
+    approval → turn_images → thinking 聚合行。"""
+    return _DetailSession([[turn], [], image_rows, [], [], [], [], thinking_rows or []])
+
+
+async def test_get_turn_detail_images_preserves_kb_origin_and_ref_no() -> None:
+    """§2.5 images 自 turn_events 重建时透传 KB 图 `origin`/`ref_no`（与 §7.2 事件条目同形）。
+
+    活体缺陷根因：ImageBrief 仅 url/source_url/title/width/height 五键，pydantic 对
+    extra 键静默忽略——SSE 直赋值时 KB 图渲染正常，done 后 2.5 对账重建把两键剥掉，
+    前端 origin 二分支落 web 侧致图消失。G3：无该两键的存量 web 条目重建后零新键。
+    """
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([])
+    session = _detail_session_with_images(
+        turn,
+        [
+            _images_row(
+                [
+                    {"url": "https://img.example/a.png", "title": "web 图"},
+                    {
+                        "url": "/api/v1/kb/images/11111111-1111-4111-8111-111111111111",
+                        "origin": "kb",
+                        "ref_no": 2,
+                        "title": "KB 图",
+                        "width": 800,
+                        "height": 600,
+                    },
+                ]
+            )
+        ],
+    )
+
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+    payload = detail.model_dump(mode="json")
+
+    web_image, kb_image = payload["images"]
+    # G3：存量 web 条目载荷无该两键 → 重建零新键（不置 null）
+    assert "origin" not in web_image
+    assert "ref_no" not in web_image
+    # KB 条目两键保留（回看/刷新恢复出图一致性依赖此透传）
+    assert kb_image["origin"] == "kb"
+    assert kb_image["ref_no"] == 2
+    assert kb_image["title"] == "KB 图"
+    assert kb_image["width"] == 800
+    assert kb_image["height"] == 600
+    assert kb_image["url"] == "/api/v1/kb/images/11111111-1111-4111-8111-111111111111"
+
+
+async def test_get_turn_detail_images_skips_malformed_origin_and_ref_no() -> None:
+    """畸形 `origin`/`ref_no` 条目静默跳过（沿既有「历史行畸形条目跳过不拖垮回看面」口径）。
+
+    契约面 `origin` 仅 `"kb"` 字面量（Literal 严格）、`ref_no` int ≥1——生产者
+    （fuse_rerank._kb_image_item）已双锁；重建面对契约外载荷按条目跳过，合法兄弟条目
+    照常保留（不整体失败）。
+    """
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([])
+    session = _detail_session_with_images(
+        turn,
+        [
+            _images_row(
+                [
+                    # 非契约 origin 值（web 条目按契约不携带 origin 键）
+                    {"url": "https://img.example/bad-origin.png", "origin": "web"},
+                    # ref_no 非正
+                    {
+                        "url": "/api/v1/kb/images/22222222-2222-4222-8222-222222222222",
+                        "origin": "kb",
+                        "ref_no": 0,
+                    },
+                    # 合法条目（应保留）
+                    {
+                        "url": "/api/v1/kb/images/33333333-3333-4333-8333-333333333333",
+                        "origin": "kb",
+                        "ref_no": 3,
+                    },
+                ]
+            )
+        ],
+    )
+
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+    payload = detail.model_dump(mode="json")
+
+    assert len(payload["images"]) == 1
+    assert payload["images"][0]["ref_no"] == 3
+    assert payload["images"][0]["origin"] == "kb"
+
+
 # ---- REQ-071 rerank 分消费侧（P1-2 修复轮：sources.rerank_score 对位落库）----
 
 

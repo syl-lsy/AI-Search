@@ -7,6 +7,10 @@ kb.dual_channel_timeout_s=3) 包络——并发下整轮最坏 ≈3s（非串行
 仅该腿降级、另一腿结果保留）→ KB 候选条目 {chunk_id, kb_doc_id, title,
 snippet=content 截断, score, origin:"kb", channel, search_query_index, channel_rank,
 node_id, heading_path, content} 写 state.candidates（add reducer 与 web_search 同键）。
+**批 3（REQ-072）**：`kb.image.answer_enabled=true` 时候选另带可选内部键
+`image`（图片 caption chunk 自身，路径①）/ `child_images`（父节点文本 chunk 带出的
+其下图片，路径②）——描述符只含 image_id/width/height；`answer_enabled=false` 时
+零查询零键（候选逐字节现状）。
 
 **B15 顺序锁第一半**：写 candidates 前 `filter_candidates`（title+snippet+content，
 guards 经 Send 输入投影进节点——web_search.py 同构；drop 不进不占 ref_no）。包裹在
@@ -32,7 +36,7 @@ detail 通道摘要）；通道活跃时 done extra 携带可选键 `kb_funnel`
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -44,7 +48,7 @@ from app.agent.safety.content_guard import filter_candidates
 from app.agent.safety.config import load_content_guard_config
 from app.rag.retrieval import KbRetriever, kb_channels_enabled
 
-__all__ = ["kb_search"]
+__all__ = ["attach_image_descriptors", "kb_search"]
 
 #: 候选标题兜底（heading_path 空——upload 文档恒有 [doc.title] 轨迹，防御面罕见路径）
 _FALLBACK_TITLE = "知识库内容"
@@ -66,11 +70,23 @@ def _int_or(value: Any, default: int) -> int:
     return value
 
 
-def _candidate_from_row(row: Mapping[str, Any], *, query_index: int, rank: int) -> dict[str, Any]:
-    """通道行 → KB 候选条目（plan §4.1 形态；title=heading_path 尾段）。"""
+def _candidate_from_row(
+    row: Mapping[str, Any],
+    *,
+    query_index: int,
+    rank: int,
+    image: Mapping[str, Any] | None = None,
+    child_images: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """通道行 → KB 候选条目（plan §4.1 形态；title=heading_path 尾段）。
+
+    批 3（REQ-072）：图片 caption chunk 附带内部 `image` 描述符（路径①），父节点
+    文本 chunk 附带其下图片 `child_images`（路径②）。描述符键可省——普通文本
+    chunk 不写键、不置 null（`answer_enabled=false` 时零键=逐字节现状）。
+    """
     content = str(row.get("content") or "")
     path = [str(seg) for seg in (row.get("heading_path") or []) if seg]
-    return {
+    card: dict[str, Any] = {
         "chunk_id": row.get("chunk_id"),
         "kb_doc_id": row.get("kb_doc_id"),
         "node_id": row.get("node_id"),
@@ -84,6 +100,65 @@ def _candidate_from_row(row: Mapping[str, Any], *, query_index: int, rank: int) 
         "search_query_index": query_index,
         "channel_rank": rank,
     }
+    if image:
+        card["image"] = dict(image)
+    if child_images:
+        card["child_images"] = [dict(item) for item in child_images]
+    return card
+
+
+async def attach_image_descriptors(
+    candidates: Sequence[dict[str, Any]],
+    *,
+    retriever: KbRetriever | None,
+    spec: Any,
+    user_id: Any,
+    log_node: str = "kb_search",
+) -> None:
+    """按候选行原地挂接 KB 图片描述符（REQ-072 批 3 共享助手）。
+
+    `kb_search`（常规检索路径）与 `kb_gate`（B22 enforce 门注入候选——阶段 2 不跑
+    kb_search，门载荷候选是 state.candidates 唯一来源，2026-12-09 缺陷修复）共用，
+    保证两条候选来源挂接口径一致：
+    - `kb.image.answer_enabled` 严格门：false/缺节/非 Mapping → 零查询零键（G3）；
+    - 路径①：`kb_images.chunk_id == 候选 chunk_id` → `image`（caption chunk 自身）；
+    - 路径②：`kb_images.parent_node_id == 候选 node_id`（同 doc）→ `child_images`；
+    - 查询失败吞掉 + AgentLog WARN（图片是附属面，不阻断检索/门判定）；
+    - 无描述符不写键（不置 null——候选逐字节现状口径）。
+    """
+    kb_section = spec.get("kb") if isinstance(spec, Mapping) else None
+    image_section = kb_section.get("image") if isinstance(kb_section, Mapping) else None
+    if not (
+        isinstance(image_section, Mapping) and image_section.get("answer_enabled") is True
+    ):
+        return
+    if retriever is None or not candidates:
+        return
+    try:
+        own_images, child_images = await retriever.image_descriptors(
+            candidates, user_id=user_id
+        )
+    except Exception as exc:  # noqa: BLE001 —— 描述符失败不阻断检索
+        from app.core.logger import AgentLog
+
+        AgentLog(
+            message=f"{log_node} 图片描述符查询失败（{type(exc).__name__}）——出图面跳过",
+            graph="fast",
+            node=log_node,
+        ).warning()
+        return
+    for card in candidates:
+        if not isinstance(card, dict):
+            continue
+        image = own_images.get(str(card.get("chunk_id") or ""))
+        if image:
+            card["image"] = dict(image)
+        doc_id = card.get("kb_doc_id")
+        node_id = card.get("node_id")
+        if doc_id and node_id:
+            children = child_images.get((str(doc_id), str(node_id)))
+            if children:
+                card["child_images"] = [dict(item) for item in children]
 
 
 async def kb_search(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
@@ -170,11 +245,16 @@ async def kb_search(state: Any, config: RunnableConfig | None = None) -> dict[st
         else:
             vec_rows = outcome
 
-    candidates = [
-        _candidate_from_row(row, query_index=index, rank=rank)
-        for rows in (bm_rows, vec_rows)
-        for rank, row in enumerate(rows, start=1)
-    ]
+    candidates = []
+    for rows in (bm_rows, vec_rows):
+        for rank, row in enumerate(rows, start=1):
+            candidates.append(_candidate_from_row(row, query_index=index, rank=rank))
+    # 批 3（REQ-072）：KB 图片描述符挂接（answer_enabled 严格门——false 时零查询
+    # 零键，候选逐字节现状=G3；查询失败吞掉不阻断检索）。与 kb_gate 门注入路径
+    # 共享同一助手（2026-12-09 enforce 轮零出图缺陷修复）。
+    await attach_image_descriptors(
+        candidates, retriever=retriever, spec=spec, user_id=user_id, log_node="kb_search"
+    )
     # B15 顺序锁第一半：过滤先于写 candidates（drop 不进不占 ref_no）
     guards = load_content_guard_config(spec if isinstance(spec, Mapping) else None)
     candidates, filter_errors = filter_candidates(candidates, guards, stage="search")

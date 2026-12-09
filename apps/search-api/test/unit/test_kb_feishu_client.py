@@ -1055,3 +1055,63 @@ def test_lark_guardrail_sheet_paths_exist() -> None:
     assert c.sheets.v3.spreadsheet_sheet.query is not None
     req = BaseRequest.builder().http_method(HttpMethod.GET).token_types({AccessTokenType.TENANT}).build()
     assert req.http_method == HttpMethod.GET
+
+
+# ---------------------------------------------------------------------------
+# 云文档素材临时下载 URL（drive media.batch_get_tmp_download_url）
+#
+# KB 图片管线批 2（REQ-072/A58）A3 形态：后端持 tenant token 换 24h 单文件临时 URL
+# 交给沙箱直连——本通道是**生产唯一素材获取入口**（直连 media.download 零调用点，
+# AST 哨兵 test_kb_image_sandbox 锁死）。
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_tmp_download_url_returns_url_for_token() -> None:
+    class _TmpUrl:
+        def __init__(self, token: str, url: str) -> None:
+            self.file_token = token
+            self.tmp_download_url = url
+
+    class _Data:
+        def __init__(self) -> None:
+            self.tmp_download_urls = [
+                _TmpUrl("tok-1", "https://internal-api-drive-stream.feishu.cn/file/x")
+            ]
+
+    class _Media:
+        def __init__(self) -> None:
+            self.requests: list[Any] = []
+
+        def batch_get_tmp_download_url(self, request: Any) -> _Resp:
+            self.requests.append(request)
+            return _Resp(code=0, data=_Data())
+
+    media = _Media()
+    sdk = _FakeLark(media=media)
+    url = await _client(sdk).get_tmp_download_url("tok-1")
+
+    assert url == "https://internal-api-drive-stream.feishu.cn/file/x"
+    assert len(media.requests) == 1
+    assert list(getattr(media.requests[0], "file_tokens", []) or []) == ["tok-1"]
+
+
+@pytest.mark.asyncio
+async def test_get_tmp_download_url_error_redacted_and_empty_list_rejected() -> None:
+    class _MediaErr:
+        def batch_get_tmp_download_url(self, request: Any) -> _Resp:
+            return _Resp(code=1061004, msg=f"denied secret={fc_get_secret()}")
+
+    with pytest.raises(FeishuClientError) as exc:
+        await _client(_FakeLark(media=_MediaErr())).get_tmp_download_url("tok")
+    assert fc_get_secret() not in str(exc.value)
+
+    class _DataEmpty:
+        tmp_download_urls: list[Any] = []
+
+    class _MediaEmpty:
+        def batch_get_tmp_download_url(self, request: Any) -> _Resp:
+            return _Resp(code=0, data=_DataEmpty())
+
+    with pytest.raises(FeishuClientError):
+        await _client(_FakeLark(media=_MediaEmpty())).get_tmp_download_url("tok")

@@ -17,6 +17,19 @@ from starlette.responses import Response
 from app.core.logger.log_record import request_id_var
 from app.core.logger.request_log import RequestLog
 
+#: 票据载于路径的端点前缀（/internal/kb-image/{ticket}/lease|content）——日志脱敏：
+#: 票据是单次鉴权因子（ARCH §10 R51），**日志零票据**（只留端点尾段与占位符）。
+_TICKET_PATH_PREFIX = "/internal/kb-image/"
+
+
+def _redact_path(path: str) -> str:
+    """路径日志脱敏：`/internal/kb-image/<ticket>/<action>` → 票据段置 `***`。"""
+    if not path.startswith(_TICKET_PATH_PREFIX):
+        return path
+    rest = path[len(_TICKET_PATH_PREFIX) :]
+    _ticket, _separator, tail = rest.partition("/")
+    return f"{_TICKET_PATH_PREFIX}***/{tail}" if tail else f"{_TICKET_PATH_PREFIX}***"
+
 
 async def logging_middleware(
     request: Request, call_next: RequestResponseEndpoint
@@ -26,7 +39,7 @@ async def logging_middleware(
     log = RequestLog(
         message="请求完成",
         method=request.method,
-        path=request.url.path,
+        path=_redact_path(request.url.path),
         client_ip=request.client.host if request.client else "unknown",
     )
     request.state.request_log = log  # 供异常处理器等处按级补记

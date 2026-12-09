@@ -262,6 +262,11 @@ class KbSettings(BaseSettingsWithEnv):
     # 写 parse_meta.heading_review。false=完全等价旧管线（零降级、零回落、不写
     # 该 parse_meta 键）——回退门。
     pdf_heading_review: bool = True
+    # KB 图片管线批 2（REQ-072/A58；nacos-config §3 v1.63 `.env` 新键）：沙箱视角的
+    # 后端中继源（.env 档：改需重启；非 Nacos 键、非密钥）。容器内访问宿主后端用
+    # host.docker.internal，宿主直跑改 http://127.0.0.1:8300。只取 host 名进沙箱
+    # egress 放行（NetworkRule 无端口粒度）。
+    image_relay_origin: str = "http://host.docker.internal:8300"
     model_config = {"env_prefix": "KB_"}
 
     @field_validator("allowed_types", mode="before")

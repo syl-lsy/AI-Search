@@ -1,0 +1,5 @@
+（M6）把本轮确认的稳定事实合并进用户 profile（Markdown，≤{{profile_max_tokens}} token）……
+当前 profile：
+{{profile_block}}
+本轮事实：
+{{facts_block}}

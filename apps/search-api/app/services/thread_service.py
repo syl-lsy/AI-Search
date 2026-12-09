@@ -343,6 +343,14 @@ class ThreadService(BaseService):
           ON DELETE CASCADE 链清 turn_events / sources / turn_feedback 及后续 snapshots /
           M4 offload_chunks），**再删 threads**（借 artifacts 链）；不改 turns.thread_id
           FK 定义（保持无级联，防误删线程留孤儿 turns 的结构性风险）；
+          **memory_extraction_jobs 随 FK ON DELETE CASCADE 清（迁移 0024）**；
+        - 记忆抽取窗口（2026-12-09 用户裁决接受，非缺陷；权威口径见 contract
+          memory-data-model.md §4.2 v1.9 注）：删线程会**级联终止**该线程 running/pending
+          的抽取任务（worker 读到 row 为 None 后静默收尾=**任务放弃**；已写入 store 的
+          记忆条目保留）；**审计/usage 可能缺账**——job 行删除后 worker 再写
+          memory_events 会撞 job_id FK 被 best-effort WARN 吞掉，completed 任务的
+          usage/candidates/applied 随线程删除不可恢复；既有 memory_events 行保留但
+          job_id 被 SET NULL（到任务溯源断开）；
         - MinIO 对象 best-effort 前缀清理（D-04）：失败只 WARN 不回滚（object_cleanup）。
         归档态线程可直接删除（归档不是「进行中」）。
 

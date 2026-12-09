@@ -86,7 +86,11 @@ class MemoryExtractionJob(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column()  # 裸 uuid（无 FK，随 DDL 契约）
-    thread_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("threads.id"))
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("threads.id", ondelete="CASCADE")
+    )
+    # 0024：job 行是纯线程从属物，删线程级联清理（修复删线程撞裸 FK 500；
+    # memory-data-model.md §4.2 v1.9）
     # thread_idle | new_thread | manual | startup_recover（列名不用 trigger：PG 保留字）
     trigger_type: Mapped[str] = mapped_column(String(16))
     # pending | running | completed | failed | skipped（skipped=无新内容；增量输入

@@ -144,13 +144,13 @@ async def test_p1_write_endpoints_registered() -> None:
     }
     missing = present - routes
     assert not missing, f"P1 写面路由缺失：{sorted(missing)}"
-    # 批次 6 红线：extraction jobs 三端点仍不存在
-    extraction_absent = {
+    # M6 批次 6（MB4 交付）：extraction jobs 三端点已注册（§4.12~4.14 翻面）
+    extraction_present = {
         ("/api/v1/memory/extraction/jobs", ("GET",)),
         ("/api/v1/memory/extraction/jobs", ("POST",)),
         ("/api/v1/memory/extraction/jobs/{job_id}", ("GET",)),
     }
-    assert routes.isdisjoint(extraction_absent)
+    assert extraction_present <= routes
 
 
 # ---- §4.3 列表（信封 face / 参数透传 / 校验） ----

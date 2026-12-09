@@ -8,10 +8,13 @@ import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 
 import ImageCardRow from '@/components/answer/ImageCardRow.vue'
+import { i18n } from '@/i18n'
 import type { TurnImageItem } from '@/types/api'
 
 function mountRow(images: TurnImageItem[]) {
-  return mount(ImageCardRow, { props: { images } })
+  // v1.54 起 ImageCardRow 消费 answer.kbImageAlt/kbImageUnavailable（origin:"kb" 分支）——
+  // 挂载面补 i18n 插件（断言面零变更，web 分支口径原样）
+  return mount(ImageCardRow, { props: { images }, global: { plugins: [i18n] } })
 }
 
 describe('ImageCardRow（REQ-004 / v1.12 键可省口径）', () => {

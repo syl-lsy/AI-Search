@@ -55,7 +55,7 @@ from app.agent.nodes.kb_literal_vet import (
     extract_proper_terms,
     literal_vet_outcome,
 )
-from app.agent.nodes.kb_search import _candidate_from_row
+from app.agent.nodes.kb_search import _candidate_from_row, attach_image_descriptors
 from app.agent.nodes.merge_dedupe import rrf_fuse_kb
 from app.agent.safety.content_guard import ContentGuardConfig, filter_candidates
 from app.agent.safety.config import load_content_guard_config
@@ -893,13 +893,27 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
         payload = None  # no_hit 轻量无载荷（data-model §1.20 gate_payload null）
     else:
         action = "hybrid" if shadow else "await"
+        kb_candidates = _dedupe_candidates(results)
+        if action == "await":
+            # 2026-12-09 缺陷修复（REQ-072 × B22 enforce 轮零出图）：阶段 2 kb_only
+            # 不跑 kb_search（route_by_approval 直达 merge_dedupe），门载荷候选是
+            # state.candidates 唯一来源——描述符必须在此挂接（与 kb_search 共享同一
+            # 助手，候选行同出自 `_candidate_from_row`）。shadow 无注入消费面，不
+            # 白跑描述符查询（行为面零触碰）。
+            await attach_image_descriptors(
+                kb_candidates,
+                retriever=retriever,
+                spec=spec,
+                user_id=state.get("user_id"),
+                log_node="kb_gate",
+            )
         payload = {
             "schema_version": GATE_PAYLOAD_SCHEMA_VERSION,
             "rewritten_queries": queries,
             "query_type": query_type,
             "time_range": state.get("time_range"),
             "query_lang": state.get("query_lang"),
-            "kb_candidates": _dedupe_candidates(results),
+            "kb_candidates": kb_candidates,
         }
 
     # 判定面留痕帧（第二帧 stage(rewrite,done)——同 key 多次出现合法 §7.2）

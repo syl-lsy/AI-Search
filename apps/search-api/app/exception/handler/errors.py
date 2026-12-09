@@ -29,7 +29,7 @@ from app.exception.kb import (
     KbImportJobActiveException,
     KbUrlInvalidException,
 )
-from app.exception.memory import MemoryDisabledException
+from app.exception.memory import MemoryDisabledException, MemoryJobConflictException
 from app.exception.not_found import NotFoundException
 from app.exception.snapshot import SnapshotNotFoundException
 from app.exception.webhook import BenchmarkRunConflictException, WebhookUnauthorizedException
@@ -85,8 +85,11 @@ ERROR_MAP: dict[type, tuple[str, int, str]] = {
     KbImportJobActiveException: ("409007", 409, "已有进行中的知识库导入任务"),
     # 记忆域（memory-api.md §5.3 错误码增量，M5 批次 1 MB1 注册）：403001=
     # memory_enabled=false 的写入面确定性拒绝；v1.6 起同码覆盖「画像功能未开启」
-    # （profile_enabled=false，api.md v1.32）——409004（抽取任务冲突）随 MB4 注册
+    # （profile_enabled=false，api.md v1.32）——409004（抽取任务冲突，§5.3 逐字
+    # 「该线程已有进行中的记忆抽取任务」）随 M6 批次 6 MB4 注册（预查 + DB 部分
+    # 唯一索引 uq_mem_jobs_thread_active 双防线）
     MemoryDisabledException: ("403001", 403, "记忆功能已关闭"),
+    MemoryJobConflictException: ("409004", 409, "该线程已有进行中的记忆抽取任务"),
     FeishuNotConfiguredException: ("500001", 500, "内部错误"),
     Exception: ("500001", 500, "服务器内部错误"),
 }

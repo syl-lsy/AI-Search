@@ -18,6 +18,7 @@ restore、conflicts ×2 九端点真 HTTP 正向契约断言（创建/编辑经�
 """
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -559,12 +560,168 @@ def test_p1_conflicts_list_and_resolve_contract() -> None:
         _teardown(conn)
 
 
-def test_p1_extraction_jobs_still_not_served() -> None:
-    """批次 6 红线保留：extraction jobs ×3 路由面不存在（§4.12~4.14 归批次 6）。"""
-    with httpx.Client(base_url=BASE_URL, timeout=30) as client:
-        assert client.get("/api/v1/memory/extraction/jobs").status_code == 404
-        assert client.get(f"/api/v1/memory/extraction/jobs/{uuid.uuid4()}").status_code == 404
-        assert client.post(
-            "/api/v1/memory/extraction/jobs", json={"thread_id": str(uuid.uuid4())}
-        ).status_code == 404
+def _seed_job_thread(cursor: Any, *, turn_specs: list[dict[str, Any]]) -> str:
+    """直种 threads/turns 行（内联单行 SQL + %s 参数元组——零拼接零 f-string）。
+
+    turn_specs 形态：{"incognito": bool, "cancel_reason": str|None, "answer": bool}。
+    """
+    thread_id = str(uuid.uuid4())
+    cursor.execute(
+        "INSERT INTO threads (id, user_id, title) VALUES (%s, %s, %s)",
+        (thread_id, _SEED_USER_ID, "MB4 jobs e2e 线程"),
+    )
+    for spec in turn_specs:
+        cursor.execute(
+            "INSERT INTO turns (id, thread_id, user_id, mode, status, query, answer_md, "
+            "chat_model_key, model_name, incognito, cancel_reason) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                str(uuid.uuid4()),
+                thread_id,
+                _SEED_USER_ID,
+                "fast",
+                "canceled" if spec.get("cancel_reason") else "completed",
+                "MB4 e2e 测试问题？",
+                "MB4 e2e 测试答案。" if spec.get("answer") else None,
+                "qwen",
+                "e2e-model",
+                bool(spec.get("incognito", False)),
+                spec.get("cancel_reason"),
+            ),
+        )
+    return thread_id
+
+
+def _cleanup_job_thread(cursor: Any, thread_id: str) -> None:
+    """jobs/turns/threads 逆 FK 序清场（全部参数绑定；memory 四表随用例尾清）。"""
+    cursor.execute("DELETE FROM memory_extraction_jobs WHERE thread_id = %s", (thread_id,))
+    cursor.execute("DELETE FROM turns WHERE thread_id = %s", (thread_id,))
+    cursor.execute("DELETE FROM threads WHERE id = %s", (thread_id,))
+
+
+def test_p1_extraction_jobs_contract() -> None:
+    """批次 6 翻面（MB4 交付）：extraction jobs ×3 真路由正向契约断言（§4.12~4.14）。
+
+    断言面（全部真 HTTP + 真服务进程 + 真 worker 全链）：
+    - GET jobs 列表：200 信封 face {total, items[]}；
+    - GET jobs/{random}：404 + 404001（域错误码，非框架 404——翻面核心）；
+    - POST jobs：404001（线程不存在）→ 403001（memory_enabled=false，finally 还原）；
+    - POST jobs 201 {job_id, status:"pending"}：无痕+rollback 轮线程 → worker 消费至
+      skipped（无痕输入物理过滤的零 LLM 全链证明）+ 详情 face（applied/input_turn_ids
+      在、candidates 不进 API）；
+    - POST 二连发：409004（活动任务互斥——真活动窗内断言，poll 至终态后清场）。
+    """
+    conn = _connect()
+    conn.autocommit = True
+    cursor = conn.cursor()
+    seeded_threads: list[str] = []
+    try:
+        _delete_prefix(cursor, _MEM_PREFIX)
+        _restore_settings_defaults()
+        with httpx.Client(base_url=BASE_URL, timeout=30) as client:
+            # 列表 face
+            listing = client.get("/api/v1/memory/extraction/jobs?limit=50&offset=0")
+            assert listing.status_code == 200
+            assert listing.json()["code"] == "0"
+            assert set(listing.json()["data"]) == {"total", "items"}
+            # 详情：不存在 → 404001（域错误码）
+            missing = client.get(f"/api/v1/memory/extraction/jobs/{uuid.uuid4()}")
+            assert missing.status_code == 404
+            assert missing.json()["code"] == "404001"
+            # 手动触发：线程不存在 → 404001
+            absent = client.post(
+                "/api/v1/memory/extraction/jobs", json={"thread_id": str(uuid.uuid4())}
+            )
+            assert absent.status_code == 404
+            assert absent.json()["code"] == "404001"
+            # 先种真实线程（404001 优先于 403001——§4.14 错误列表顺序，service 层
+            # 先判线程存在性再判开关；不存在的线程无论开关恒 404001）
+            incognito_thread = _seed_job_thread(
+                cursor,
+                turn_specs=[
+                    {"incognito": True, "answer": True},
+                    {"incognito": False, "cancel_reason": "rolled_back", "answer": False},
+                ],
+            )
+            seeded_threads.append(incognito_thread)
+            # 手动触发：memory_enabled=false → 403001（真实线程——隔离开关错误码面）
+            off = client.put("/api/v1/memory/settings", json={"memory_enabled": False})
+            assert off.status_code == 200
+            disabled = client.post(
+                "/api/v1/memory/extraction/jobs", json={"thread_id": incognito_thread}
+            )
+            assert disabled.status_code == 403
+            assert disabled.json()["code"] == "403001"
+            client.put("/api/v1/memory/settings", json={"memory_enabled": True})
+            assert client.get("/api/v1/memory/settings").json()["data"]["memory_enabled"] is True
+            # 201 + worker 全链至 skipped（增量全无痕/rollback → 无新内容语义）
+            created = client.post(
+                "/api/v1/memory/extraction/jobs", json={"thread_id": incognito_thread}
+            )
+            assert created.status_code == 201
+            assert created.json()["code"] == "0"
+            job_id = created.json()["data"]["job_id"]
+            # 增量全为无痕/rollback 轮 → 建行即 skipped（无新内容语义，§3.3——201
+            # 响应投真实终态；§4.14 示例 face 的 "pending" 为有输入任务形态）
+            assert created.json()["data"]["status"] == "skipped"
+            detail = client.get(f"/api/v1/memory/extraction/jobs/{job_id}")
+            assert detail.status_code == 200
+            data = detail.json()["data"]
+            assert set(data) == {
+                "job_id", "thread_id", "trigger_type", "status", "input_turn_count",
+                "applied_count", "fail_reason", "usage", "started_at", "finished_at",
+                "created_at", "applied", "input_turn_ids",
+            }
+            assert data["input_turn_ids"] == []  # 无痕/rollback 物理不进输入
+            assert data["input_turn_count"] == 0  # input_turn_count 只计非无痕轮
+            assert "candidates" not in data  # candidates 原始输出不进 API
+            # worker 异步消费至 skipped（有界等待——零 LLM 依赖的快速路径）
+            final_status: str | None = None
+            for _ in range(60):
+                probe = client.get(f"/api/v1/memory/extraction/jobs/{job_id}")
+                final_status = probe.json()["data"]["status"]
+                if final_status in ("completed", "failed", "skipped"):
+                    break
+                time.sleep(0.5)
+            assert final_status == "skipped", f"worker 未至 skipped：{final_status}"
+            skipped_detail = client.get(f"/api/v1/memory/extraction/jobs/{job_id}").json()["data"]
+            assert skipped_detail["finished_at"] is not None
+            assert skipped_detail["applied"] == []
+
+            # 409004：活动任务互斥（增量含真轮 → 任务活动窗内二连发）
+            real_thread = _seed_job_thread(
+                cursor, turn_specs=[{"incognito": False, "answer": True}]
+            )
+            seeded_threads.append(real_thread)
+            first = client.post(
+                "/api/v1/memory/extraction/jobs", json={"thread_id": real_thread}
+            )
+            assert first.status_code == 201
+            second = client.post(
+                "/api/v1/memory/extraction/jobs", json={"thread_id": real_thread}
+            )
+            assert second.status_code == 409, second.text
+            assert second.json()["code"] == "409004"
+            # 首任务 poll 至终态（真 LLM 管道——结构性断言，终态任意三种皆合法）
+            terminal: str | None = None
+            for _ in range(120):
+                probe = client.get(
+                    f"/api/v1/memory/extraction/jobs/{first.json()['data']['job_id']}"
+                )
+                terminal = probe.json()["data"]["status"]
+                if terminal in ("completed", "failed", "skipped"):
+                    break
+                time.sleep(0.5)
+            assert terminal in ("completed", "failed", "skipped"), f"未终态：{terminal}"
+    finally:
+        for thread_id in seeded_threads:
+            _cleanup_job_thread(cursor, thread_id)
+        # store 域清场（真实管道任务可能落记忆条目/profile——本文件种子 prefix 定界）
+        for prefix in (_MEM_PREFIX, _PROFILE_PREFIX):
+            _delete_prefix(cursor, prefix)
+        cursor.execute("DELETE FROM memory_events", ())
+        cursor.execute("DELETE FROM user_memory_settings WHERE user_id = %s", (_SEED_USER_ID,))
+        conn.commit()
+        conn.close()
+        _restore_settings_defaults()
 

@@ -38,8 +38,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import asyncio
+import uuid
 
-from sqlalchemy import text as sql_text
+from sqlalchemy import select, text as sql_text, tuple_
 
 from app.agent.nodes.kb_literal_vet import LITERAL_VET_TIMEOUT_S, literal_match_forms
 from app.db.session import get_session_factory
@@ -358,6 +359,103 @@ class KbRetriever:
         语义归探测侧）。查询完成即 `status="ok"`，失败/超时异常上抛。"""
         flags = await self.literal_exists_batch([list(terms)], user_id=user_id)
         return LiteralCheck(status="ok", present=bool(flags[0]))
+
+    async def image_descriptors(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        user_id: Any,
+    ) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], list[dict[str, Any]]]]:
+        """KB 候选 → 图片描述符（REQ-072 批 3，api.md v1.58 §7.2 `origin:"kb"`）。
+
+        两条触发路径（img-OQ-04 缺省裁决）：
+        - 路径①：命中 chunk 自身就是图片 caption chunk → `kb_images.chunk_id == chunk_id`；
+        - 路径②：命中 chunk 是图片的父节点文本 chunk → `kb_images.parent_node_id ==
+          node_id`（范围钉死直接父子；查询走 `(doc_id, parent_node_id)` 复合索引）。
+
+        返回 `(own, by_parent)`：`own[chunk_id] = {image_id,width,height}`；
+        `by_parent[(doc_id,node_id)] = [descriptor, ...]`。只取 `status="stored"` 且
+        `user_id` 归属行（越权/未落桶不出图）。描述符只含对外可投影键——对象键/
+        token/sha 不进入响应面。
+        """
+        from app.db.models.kb_image import KbImage  # noqa: PLC0415
+
+        chunk_ids: list[uuid.UUID] = []
+        pairs: list[tuple[uuid.UUID, str]] = []
+        for item in candidates:
+            if not isinstance(item, Mapping):
+                continue
+            chunk_id = item.get("chunk_id")
+            if chunk_id:
+                try:
+                    chunk_ids.append(uuid.UUID(str(chunk_id)))
+                except (ValueError, AttributeError, TypeError):
+                    pass
+            doc_id = item.get("kb_doc_id")
+            node_id = item.get("node_id")
+            if doc_id and isinstance(node_id, str) and node_id:
+                try:
+                    pairs.append((uuid.UUID(str(doc_id)), node_id))
+                except (ValueError, AttributeError, TypeError):
+                    pass
+        chunk_ids = list(dict.fromkeys(chunk_ids))
+        pairs = list(dict.fromkeys(pairs))
+        if not chunk_ids and not pairs:
+            return {}, {}
+        own: dict[str, dict[str, Any]] = {}
+        by_parent: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        async with self._session_factory() as session:
+            if chunk_ids:
+                rows = (
+                    await session.execute(
+                        select(
+                            KbImage.chunk_id,
+                            KbImage.id,
+                            KbImage.width,
+                            KbImage.height,
+                        ).where(
+                            KbImage.user_id == uuid.UUID(str(user_id)),
+                            KbImage.status == "stored",
+                            KbImage.chunk_id.in_(chunk_ids),
+                        )
+                    )
+                ).all()
+                for chunk_id, image_id, width, height in rows:
+                    if chunk_id is not None:
+                        own[str(chunk_id)] = _image_descriptor(image_id, width, height)
+            if pairs:
+                rows = (
+                    await session.execute(
+                        select(
+                            KbImage.doc_id,
+                            KbImage.parent_node_id,
+                            KbImage.id,
+                            KbImage.width,
+                            KbImage.height,
+                        )
+                        .where(
+                            KbImage.user_id == uuid.UUID(str(user_id)),
+                            KbImage.status == "stored",
+                            tuple_(KbImage.doc_id, KbImage.parent_node_id).in_(pairs),
+                        )
+                        .order_by(KbImage.created_at.asc(), KbImage.id.asc())
+                    )
+                ).all()
+                for doc_id, parent_node_id, image_id, width, height in rows:
+                    if parent_node_id:
+                        by_parent.setdefault((str(doc_id), str(parent_node_id)), []).append(
+                            _image_descriptor(image_id, width, height)
+                        )
+        return own, by_parent
+
+
+def _image_descriptor(image_id: Any, width: Any, height: Any) -> dict[str, Any]:
+    descriptor: dict[str, Any] = {"image_id": str(image_id)}
+    if isinstance(width, int) and not isinstance(width, bool):
+        descriptor["width"] = width
+    if isinstance(height, int) and not isinstance(height, bool):
+        descriptor["height"] = height
+    return descriptor
 
 
 def get_kb_retriever() -> KbRetriever:

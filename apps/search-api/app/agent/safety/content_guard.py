@@ -224,6 +224,12 @@ async def filter_image_items(
     def _batch() -> list[bool]:
         verdicts: list[bool] = []
         for item in items:
+            # S8（REQ-072 批 3）：KB 图片条目 url 为同源相对路径
+            # `/api/v1/kb/images/{uuid}`（服务端固定模板生成、非外部 URL、无 SSRF
+            # 面）——显式豁免 url_guard；web 条目路径逐字节不变（AST/单测双锁）。
+            if item.get("origin") == "kb":
+                verdicts.append(True)
+                continue
             ok = True
             for key in ("url", "source_url"):
                 value = item.get(key)

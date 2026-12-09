@@ -5,6 +5,9 @@
  *   - AnswerActions 更多操作菜单「导出 Markdown」= 单答案 .md（内容 = answer_md）；
  *   - App 顶栏「导出 Markdown」= 整线程 .md（# 线程标题 + 每轮 ## 问：{question} +
  *     answer_md + 来源区（[n] url 标题列表，无来源轮省略））。
+ * 导出图片口径（img-OQ-08 缺省裁决，KB 图片管线批 4）：**KB 图不进导出报告**——导出为
+ * markdown（answer_md 本身零图片标记），同源图片路径（/api/v1/kb/images/{image_id}）离开
+ * 服务即失效，不嵌 base64；本工具零图片消费面（如实注记，非实现缺口）。
  * 分享 = 复制会话链接（origin + /thread/{threadId}；自用无公开分享后端——已定案，
  * 偏离 Perplexity 公开链接形态），AnswerActions 与 App 顶栏同款接线。
  */

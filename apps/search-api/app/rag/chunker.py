@@ -206,6 +206,9 @@ class Chunk:
     char_end: int
     content_hash: str
     oversized: bool = False
+    #: 图片 caption chunk 的 `kb_images.id`（data-model §1.8 可选第八键 `meta.image_id`；
+    #: 普通文本 chunk 恒 None——键可省不置 null，批 3）
+    image_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1033,6 +1036,19 @@ def chunk_document(
     for node in _walk_document(doc):
         if node.type is IrNodeType.HEADING:
             state.heading_enter(node)
+            continue
+        if (
+            node.type is IrNodeType.IMAGE
+            and str(node.meta.get("raw_type") or "") == "feishu.image"
+        ):
+            # **仅飞书 image(27) 节点排除在正文与 content_hash 清单之外**（ARCH §10
+            # R53——KB 图片管线批 2）：回填会改写其 meta（placeholder/minio_key/宽高），
+            # 若参与 hash 则同一文档两次拉取恒异 → 每轮同步恒判「变更」级联重导死循环。
+            # caption 文本走批 3 独立通道（pipeline 侧发 chunk），不经本切分层；关闭态
+            # 与开启态对同一文档算出同一 hash（同步 diff 恒定性）。**P1-1 收窄**：其余
+            # IMAGE 节点（如 markdown.image 带文本载荷）维持原路径成 chunk 并计入 hash
+            # ——排除面只针对飞书素材占位（评审复现 HEAD/工作树差异）。
+            state.skipped_units += 1
             continue
         unit = _make_unit(node, flat_len, breaks)
         if unit is None:

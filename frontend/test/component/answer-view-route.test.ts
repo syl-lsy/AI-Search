@@ -953,3 +953,77 @@ describe('B22 HITL 审批门接线（v1.40 批次 3 第三段：刷新恢复弹�
     expect(wrapper!.find('[data-testid="approval-recall-strip"]').exists()).toBe(false)
   })
 })
+
+describe('kbImageHitTimer 卸载清理（KB 图片管线评审 P3——防跨轮定时器泄漏）', () => {
+  /** KB 图轮：sources[0].ref_no=1 + images origin:"kb" ref_no=1——[n] 点击同时命中来源卡与 KB 图锚点（§3 images 行 v1.54 反向高亮） */
+  const turnDetailFastWithKbImage: typeof turnDetailFastCompleted = {
+    ...turnDetailFastCompleted,
+    images: [
+      {
+        url: '/api/v1/kb/images/b2c3d4e5-0000-4000-8000-000000000003',
+        origin: 'kb',
+        ref_no: 1,
+        title: '检索融合架构图',
+        width: 1024,
+        height: 768,
+      },
+    ],
+  }
+
+  it('点 [1] 反向高亮 KB 图（1600ms 定时器排程）→ 组件卸载清空全部高亮定时器', async () => {
+    mockedGet.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/models') return modelsFixture
+      if (url === '/api/v1/threads') return threadListFixture
+      if (url === `/api/v1/threads/${THREAD_ID_B}`) {
+        return {
+          thread_id: THREAD_ID_B,
+          title: THREAD_TITLE_B,
+          mode_summary: 'fast',
+          turn_count: 1,
+          has_artifacts: false,
+          created_at: '2026-10-30T10:00:00Z',
+          updated_at: '2026-10-30T10:03:21Z',
+          turns: [
+            { turn_id: TURN_ID_FAST, mode: 'fast', status: 'completed', query: turnDetailFastWithKbImage.query, query_lang: 'zh', has_report: false, degraded: false, duration_ms: 7_420, created_at: '2026-10-30T10:00:00Z' },
+          ],
+        }
+      }
+      if (url === `/api/v1/turns/${TURN_ID_FAST}`) return turnDetailFastWithKbImage
+      throw new Error(`unexpected GET ${url}`)
+    })
+    // attachTo：onCite 的 KB 图反向高亮分支走 document.querySelector（§3 v1.54 轮作用域）——
+    // VTU 缺省游离树上 document 查询不可达（来源卡路径走 panelEl 组件域查询故无此约束），
+    // 须真实 document 语义（app.test.ts 焦点断言同款先例）
+    wrapper = mount(App, { global: { plugins: [createPinia(), router, i18n] }, attachTo: document.body })
+    await router.push(`/thread/${THREAD_ID_B}`)
+    await flushPromises()
+
+    // 前置：KB 图锚点渲染（isKbImageUrl 形态放行 + ref_no 注入 data-kb-image；store 回填 detail.images）
+    expect(wrapper.find('[data-kb-image="1"]').exists()).toBe(true)
+
+    // 点击窗口内 1600ms 高亮定时器监控（真实定时器透传 spy；16ms rAF 桩等其余定时器不在断言面）
+    const setSpy = vi.spyOn(globalThis, 'setTimeout')
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout')
+    try {
+      await wrapper.find('sup.cite').trigger('click')
+      await flushPromises()
+      const kbAnchor = wrapper.find('[data-kb-image="1"]')
+      expect(kbAnchor.classes()).toContain('cite-hit') // 前置：反向高亮已注入（定时器已排程）
+
+      const scheduled = setSpy.mock.results
+        .filter((_, i) => setSpy.mock.calls[i]?.[1] === 1_600)
+        .map((r) => r.value)
+      expect(scheduled).toHaveLength(2) // 来源卡高亮 citeHitTimer + KB 图反向高亮 kbImageHitTimer
+
+      wrapper.unmount()
+      wrapper = null
+      const cleared = clearSpy.mock.calls.map((c) => c[0])
+      for (const handle of scheduled) {
+        expect(cleared).toContain(handle) // 卸载即清——kbImageHitTimer 不跨轮泄漏
+      }
+    } finally {
+      setSpy.mockRestore()
+      clearSpy.mockRestore()
+    }
+  })
+})

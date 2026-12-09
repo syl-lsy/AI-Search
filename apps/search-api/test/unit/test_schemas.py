@@ -8,7 +8,8 @@
 - 分期口径恒值（用户裁决 2026-11-08）：TurnDetail.incognito 恒 false / followups 恒 null
   ——真实值分别自 M5（0005）/ 0009-B7 起；ThreadDetail.has_artifacts 已转真实投影
   （service 层 EXISTS artifacts，0002-M2 落地后；DTO 缺省仍 false）；
-  memory_hits 不在 TurnDetail（api.md §2.5「M5 及之前无此字段」，评审 P2 勘误移除）；
+  memory_hits 在 TurnDetail（api.md §2.5 v1.1——M6 记忆 P1 REQ-040 起返回，
+  M6 批次 6 落型；缺省=空命中形态）；
 - TurnDetail/SourceBrief/StageBrief 与 api.md §2.5 示例形状一致（sources/stages/usage/error）。
 """
 import pytest
@@ -26,7 +27,6 @@ from app.schemas.thread import (
     TurnSkeleton,
 )
 from app.schemas.turn import (
-    SourceBrief,
     StageBrief,
     TurnCreate,
     TurnDetail,
@@ -284,7 +284,8 @@ def test_turn_detail_defaults_phased_fields():
     # memory_hits 不在 TurnDetail（api.md §2.5「M5 及之前无此字段」，评审 P2 勘误）
     assert detail.incognito is False
     assert detail.followups is None
-    assert "memory_hits" not in TurnDetail.model_fields
+    # §2.5 v1.1（M6 批次 6）：memory_hits 恒在场、缺省空命中形态（无痕轮同形）
+    assert TurnDetail.model_fields["memory_hits"].default_factory is not None
     assert detail.rewritten_queries == []
     assert detail.sources == []
     assert detail.parent_turn_id is None

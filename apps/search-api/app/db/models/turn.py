@@ -1,8 +1,8 @@
-"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009/0015/0019 增补）。
+"""turns 表 ORM（data-model.md §1.3，0001 范围 + 0008/0009/0015/0019/0022 增补）。
 
 0019 的增列 incognito（REQ-036 无痕轮标志，memory-data-model.md §5 v1.2 并入
-0019_m5_memory 落地）；0006 的增列 memory_hits 随对应迁移（0020 族）落地，本文件
-不得提前包含（护栏见 test_db_models.py）；cancel_reason 已随 0008（REQ-042）、
+0019_m5_memory 落地）；0022 的增列 memory_hits（REQ-040，M6 批次 6 MB4——契约
+§5 逻辑名 0006 按防误撞钉注取实施号 0022）；cancel_reason 已随 0008（REQ-042）、
 followups 已随 0009（REQ-046）、query_type 已随 0015（B22 落痕，v1.24）落地。
 status/枚举列一律 varchar 无 CHECK（§4 规则：避开 PG enum 变更痛苦；取值校验在
 schema 层与 service 层）。
@@ -84,6 +84,14 @@ class Turn(Base):
     # 时随请求持久化——记忆注入/显式写入全停、抽取输入排除的唯一门控依据（ADR-M4，
     # 门控矩阵 memory-api.md §0a）。消费面：TurnRunner 门控（MB2）、抽取输入过滤（MB4）。
     incognito: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 记忆命中投影（0022_m6_memory_p1 / memory-data-model.md §5 v1.1，REQ-040）：
+    # 内容 {"profile_used": bool, "items": [{memory_id, text_head(≤80 chars), category,
+    # channel, score}][, "truncated": true]}——TurnRunner 注入完成即写一次（不再变化），
+    # 终态 GET /turns/{id} memory_hits 字段返回（api.md §2.5）；无痕轮恒
+    # {"profile_used": false, "items": []}；存量轮保持 '{}' 缺省（投影侧归一空形态）。
+    memory_hits: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'")
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_ms: Mapped[int | None] = mapped_column(Integer)  # 提交→done

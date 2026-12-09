@@ -14,4 +14,8 @@
 #   docker build -f deploy/sandbox/Dockerfile.python-node \
 #     -t opensandbox-python-node:1.1 deploy/sandbox
 FROM opensandbox-python-node:1.0
-RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ matplotlib numpy pandas
+# Pillow 显式钉版（S13：KB 图片管线沙箱解码/重编码净化器的依赖面）——升级须出
+# 新 tag（1.2…）并复跑镜像依赖审计（make audit 的沙箱步骤），不覆盖已发布 tag。
+# 图片作业脚本头部对 Pillow 缺失/主版本不符判 sandbox_unavailable（fail-closed）。
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
+    matplotlib numpy pandas pillow==13.0.0

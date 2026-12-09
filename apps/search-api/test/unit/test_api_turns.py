@@ -265,12 +265,13 @@ async def test_get_turn_completed_deep_full_shape(overrides: dict) -> None:
     assert data["degraded"] is False
     assert data["export_available"] is True
     # 分期口径（用户裁决 2026-11-08）：incognito 恒 false（M5 列）/ kb_doc_id 恒
-    # null（M3 增列后接真）；memory_hits 不返回
-    # （api.md §2.5「M5 及之前无此字段」，评审 P2 勘误——预置字段已移除）
+    # null（M3 增列后接真）
     assert data["incognito"] is False
     assert data["followups"] is None
     assert data["feedback_helpful"] is None  # 未反馈 = null（§2.5 v1.16，REQ-057）
-    assert "memory_hits" not in data
+    # memory_hits（§2.5 v1.1，M6 批次 6 REQ-040 起返回）：M5 存量轮 '{}' 缺省归一
+    # 空命中形态（无痕轮同形态——api.md §2.5 v1.2 逐字）
+    assert data["memory_hits"] == {"profile_used": False, "items": []}
     assert data["images"] == []  # 零 images 行→§2.5 重建空数组（turn_service._rebuild_images_briefs）
     assert data["error"] is None
     assert data["usage"]["total_tokens"] is None  # usage={}（M1 简化）

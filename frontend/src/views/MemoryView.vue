@@ -42,7 +42,7 @@ import { normalizeError } from '@/api/client'
 import { toast } from '@/composables/toast'
 import { useMemoryStore } from '@/stores/memory'
 import type { MemorySettingsKey } from '@/stores/memory'
-import type { MemoryCategory, MemoryItem } from '@/types/api'
+import type { ExtractionAppliedOp, ExtractionJob, ExtractionJobDetail, ExtractionJobStatus, ExtractionTriggerType, MemoryCategory, MemoryItem } from '@/types/api'
 
 const { t } = useI18n()
 const store = useMemoryStore()
@@ -221,6 +221,146 @@ async function onClearConfirm(scope: 'all' | 'auto'): Promise<void> {
  * 零额外动作；conflicts 清空时冲突区整区自然消失（v-if 驱动） */
 function onConflictResolved(): void {}
 
+/* ---------- D13 抽取任务列表（批次 6，§4.12~4.14 消费面——b3 挂账#7 核销） ---------- */
+
+/** §4.12 任务列表首屏（缺省 limit=50&offset=0 形态；检索筛选 UI 契约未登记不预落）。
+ * 失败 toast 服务端 message（管理面显式呈现——conflicts 同款；空态/列表承载不因此双态）。 */
+async function reloadJobs(): Promise<void> {
+  try {
+    await store.loadJobs()
+  } catch (error) {
+    toast(normalizeError(error).message)
+  }
+}
+
+/** 状态徽标：词条键五域对齐 ExtractionJobStatus 枚举（memory.jobStatus*）+ 着色
+ * （running accent / completed success / failed danger / pending·skipped 中性 outline） */
+const STATUS_CLASS: Record<ExtractionJobStatus, string> = {
+  pending: 'badge-outline',
+  running: 'badge-accent',
+  completed: 'badge-success',
+  failed: 'badge-danger',
+  skipped: 'badge-outline',
+}
+
+function statusText(status: ExtractionJobStatus): string {
+  return t(`memory.jobStatus${status.charAt(0).toUpperCase()}${status.slice(1)}`)
+}
+
+function triggerText(triggerType: ExtractionTriggerType): string {
+  const key =
+    triggerType === 'thread_idle'
+      ? 'memory.triggerIdle'
+      : triggerType === 'new_thread'
+        ? 'memory.triggerNewThread'
+        : triggerType === 'manual'
+          ? 'memory.triggerManual'
+          : 'memory.triggerRecover'
+  return t(key)
+}
+
+/** applied op 徽标：词条四域对齐 AUDN 决策枚举（memory.appliedOp*）+ 着色 */
+const OP_CLASS: Record<ExtractionAppliedOp['op'], string> = {
+  add: 'badge-success',
+  update: 'badge-accent',
+  delete: 'badge-danger',
+  invalidate: 'badge-warning',
+}
+
+function appliedOpText(op: ExtractionAppliedOp['op']): string {
+  return t(`memory.appliedOp${op.charAt(0).toUpperCase()}${op.slice(1)}`)
+}
+
+const jobDateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' })
+function jobDate(iso: string): string {
+  return jobDateFormatter.format(new Date(iso))
+}
+
+/**
+ * usage 元数据投影（FE-2 清偿，2026-12-09 评审）：后端 MemoryJobUsage 两键均可空——
+ * cost_usd 恒 null（M2 先例 USD 通道不可得）→ 仅 tokens 段；cost_usd 非空（契约 §4.12
+ * 示例形态，schema 合法）→ 全量段；双空 → 空串（模板侧整段不渲染，零占位零死分支）。
+ */
+function jobUsageText(job: ExtractionJob): string {
+  const usage = job.usage
+  if (usage === null) return ''
+  if (usage.total_tokens !== null && usage.cost_usd !== null) {
+    return t('memory.jobUsage', { tokens: usage.total_tokens, cost: usage.cost_usd.toFixed(4) })
+  }
+  if (usage.total_tokens !== null) {
+    return t('memory.jobUsageTokens', { tokens: usage.total_tokens })
+  }
+  return ''
+}
+
+/** applied 折叠展示（按行展开即拉 jobDetail——store 不缓存详情，本页会话级缓存：
+ * 收起复开不重复请求；superseded_by 链随 reason 原文呈现，零解析零再加工） */
+const appliedOpenIds = ref<Set<string>>(new Set())
+const appliedDetails = ref<Record<string, ExtractionJobDetail>>({})
+const appliedLoadingIds = ref<Set<string>>(new Set())
+
+async function toggleApplied(job: ExtractionJob): Promise<void> {
+  const id = job.job_id
+  const next = new Set(appliedOpenIds.value)
+  if (next.has(id)) {
+    next.delete(id)
+    appliedOpenIds.value = next
+    return
+  }
+  next.add(id)
+  appliedOpenIds.value = next
+  if (appliedDetails.value[id] !== undefined || appliedLoadingIds.value.has(id)) return
+  const loading = new Set(appliedLoadingIds.value)
+  loading.add(id)
+  appliedLoadingIds.value = loading
+  try {
+    const detail = await store.jobDetail(id)
+    appliedDetails.value = { ...appliedDetails.value, [id]: detail }
+  } catch (error) {
+    toast(normalizeError(error).message)
+  } finally {
+    const rest = new Set(appliedLoadingIds.value)
+    rest.delete(id)
+    appliedLoadingIds.value = rest
+  }
+}
+
+/** 手动触发（§4.14）：store.triggerJob 承载成功 toast + 409004 冲突/403001 关闭态固定词条
+ * 分支（返回 null）——本页只承接其余错误（404001/网络）服务端 message 直达；
+ * 触发在途按 thread_id 冻结（同线程多 job 行共用一线程触发面） */
+const triggeringThreadIds = ref<Set<string>>(new Set())
+
+async function onTriggerJob(job: ExtractionJob): Promise<void> {
+  if (triggeringThreadIds.value.has(job.thread_id)) return
+  const next = new Set(triggeringThreadIds.value)
+  next.add(job.thread_id)
+  triggeringThreadIds.value = next
+  try {
+    await store.triggerJob(job.thread_id)
+  } catch (error) {
+    toast(normalizeError(error).message)
+  } finally {
+    const rest = new Set(triggeringThreadIds.value)
+    rest.delete(job.thread_id)
+    triggeringThreadIds.value = rest
+  }
+}
+
+/** §4.14 403001 门控投影（memory_enabled=false → 触发钮禁用——添加钮同款先例；
+ * settings 未加载不预判禁用） */
+const jobTriggerDisabled = computed(
+  () => store.settings !== null && store.settings.memory_enabled === false,
+)
+
+function jobTriggerBusy(job: ExtractionJob): boolean {
+  return triggeringThreadIds.value.has(job.thread_id)
+}
+
+/** applied 行投影（模板侧零非空断言——详情会话级缓存收窄：null/缺键/空数组统一空行集） */
+function appliedRows(jobId: string): ExtractionAppliedOp[] {
+  return appliedDetails.value[jobId]?.applied ?? []
+}
+
 /** settings 加载/重试内核：成功清失败态与错误消息；失败记错误条状态（呈现通道由调用方定——
  * 首载 toast 服务端 message，重试路径错误条已显式呈现不 toast 双报）。在途防重入不在本层
  * （store.settingsLoading 投影给重试钮 disabled + err-d 占位文案，重写入口不清旧错误消息——
@@ -256,6 +396,8 @@ onMounted(() => {
   void store.loadConflicts().catch((error: unknown) => {
     toast(normalizeError(error).message)
   })
+  // P1 批次 6：抽取任务列表（§4.12；失败 toast 服务端 message——管理面显式呈现，不阻断其余区块）
+  void reloadJobs()
 })
 </script>
 
@@ -377,6 +519,95 @@ onMounted(() => {
             @resolved="onConflictResolved"
           />
         </div>
+      </section>
+
+      <!-- ③.7 抽取任务列表（批次 6 D13 线框⑤归并，§4.12~4.14 消费面——区块头恒渲染 +
+           空态/列表两态；job 行 = 状态徽标 + 触发类型 + 元数据 + applied 折叠 + 手动触发钮） -->
+      <section class="sec" data-testid="memory-jobs-section">
+        <h2 class="sec-title">{{ $t('memory.jobsTitle') }}</h2>
+
+        <!-- 加载骨架（列表区 skel 形态复用） -->
+        <div v-if="store.jobsLoading" data-testid="memory-jobs-skeleton">
+          <div v-for="n in 2" :key="n" class="mem-skel skeleton"></div>
+        </div>
+
+        <!-- 空态（契约登记面 memory.jobsEmpty；无痕轮零输入的任务不会出现于此） -->
+        <div v-else-if="store.jobs.length === 0" class="empty" data-testid="memory-jobs-empty">
+          <span class="e-ico"><UiIcon name="i-refresh" /></span>
+          <div class="e-t">{{ $t('memory.jobsEmpty') }}</div>
+        </div>
+
+        <!-- 任务行列表 -->
+        <template v-else>
+          <div
+            v-for="job in store.jobs"
+            :key="job.job_id"
+            class="job-row"
+            :data-testid="`memory-job-row-${job.job_id}`"
+          >
+            <div class="job-main">
+              <span
+                class="badge"
+                :class="STATUS_CLASS[job.status]"
+                :data-testid="`memory-job-status-${job.job_id}`"
+              >{{ statusText(job.status) }}</span>
+              <span class="badge badge-outline">{{ triggerText(job.trigger_type) }}</span>
+              <span class="job-thread" :title="job.thread_id">{{ job.thread_id.slice(0, 8) }}</span>
+              <span class="job-meta">{{ $t('memory.jobTurns', { n: job.input_turn_count }) }}</span>
+              <span class="job-meta">{{ $t('memory.jobApplied', { n: job.applied_count }) }}</span>
+              <span v-if="jobUsageText(job) !== ''" class="job-meta">{{ jobUsageText(job) }}</span>
+              <span class="job-meta">{{ jobDate(job.created_at) }}</span>
+            </div>
+            <div v-if="job.status === 'failed' && job.fail_reason !== null" class="job-fail">
+              {{ $t('memory.jobFail') }}：{{ job.fail_reason }}
+            </div>
+            <div class="job-actions">
+              <button
+                type="button"
+                class="btn btn-bordered btn-sm"
+                :data-testid="`memory-job-applied-toggle-${job.job_id}`"
+                :aria-expanded="appliedOpenIds.has(job.job_id) ? 'true' : 'false'"
+                @click="toggleApplied(job)"
+              >
+                <UiIcon name="i-chev-d" size="sm" :class="{ flip: appliedOpenIds.has(job.job_id) }" />
+                {{ $t('memory.jobAppliedTitle') }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :data-testid="`memory-job-trigger-${job.job_id}`"
+                :aria-label="$t('memory.jobTrigger')"
+                :disabled="jobTriggerDisabled || jobTriggerBusy(job)"
+                @click="onTriggerJob(job)"
+              >
+                <UiIcon name="i-refresh" size="sm" />{{ $t('memory.jobTrigger') }}
+              </button>
+            </div>
+            <!-- applied 折叠面板（§4.13 详情面：op 徽标 + key + reason——superseded_by 链随
+                 reason 原文呈现；applied=null（pending/running 期）→「本轮无写入」） -->
+            <div
+              v-if="appliedOpenIds.has(job.job_id)"
+              class="job-applied"
+              :data-testid="`memory-job-applied-${job.job_id}`"
+            >
+              <div class="job-applied-head">{{ $t('memory.jobAppliedTitle') }}</div>
+              <template v-if="appliedRows(job.job_id).length > 0">
+                <div
+                  v-for="(opRow, opIdx) in appliedRows(job.job_id)"
+                  :key="`${opRow.key}-${opIdx}`"
+                  class="ap-op-row"
+                >
+                  <span class="badge" :class="OP_CLASS[opRow.op]">{{ appliedOpText(opRow.op) }}</span>
+                  <span class="ap-op-key">{{ opRow.key }}</span>
+                  <span class="ap-op-reason">{{ opRow.reason }}</span>
+                </div>
+              </template>
+              <div v-else-if="!appliedLoadingIds.has(job.job_id)" class="job-applied-empty">
+                {{ $t('memory.jobAppliedNone') }}
+              </div>
+            </div>
+          </div>
+        </template>
       </section>
 
       <!-- ④ 记忆条目列表（P1 行级编辑/删除/恢复 + 三态 + 分页 + 手工添加入口） -->
@@ -670,6 +901,84 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+}
+/* 抽取任务区（批次 6 D13——job 行卡片） */
+.job-row {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  margin-bottom: var(--space-3);
+}
+.job-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.job-thread {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  font-family: var(--font-mono, monospace);
+}
+.job-meta {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.job-fail {
+  margin-top: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-danger);
+  overflow-wrap: anywhere;
+}
+.job-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.job-actions .flip {
+  transform: rotate(180deg);
+}
+.job-applied {
+  margin-top: var(--space-2);
+  background: var(--color-surface-hover);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+}
+.job-applied-head {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  margin-bottom: var(--space-1);
+}
+.ap-op-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  font-size: var(--text-sm);
+}
+.ap-op-row + .ap-op-row {
+  border-top: 1px solid var(--color-border);
+}
+.ap-op-key {
+  font-weight: var(--weight-medium);
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+.ap-op-reason {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+.job-applied-empty {
+  font-size: var(--text-sm);
+  color: var(--color-text-tertiary);
 }
 /* 条目区头行（标题 + 手工添加入口） */
 .sec-head-row {

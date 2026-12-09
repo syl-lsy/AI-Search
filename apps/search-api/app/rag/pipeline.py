@@ -162,6 +162,13 @@ def read_embedding_enabled(spec: dict[str, Any]) -> bool:
     return kb.get("embedding_enabled") is True
 
 
+def _read_image_text_enabled(spec: dict[str, Any]) -> bool:
+    """`kb.image.text_enabled` 阶段闸门（懒导入避免 rag 模块级互相牵动）。"""
+    from app.rag.image_text import read_image_text_enabled  # noqa: PLC0415
+
+    return read_image_text_enabled(spec)
+
+
 def project_parse_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
     """存储 parse_meta（四键+附加键）→ REST §4.3 三键投影。
 
@@ -178,8 +185,12 @@ def project_parse_meta(meta: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def chunk_row_meta(chunk: Chunk) -> dict[str, Any]:
-    """Chunk → kb_chunks.meta 七键（data-model §1.8——溯源 O(1) 消费面）。"""
-    return {
+    """Chunk → kb_chunks.meta 七键（+图片 caption chunk 可选第八键 `image_id`）。
+
+    data-model §1.8（v1.34 批 3）：七键契约零变更；`image_id` 仅图片 caption chunk
+    携带（键可省——普通文本 chunk 不写该键、不置 null）。
+    """
+    meta: dict[str, Any] = {
         "node_id": chunk.node_id,
         "heading_path": list(chunk.heading_path),
         "loc": chunk.loc,
@@ -188,6 +199,9 @@ def chunk_row_meta(chunk: Chunk) -> dict[str, Any]:
         "char_start": chunk.char_start,
         "char_end": chunk.char_end,
     }
+    if getattr(chunk, "image_id", None):
+        meta["image_id"] = str(chunk.image_id)
+    return meta
 
 
 def extract_url_title(text: str, url: str) -> str:
@@ -337,6 +351,25 @@ class KbDocumentRepository:
             await session.commit()
         return True
 
+    async def update_feishu_parse_meta_block(
+        self, doc_id: uuid.UUID | str, key: str, block: dict[str, Any]
+    ) -> None:
+        """回填 `parse_meta.feishu.<key>` 可选块（P2-5 image_text 计数；key 代码常量）。
+
+        读-改-写在 chunking 段串行消费下无并发面；doc_id 已定值（行先于 chunking 存在）。
+        """
+        doc_uuid = _as_uuid(doc_id)
+        async with get_session_factory()() as session:
+            row = await session.get(KbDocument, doc_uuid)
+            if row is None:
+                return
+            parse_meta = dict(row.parse_meta or {})
+            feishu = dict(parse_meta.get("feishu") or {})
+            feishu[key] = block
+            parse_meta["feishu"] = feishu
+            row.parse_meta = parse_meta
+            await session.commit()
+
     async def list_chunks_by_doc(self, doc_id: uuid.UUID | str) -> list[dict[str, Any]]:
         """pg 事实源读回文档 chunks（ORDER BY chunk_index——B18 indexing 段消费）。
 
@@ -433,6 +466,7 @@ class KbPipeline:
         worker_count: int = 1,
         es_indexer: Any | None = None,
         mapping_provider: Callable[[], dict[str, Any] | None] | None = None,
+        image_caption_stage: Any | None = None,
     ) -> None:
         self._repo = repo
         self._spec_payload_provider = spec_payload_provider
@@ -440,6 +474,7 @@ class KbPipeline:
         self._worker_count = worker_count
         self._es_indexer = es_indexer
         self._mapping_provider = mapping_provider or _default_model_mapping
+        self._image_caption_stage = image_caption_stage
         self._workers: list[asyncio.Task[None]] = []
         self._queue: asyncio.Queue[str] | None = None
 
@@ -663,6 +698,18 @@ class KbPipeline:
     def _minio(self) -> Any:
         return self._minio_client_factory()
 
+    def _resolve_image_caption_stage(self) -> Any:
+        """图片文本化阶段（注入优先；生产惰性构造——`kb.image.text_enabled` 门在调用方）。"""
+        if self._image_caption_stage is not None:
+            return self._image_caption_stage
+        from app.rag.image_text import KbImageCaptionStage  # noqa: PLC0415
+
+        self._image_caption_stage = KbImageCaptionStage(
+            mapping_provider=self._mapping_provider,
+            minio_client_factory=self._minio_client_factory,
+        )
+        return self._image_caption_stage
+
     async def _run_normalizing(self, row: dict[str, Any]) -> dict[str, Any]:
         """原件下载 → 归一化（to_thread）→ 标题富化 → ir.json 落桶；返回 parse_meta。
 
@@ -741,6 +788,33 @@ class KbPipeline:
         )
         chunks = [chunk for result in results for chunk in result.chunks]
         content_hash = results[0].document_content_hash if results else ""
+        # 批 3：图片 caption chunk（`kb.image.text_enabled=true` 才触达；false 时零
+        # IO/零行变更=G3）。图片级失败不上调文档失败——阶段异常吞掉只留 WARN。
+        text_results: list[Any] = []
+        stage: Any | None = None
+        if _read_image_text_enabled(spec):
+            stage = self._resolve_image_caption_stage()
+            assert stage is not None  # 注入或惰性构造恒非 None
+            try:
+                caption_chunks, text_results = await stage.prepare(
+                    doc_id=doc_id,
+                    user_id=user_id,
+                    root=root,
+                    spec=spec,
+                    start_index=len(chunks),
+                )
+                chunks.extend(caption_chunks)
+            except Exception as exc:  # noqa: BLE001 —— 图片级失败不上调文档级
+                BusinessLog(
+                    message=(
+                        "kb 图片文本化阶段异常（图片级失败不上调文档级）："
+                        f"{type(exc).__name__}"
+                    ),
+                    action="kb_image_text",
+                    entity="kb_document",
+                    entity_id=doc_id,
+                ).warning()
+                text_results = []
         embeddings: list[list[float]] | None = None
         if read_embedding_enabled(spec):
             embeddings = await self._embed_chunks(chunks)
@@ -751,6 +825,32 @@ class KbPipeline:
             content_hash=content_hash,
             embeddings=embeddings,
         )
+        if stage is not None and text_results:
+            try:
+                await stage.finalize(str(row["id"]), text_results)
+            except Exception as exc:  # noqa: BLE001 —— 写回失败只留痕（chunk 已入库）
+                BusinessLog(
+                    message=f"kb 图片文本化写回异常（{type(exc).__name__}）——chunk 已入库",
+                    action="kb_image_text",
+                    entity="kb_document",
+                    entity_id=doc_id,
+                ).warning()
+            # P2-5/契约 §1.7④：image_text 计数真实写入 parse_meta.feishu（{done,empty,failed}）
+            try:
+                from app.rag.image_text import image_text_meta  # noqa: PLC0415
+
+                text_block = image_text_meta(text_results)
+                if text_block:
+                    await self._repo.update_feishu_parse_meta_block(
+                        doc_id, "image_text", text_block
+                    )
+            except Exception as exc:  # noqa: BLE001 —— 计数留痕失败不影响主结果
+                BusinessLog(
+                    message=f"kb 图片文本化计数留痕失败（{type(exc).__name__}）",
+                    action="kb_image_text",
+                    entity="kb_document",
+                    entity_id=doc_id,
+                ).warning()
         return len(chunks), content_hash
 
     async def _embed_chunks(self, chunks: list[Chunk]) -> list[list[float]]:

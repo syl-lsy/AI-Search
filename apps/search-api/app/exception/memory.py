@@ -16,3 +16,9 @@ class MemoryDisabledException(BusinessException):
     同码覆盖画像未开启（profile_enabled=false，v1.6）——message 由异常方按场景
     携带（「记忆功能已关闭」/「画像功能未开启」），响应体 message 用异常自身 message。
     """
+
+
+class MemoryJobConflictException(BusinessException):
+    """该线程已有进行中的记忆抽取任务（409004，M6 批次 6 MB4 注册）：手动触发
+    抽取遇到 pending/running job——预查 + uq_mem_jobs_thread_active 部分唯一索引
+    双防线（memory-data-model.md §4.2 DB 级保证）。"""

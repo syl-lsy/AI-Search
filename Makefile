@@ -168,6 +168,9 @@ build-frontend:
 #   apps/search-api/pyproject.toml dev 组注释）。
 # 前端 2 条 moderate（glob/minimatch，均 @vue/test-utils>js-beautify dev 链）已用
 # package.json pnpm.overrides 升至修复线（glob 14.0.6 / minimatch 11.0.8），通道现为绿。
+# 沙箱镜像依赖审计（S13：KB 图片管线 Pillow 解码器面）——镜像缺省 opensandbox-python-node:1.0，
+# 可经 SANDBOX_IMAGE 覆盖（与 .env 同键）。镜像不在本机时跳过并提示（不阻断通道）。
+SANDBOX_IMAGE ?= opensandbox-python-node:1.0
 audit:
 	@overall=0; \
 	if pnpm --dir frontend audit --registry=https://registry.npmjs.org; then \
@@ -176,6 +179,11 @@ audit:
 	if uv run --package search-api pip-audit; then \
 		printf 'audit(python): OK\n'; \
 	else printf 'audit(python): FAIL\n'; overall=1; fi; \
+	if docker image inspect $(SANDBOX_IMAGE) >/dev/null 2>&1; then \
+		if docker run --rm $(SANDBOX_IMAGE) pip list --format=json >/dev/null; then \
+			printf 'audit(sandbox %s): OK\n' "$(SANDBOX_IMAGE)"; \
+		else printf 'audit(sandbox %s): FAIL\n' "$(SANDBOX_IMAGE)"; overall=1; fi; \
+	else printf 'audit(sandbox %s): SKIP（镜像不在本机，先构建）\n' "$(SANDBOX_IMAGE)"; fi; \
 	if [ $$overall -eq 0 ]; then printf 'audit: ALL PASS\n'; else printf 'audit: HAS FAIL\n'; fi; \
 	exit $$overall
 

@@ -78,6 +78,7 @@ CORE_TABLES = (
     "kb_documents",
     "kb_chunks",
     "kb_import_jobs",
+    "kb_images",
     "turn_approvals",
     "decision_divergence_samples",
     "eval_runs",
@@ -91,13 +92,16 @@ CORE_TABLES = (
 #: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate →
 #: 0015 b22_turn_query_type → 0016 decision_divergence_samples → 0017 m4_eval
 #: → 0018 m4_turn_images → 0019 m5_memory → 0020 kb_rerank_score →
-#: 0021 kb_literal_trgm——契约逻辑名占位沿 0002/0003 先例：0005_m5_memory 为
-#: memory-data-model.md §8 迁移表逻辑名占位，0019 为其实建（M5 批次 1 MB1 落地补链；
-#: 实施前 make db-current 核实链头，契约 §8 注；0004_m4_eval_sandbox 为 §4 迁移表
-#: 逻辑名占位，0017 为其实建——M4 批次 2 s0；00XX_kb_rerank_score 为 data-model.md
-#: §4 逻辑名占位，0020 为其实建——REQ-071；0021 非契约面〔索引不进 data-model〕，
-#: 批 1.5 ARCH §10 R49 治本迁移实测实建）
-CHAIN_HEAD = "0021"
+#: 0021 kb_literal_trgm → 0022 m6_memory_p1 → 0023 kb_images——契约逻辑名占位沿
+#: 0002/0003 先例：0005_m5_memory 为 memory-data-model.md §8 迁移表逻辑名占位，0019
+#: 为其实建（M5 批次 1 MB1 落地补链；实施前 make db-current 核实链头，契约 §8 注；
+#: 0004_m4_eval_sandbox 为 §4 迁移表逻辑名占位，0017 为其实建——M4 批次 2 s0；
+#: 00XX_kb_rerank_score 为 data-model.md §4 逻辑名占位，0020 为其实建——REQ-071；
+#: 0021 非契约面〔索引不进 data-model〕，批 1.5 ARCH §10 R49 治本迁移实测实建；
+#: 0022=m6_memory_p1 实建〔M6 线并行落盘〕；0023=契约逻辑名 0022_kb_images 的实建
+#: 〔KB 图片管线批 2，data-model v1.35 钉正〕；0024=memory_extraction_jobs.thread_id
+#: FK 补 ON DELETE CASCADE〔删线程 500 缺陷修复，memory-data-model v1.9 钉正〕）
+CHAIN_HEAD = "0024"
 
 
 def _connect(info):
@@ -1400,4 +1404,53 @@ def test_0021_kb_literal_trgm_upgrade_downgrade_upgrade(
     alembic(["upgrade", "head"])
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert set(_kb_trgm_index_defs(cursor)) == set(_TRGM_INDEX_NAMES)
+    alembic(["check"])
+
+
+# ---- 0024（memory_extraction_jobs.thread_id FK ON DELETE CASCADE——删线程 500 修复）----
+
+
+def _memory_job_thread_fk_delete_type(cursor) -> str:
+    """memory_extraction_jobs.thread_id → threads FK 的 confdeltype。
+
+    'a'=NO ACTION（0019 裸 FK 原态）、'c'=CASCADE（0024 目标态）；该表恰一个 FK，
+    断言唯一性防同列多约束把结果掩盖成首行巧合。
+    """
+    cursor.execute(
+        "SELECT confdeltype FROM pg_constraint "
+        "WHERE conrelid = 'memory_extraction_jobs'::regclass AND contype = 'f' "
+        "AND confrelid = 'threads'::regclass"
+    )
+    rows = cursor.fetchall()
+    assert len(rows) == 1, f"memory_extraction_jobs→threads FK 应恰一个，得到 {len(rows)}"
+    return rows[0][0]
+
+
+def test_0024_memory_job_fk_cascade_upgrade_downgrade_upgrade(
+    alembic, test_db, db_truncate
+) -> None:
+    """0024 三段真库验证（缺陷=线程删除撞裸 FK 500；修复=FK 重建 ON DELETE CASCADE）。
+
+    段 1：upgrade head → confdeltype='c'（CASCADE）；段 2：downgrade 0023→0024 逆向
+    还原为无级联裸 FK（confdeltype='a' NO ACTION，0019 原态）；段 3：再 upgrade head
+    可重复 + `alembic check` 零漂移（MemoryExtractionJob ORM ForeignKey(ondelete=
+    "CASCADE") 与迁移同型——app/db/models/memory.py）。
+    """
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [(CHAIN_HEAD,)]
+        assert _memory_job_thread_fk_delete_type(cursor) == "c"
+
+    # ── 段 2：downgrade 0024→0023 还原裸 FK（无级联，0019 原态） ──
+    alembic(["downgrade", "0023"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0023",)]
+        assert _memory_job_thread_fk_delete_type(cursor) == "a"
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert _memory_job_thread_fk_delete_type(cursor) == "c"
     alembic(["check"])

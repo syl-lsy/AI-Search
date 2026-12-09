@@ -23,7 +23,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from app.core.config import langfuse_settings
 from app.core.logger import AgentLog
 
-__all__ = ["UsageCollector", "build_turn_callbacks"]
+__all__ = ["UsageCollector", "build_job_callbacks", "build_turn_callbacks"]
 
 
 def build_turn_callbacks(
@@ -46,6 +46,18 @@ def build_turn_callbacks(
             graph="observability",
         ).warning()
         return []
+
+
+def build_job_callbacks(*, job_id: str, user_id: str) -> list[Any]:
+    """构建抽取任务级 callbacks（M6 批次 6 MB4——§3.3「job 全程 Langfuse trace，
+    成本按 job 可查」）：LANGFUSE_ 配置齐全 → [CallbackHandler(trace_id=job_id)]。
+
+    trace id = hex(job_id)（与 turns 面同源 trace_id_for 形态——Langfuse trace 与
+    memory_extraction_jobs 行同 id 可查）；session=user 的 thread_id 由 RunnableConfig
+    metadata 的 langfuse_session_id 键承载（run_job 侧 _langfuse_metadata 注入）；
+    未配置/构建失败 → 空表零观测（观测不阻塞管道——增强层降级同轮面口径）。
+    """
+    return build_turn_callbacks(thread_id="", turn_id=job_id, user_id=user_id, mode="memory_job")
 
 
 def trace_id_for(turn_id: str) -> str:

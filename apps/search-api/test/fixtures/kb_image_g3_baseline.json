@@ -1,0 +1,65 @@
+{
+  "_meta": {
+    "description": "KB 图片管线批 2 G3 黄金基线（改动前 2026-12-08 实跑捕获；kb.image.enabled=false 时须逐字节一致）",
+    "fixture": "page(text+heading+image27+sheet30+text)",
+    "catalog_path": "G3 基线文档"
+  },
+  "ir_json": "{\"id\":\"fs:node:d1\",\"parent_id\":null,\"type\":\"document\",\"title\":\"G3 基线文档\",\"doc_kind\":\"docx\",\"catalog_ids\":[\"fs:node:d1\"],\"catalog_path\":[\"G3 基线文档\"],\"children\":[{\"id\":\"fs:blk:b0\",\"parent_id\":\"fs:node:d1\",\"type\":\"paragraph\",\"title\":null,\"doc_kind\":null,\"catalog_ids\":[],\"catalog_path\":[],\"children\":[],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":\"b0\",\"obj_edit_time\":null},\"meta\":{\"raw_type\":\"feishu.text\"},\"level\":null,\"text\":\"开头段落。\"},{\"id\":\"fs:blk:h1\",\"parent_id\":\"fs:node:d1\",\"type\":\"heading\",\"title\":\"小节一\",\"doc_kind\":null,\"catalog_ids\":[],\"catalog_path\":[],\"children\":[],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":\"h1\",\"obj_edit_time\":null},\"meta\":{\"raw_type\":\"feishu.heading1\"},\"level\":1,\"text\":null},{\"id\":\"fs:blk:img1\",\"parent_id\":\"fs:node:d1\",\"type\":\"image\",\"title\":null,\"doc_kind\":null,\"catalog_ids\":[],\"catalog_path\":[],\"children\":[],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":\"img1\",\"obj_edit_time\":null},\"meta\":{\"raw_type\":\"feishu.image\",\"placeholder\":true,\"image_token\":\"imgT0kEn\"},\"level\":null,\"text\":null},{\"id\":\"fs:blk:sh1\",\"parent_id\":\"fs:node:d1\",\"type\":\"table\",\"title\":null,\"doc_kind\":null,\"catalog_ids\":[],\"catalog_path\":[],\"children\":[],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":\"sh1\",\"obj_edit_time\":null},\"meta\":{\"raw_type\":\"feishu.sheet\",\"placeholder\":false,\"sheet_token\":\"shT0kEn\",\"rows\":[[\"列甲\",\"列乙\"],[\"甲1\",\"乙1\"]],\"col_count\":2},\"level\":null,\"text\":\"[sheet]\"},{\"id\":\"fs:blk:b2\",\"parent_id\":\"fs:node:d1\",\"type\":\"paragraph\",\"title\":null,\"doc_kind\":null,\"catalog_ids\":[],\"catalog_path\":[],\"children\":[],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":\"b2\",\"obj_edit_time\":null},\"meta\":{\"raw_type\":\"feishu.text\"},\"level\":null,\"text\":\"结尾段落。\"}],\"loc\":{\"origin\":\"feishu\",\"space_id\":\"sp1\",\"node_token\":\"d1\",\"block_id\":null,\"obj_edit_time\":100},\"meta\":{\"raw_type\":\"docx\",\"obj_edit_time\":100},\"level\":null,\"text\":null}",
+  "ir_sha256": "f425fd5c981c9f850361e4848b88a4d9918800e2bcc43ef3dc7678f940655da3",
+  "parse_meta": {
+    "pages": null,
+    "tables": 1,
+    "code_blocks": 0,
+    "parser": "feishu_blocks",
+    "feishu": {
+      "space_id": "sp1",
+      "node_token": "d1",
+      "obj_type": "docx",
+      "obj_edit_time": 100
+    }
+  },
+  "document_content_hash": "eed4c78cd48710b2edbeff348d1b972f07c8fd662802af44f5bf7d75dba2ba63",
+  "chunks": [
+    {
+      "chunk_index": 0,
+      "content": "开头段落。",
+      "node_id": "fs:blk:b0",
+      "heading_path": [
+        "G3 基线文档"
+      ],
+      "kind": "paragraph",
+      "raw_type": "feishu.text",
+      "char_start": 0,
+      "char_end": 5,
+      "content_hash": "aafdcbaf129d0b0b04b8b6bdbc09fc08bcbdfe308101e6f21ea5baeaa2933c1a"
+    },
+    {
+      "chunk_index": 1,
+      "content": "| 列甲 | 列乙 |\n| --- | --- |\n| 甲1 | 乙1 |",
+      "node_id": "fs:blk:sh1",
+      "heading_path": [
+        "G3 基线文档",
+        "小节一"
+      ],
+      "kind": "table",
+      "raw_type": "feishu.sheet",
+      "char_start": 7,
+      "char_end": 44,
+      "content_hash": "027947f1b3856e6e7a6f51cb205a2c1b85427957c01710f2b861a1aae64643aa"
+    },
+    {
+      "chunk_index": 2,
+      "content": "结尾段落。",
+      "node_id": "fs:blk:b2",
+      "heading_path": [
+        "G3 基线文档",
+        "小节一"
+      ],
+      "kind": "paragraph",
+      "raw_type": "feishu.text",
+      "char_start": 46,
+      "char_end": 51,
+      "content_hash": "5a9ed5276edd70905308ab34b61020406ac34acf2f9492a8ca043d36792d30ab"
+    }
+  ]
+}

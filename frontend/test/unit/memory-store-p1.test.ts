@@ -15,7 +15,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import * as memoryApi from '@/api/memory'
 import { useMemoryStore } from '@/stores/memory'
-import type { MemoryConflictItem, MemoryItem, MemoryProfile } from '@/types/api'
+import type { ExtractionJob, ExtractionJobDetail, MemoryConflictItem, MemoryItem, MemoryProfile } from '@/types/api'
 
 vi.mock('@/api/memory', () => ({
   fetchSettings: vi.fn(),
@@ -32,6 +32,13 @@ vi.mock('@/api/memory', () => ({
   restoreItem: vi.fn(),
   loadConflicts: vi.fn(),
   resolveConflict: vi.fn(),
+  loadJobs: vi.fn(),
+  jobDetail: vi.fn(),
+  triggerJob: vi.fn(),
+}))
+
+vi.mock('@/composables/toast', () => ({
+  toast: vi.fn(),
 }))
 
 const mockedAddItem = vi.mocked(memoryApi.addItem)
@@ -42,6 +49,9 @@ const mockedExportMemory = vi.mocked(memoryApi.exportMemory)
 const mockedRestoreItem = vi.mocked(memoryApi.restoreItem)
 const mockedLoadConflicts = vi.mocked(memoryApi.loadConflicts)
 const mockedResolveConflict = vi.mocked(memoryApi.resolveConflict)
+const mockedLoadJobs = vi.mocked(memoryApi.loadJobs)
+const mockedJobDetail = vi.mocked(memoryApi.jobDetail)
+const mockedTriggerJob = vi.mocked(memoryApi.triggerJob)
 const mockedFetchItems = vi.mocked(memoryApi.fetchItems)
 const mockedFetchProfile = vi.mocked(memoryApi.fetchProfile)
 
@@ -300,5 +310,101 @@ describe('memoryStore.saveProfile（§4.11 profile 编辑——九函数族登�
     const store = useMemoryStore()
     vi.mocked(memoryApi.saveProfile).mockRejectedValue(new ApiError('403001', '画像功能未开启'))
     await expect(store.saveProfile({ markdown: 'x' })).rejects.toThrow('画像功能未开启')
+  })
+})
+
+describe('memoryStore 抽取任务族（§4.12~4.14，v1.53 批次 6——b3 挂账#7 核销）', () => {
+  const THREAD = '7d2f0a1e-0000-4000-8000-000000000001'
+  const JOB_ID = '5e2d9a6b-0000-4000-8000-000000000001'
+
+  function job(partial: Partial<ExtractionJob> = {}): ExtractionJob {
+    return {
+      job_id: JOB_ID,
+      thread_id: THREAD,
+      trigger_type: 'thread_idle',
+      status: 'completed',
+      input_turn_count: 6,
+      applied_count: 3,
+      fail_reason: null,
+      // 真实后端形态（FE-2）：MemoryJobUsage{total_tokens: int|None, cost_usd 恒 null}
+      usage: { total_tokens: 18400, cost_usd: null },
+      started_at: '2026-11-01T09:05:00Z',
+      finished_at: '2026-11-01T09:05:24Z',
+      created_at: '2026-11-01T09:05:00Z',
+      ...partial,
+    }
+  }
+
+  it('loadJobs：query 透传（缺省 limit=50&offset=0 形态由 api 层承载）→ jobs/jobsTotal 就位 + jobsLoading 收口', async () => {
+    const store = useMemoryStore()
+    const rows = [job()]
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: rows })
+
+    await store.loadJobs({ status: 'completed' })
+
+    expect(mockedLoadJobs).toHaveBeenCalledWith({ status: 'completed' })
+    expect(store.jobs).toEqual(rows)
+    expect(store.jobsTotal).toBe(1)
+    expect(store.jobsLoading).toBe(false)
+  })
+
+  it('loadJobs 失败：ApiError 上抛（视图 toast 服务端 message）', async () => {
+    const store = useMemoryStore()
+    mockedLoadJobs.mockRejectedValue(new ApiError('500001', '网络异常，请稍后重试'))
+    await expect(store.loadJobs()).rejects.toThrow('网络异常，请稍后重试')
+    expect(store.jobsLoading).toBe(false)
+  })
+
+  it('jobDetail：jobId 透传委托（applied/input_turn_ids 详情面）', async () => {
+    const store = useMemoryStore()
+    const detail: ExtractionJobDetail = { ...job(), applied: [{ op: 'add', key: 'k', reason: 'r' }], input_turn_ids: ['c31b9d74-0000-4000-8000-000000000001'] }
+    mockedJobDetail.mockResolvedValue(detail)
+
+    const result = await store.jobDetail(JOB_ID)
+
+    expect(mockedJobDetail).toHaveBeenCalledWith(JOB_ID)
+    expect(result).toEqual(detail)
+  })
+
+  it('triggerJob 成功：threadId 透传 → 成功 toast「已开始整理该会话记忆」+ 任务列表重载 + 返回 201 data', async () => {
+    const { toast } = await import('@/composables/toast')
+    const store = useMemoryStore()
+    mockedTriggerJob.mockResolvedValue({ job_id: JOB_ID, status: 'pending' })
+
+    const result = await store.triggerJob(THREAD)
+
+    expect(mockedTriggerJob).toHaveBeenCalledWith(THREAD)
+    expect(result).toEqual({ job_id: JOB_ID, status: 'pending' })
+    expect(vi.mocked(toast)).toHaveBeenCalledWith('已开始整理该会话记忆')
+    expect(mockedLoadJobs).toHaveBeenCalled() // 触发后列表重载（pending 行即时可见）
+  })
+
+  it('triggerJob 409004 冲突：固定词条 toast「该会话已有进行中的整理任务」，不重载列表、返回 null 不上抛', async () => {
+    const { toast } = await import('@/composables/toast')
+    const store = useMemoryStore()
+    mockedTriggerJob.mockRejectedValue(new ApiError('409004', '该线程已有进行中的记忆抽取任务'))
+
+    const result = await store.triggerJob(THREAD)
+
+    expect(result).toBeNull()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith('该会话已有进行中的整理任务')
+    expect(mockedLoadJobs).not.toHaveBeenCalled()
+  })
+
+  it('triggerJob 403001 关闭态：固定词条警示「记忆功能已关闭」，返回 null 不上抛', async () => {
+    const { toast } = await import('@/composables/toast')
+    const store = useMemoryStore()
+    mockedTriggerJob.mockRejectedValue(new ApiError('403001', '记忆功能已关闭'))
+
+    const result = await store.triggerJob(THREAD)
+
+    expect(result).toBeNull()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith('记忆功能已关闭')
+  })
+
+  it('triggerJob 其余错误（404001/网络）：ApiError 原样上抛（视图服务端 message 直达）', async () => {
+    const store = useMemoryStore()
+    mockedTriggerJob.mockRejectedValue(new ApiError('404001', '线程不存在'))
+    await expect(store.triggerJob(THREAD)).rejects.toThrow('线程不存在')
   })
 })

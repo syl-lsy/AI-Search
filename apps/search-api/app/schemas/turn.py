@@ -80,8 +80,11 @@ class SourceBrief(BaseModel):
     kb_chunk_id: str | None
 
 
-#: ImageBrief 可选键集（缺值 None 时序列化省略——api.md §7.2 v1.12 键可省）
-_IMAGE_BRIEF_OPTIONAL_KEYS = frozenset({"source_url", "title", "width", "height"})
+#: ImageBrief 可选键集（缺值 None 时序列化省略——api.md §7.2 v1.12 键可省；
+#: v1.59 +origin/ref_no——§2.5 重建透传 KB 图判别键，缺省同省略不置 null）
+_IMAGE_BRIEF_OPTIONAL_KEYS = frozenset(
+    {"source_url", "title", "width", "height", "origin", "ref_no"}
+)
 
 
 class ImageBrief(BaseModel):
@@ -90,6 +93,13 @@ class ImageBrief(BaseModel):
     url 恒在（必填）；source_url/title/width/height 上游缺则**序列化时省略该键**
     （不置 null、不伪造——v1.12 钉文字：键可省口径同 §7.2，前端缺键不渲染对应
     元数据，frontend-api.md v1.13）。
+
+    KB 图判别键（api.md v1.59，§7.2 v1.57 同形镜像）：`origin`/`ref_no` 为 §2.5
+    自 turn_events images 行重建时的**透传键**——此前本模型仅五键，pydantic 对
+    payload 中两键静默忽略，致回看对账后 KB 图条目缺 `origin`、前端 origin 二分支
+    落 web 侧不渲染（活体缺陷）。两键均 Optional 且缺值出序列化面（存量 web 轮零
+    新键，G3）；`origin` Literal 严格（契约仅 `"kb"`，web 条目按契约不携带该键）、
+    `ref_no` int ≥1（生产者 fuse_rerank._kb_image_item 同口径）。
     """
 
     url: str
@@ -97,6 +107,8 @@ class ImageBrief(BaseModel):
     title: str | None = None
     width: int | None = None
     height: int | None = None
+    origin: Literal["kb"] | None = None
+    ref_no: int | None = Field(default=None, ge=1)
 
     @model_serializer(mode="wrap")
     def _omit_absent_optional_keys(self, handler: Any) -> dict[str, Any]:
@@ -293,6 +305,15 @@ class TurnDetail(BaseModel):
     # ms} 三键，自 turns.timing.vision 落库重建；无图轮/转写失败轮零键（serializer
     # 弹 None——failed_images/tokens 不进此面，usage 走 Langfuse 观测通道）
     vision: dict[str, Any] | None = None
+    # §2.5 memory_hits（v1.1 增，M6 记忆 P1 REQ-040 起）：本轮注入命中的记忆
+    # {profile_used, items[{memory_id, text_head, category, channel, score}]
+    # [, truncated]}——结构与 SSE memory 事件一致（§7.2；字段级契约 memory-api.md
+    # §5.2）；**无痕轮恒为 {"profile_used": false, "items": []}**（v1.2）；数据源
+    # turns.memory_hits（0022 增列，注入完成即写一次）；M5 及之前存量轮 '{}' 缺省
+    # 由 service 层投影归一同形态（恒非 None——不走 serializer 弹键）
+    memory_hits: dict[str, Any] = Field(
+        default_factory=lambda: {"profile_used": False, "items": []}
+    )
 
     @model_serializer(mode="wrap")
     def _serialize_awaiting_ms_optional(self, handler: Any) -> dict[str, Any]:

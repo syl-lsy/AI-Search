@@ -96,6 +96,8 @@ const DOWNLOAD_PATH_PATTERN = /^\/api\/v1\/threads\/[0-9a-f-]{36}\/artifacts\/[0
  * 文件名由服务端 filename 驱动，前端不经 blob/createObjectURL；形态守卫见
  * DOWNLOAD_PATH_PATTERN）。失败（409003 同线程同分钟跨轮碰撞 / 404001 / 网络）→
  * toast(normalizeError 服务端中文 message 直达)；菜单先行收起（与本地导出同交互）。
+ * img-OQ-08 缺省裁决：KB 图不进导出报告（answer_md 零图片标记——报告为 markdown，
+ * 同源图片路径离开服务即失效，不嵌 base64）。
  */
 async function exportReport(): Promise<void> {
   moreOpen.value = false
@@ -166,6 +168,7 @@ onUnmounted(() => document.removeEventListener('mousedown', onDocMousedown))
  * 导出 Markdown（前端本地）：answer_md → Blob（text/markdown）→ a.download 触发下载
  * （实现抽取至 utils/exportThread.ts 共享——App 顶栏整线程导出同款；单答案行为不变）。
  * 文件名 = 问题原文（剔除文件系统非法字符）+.md；全程零网络（A40：不调深度专用 export 端点）。
+ * img-OQ-08 缺省裁决：KB 图不进导出（answer_md 本身零图片标记，同源路径离开服务即失效）。
  */
 function exportMarkdown(): void {
   moreOpen.value = false

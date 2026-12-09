@@ -906,6 +906,7 @@ class MemoryService(BaseService):
                 "confidence": 1.0,  # user_edit 恒 1.0（§3.2，重校验二次夹取）
                 "thread_id": None,  # 来源列随 origin 翻转清空（§3.2 二分）
                 "turn_id": None,
+                "source_turn_ids": None,  # 证据链同源二分（§3.2 v1.8——仅 extracted 携带）
             }
         )
         new_value = self._revalidated(merged)

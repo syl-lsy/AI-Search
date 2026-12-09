@@ -14,17 +14,21 @@ profile 查看（§4.10）（批次 3）。
 P1 写面九端点（M6 批次 5，§4.5~4.11/§4.15~4.17）：POST items（手工添加，PII 门
 400001 直拒 §3.2）/ PATCH items（编辑）/ DELETE items（物理删除——用户显式操作
 是系统侧物理删除唯一出口）/ POST clear / GET export / PUT profile / POST restore /
-GET conflicts / POST resolve。**extraction jobs ×3 零触碰**（§4.12~4.14 归批次 6；
-路由表断言见 test_memory_admin_api）。
+GET conflicts / POST resolve。
+
+extraction jobs ×3（M6 批次 6 MB4，§4.12~4.14）：GET jobs（列表）/ GET jobs/{id}
+（详情）/ POST jobs（手动触发 201——kb.py 短事务例外先例：入队前显式 commit 保证
+worker 新 session 读到已提交行；404001/403001/409004 三错误码全下沉 service）。
 
 user 隔离（REQ-011）：user_id 服务端隐式注入（get_current_user 默认用户）；条目/
 profile 的归属隔离由 store namespace 第二元承载（service 层强制全带前缀——不存在
 或跨用户一律 404001 同形，不泄漏存在性）。
 """
 import json
+import uuid
 from typing import Annotated, get_args
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from fastapi.responses import Response
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,6 +46,10 @@ from app.schemas.memory import (
     MemoryItemCreateRequest,
     MemoryItemListResponse,
     MemoryItemUpdateRequest,
+    MemoryJobCreateRequest,
+    MemoryJobCreateResponse,
+    MemoryJobDetail,
+    MemoryJobListResponse,
     MemoryOrigin,
     MemoryProfileResponse,
     MemoryProfileUpdateRequest,
@@ -50,6 +58,7 @@ from app.schemas.memory import (
     MemorySettingsUpdateRequest,
     MemoryValidity,
 )
+from app.services.memory_extraction_service import MemoryExtractionService, get_extraction_runtime
 from app.services.memory_service import MemoryService
 
 router = APIRouter(prefix="/api/v1", tags=["memory"])
@@ -63,6 +72,9 @@ _ORIGIN_VALUES = frozenset(get_args(MemoryOrigin))
 #: validity 查询值域 = 条目五态（§3.2 四态 + pending_review）+ archived（v1.5 虚拟
 #: 态，§4.4 归档表联表）+ all（取全部 store 状态）
 _VALIDITY_VALUES = frozenset(get_args(MemoryValidity)) | {"archived", "all"}
+
+#: jobs 列表 status 过滤值域（§4.2 五态；越界 400001 零 payload——list_items 同款纪律）
+_JOB_STATUS_VALUES = frozenset({"pending", "running", "completed", "failed", "skipped"})
 
 #: limit 上限（memory-api.md:10「方法集约定沿用 api.md §0」→ api.md:16「分页统一
 #: limit（默认 50，上限 200）」——家族约定单源；kb 导入任务列表 Query(ge=1, le=200)
@@ -300,3 +312,87 @@ async def resolve_memory_conflict(
         user_id=user_id, memory_id=memory_id, verdict=payload.verdict, note=payload.note
     )
     return MemoryResolveResponse(resolved=resolved)
+
+
+# ---- extraction jobs 三端点（M6 批次 6 MB4；§4.12~4.14——校验在路由/DTO 层，
+# 业务全下沉 MemoryExtractionService；api 层零业务逻辑） ----
+
+
+def get_memory_extraction_service(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    store: Annotated[AsyncPostgresStore, Depends(get_store)],
+) -> MemoryExtractionService:
+    """抽取任务服务依赖缝（单测经 dependency_overrides 替换；worker 面不入 HTTP
+    上下文——run_job/spawn_idle_job 走 ExtractionRuntime 自管短事务）。"""
+    return MemoryExtractionService(db, store)
+
+
+@router.get("/memory/extraction/jobs", response_model=MemoryJobListResponse)
+async def list_extraction_jobs(
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryExtractionService, Depends(get_memory_extraction_service)],
+    limit: Annotated[int, Query(ge=1, le=_LIST_LIMIT_MAX)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    status: str = "",
+    thread_id: str = "",
+) -> MemoryJobListResponse:
+    """抽取任务列表（memory-api.md §4.12，P1）：limit/offset 分页（家族约定上限
+    200）；status/thread_id 精确过滤（空串=不过滤；越界 400001 零 payload）；
+    input_turn_count 只计非无痕轮（无痕轮物理不进 input_turn_ids——§4.12 注）。"""
+    if status and status not in _JOB_STATUS_VALUES:
+        raise BadRequestException(
+            "status 取值非法", detail=f"status 取值域外（len={len(status)}）"
+        )
+    if thread_id:
+        try:
+            uuid.UUID(thread_id)
+        except ValueError as exc:
+            raise BadRequestException(
+                "thread_id 取值非法", detail="thread_id 非 UUID 形态（len 检通过）"
+            ) from exc
+    return await service.list_jobs(
+        user_id=user_id,
+        limit=limit,
+        offset=offset,
+        status=status or None,
+        thread_id=thread_id or None,
+    )
+
+
+@router.get("/memory/extraction/jobs/{job_id}", response_model=MemoryJobDetail)
+async def get_extraction_job(
+    job_id: str,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryExtractionService, Depends(get_memory_extraction_service)],
+) -> MemoryJobDetail:
+    """抽取任务详情（memory-api.md §4.13，P1）：列表项字段 + applied + input_turn_ids
+    （candidates 原始输出不进 API——评测/排障读库面）；不存在/跨用户一律 404001
+    （归属即隔离，不泄漏存在性）。"""
+    return await service.get_job(user_id=user_id, job_id=job_id)
+
+
+@router.post(
+    "/memory/extraction/jobs",
+    response_model=MemoryJobCreateResponse,
+    status_code=201,
+)
+async def create_extraction_job(
+    payload: MemoryJobCreateRequest,
+    background_tasks: BackgroundTasks,
+    user_id: Annotated[str, Depends(get_current_user)],
+    service: Annotated[MemoryExtractionService, Depends(get_memory_extraction_service)],
+) -> MemoryJobCreateResponse:
+    """手动触发抽取（memory-api.md §4.14，P1）：201 {job_id, status}；404001 线程
+    不存在/跨用户；403001 memory_enabled=false；409004 已有 pending/running（预查 +
+    uq_mem_jobs_thread_active DB 兜底）；**不受 implicit_learning_enabled 限制**。
+
+    入队时序沿 kb.py 短事务例外先例：BackgroundTasks 先于 get_db teardown commit
+    执行——入队前对任务行显式 commit，保证 worker 新 session 读到已提交行；skipped
+    任务（增量全为无痕/rollback，无新内容）不入队。"""
+    job_id, status = await service.create_manual_job(
+        user_id=user_id, thread_id=str(payload.thread_id)
+    )
+    if status == "pending":
+        await service.db.commit()
+        background_tasks.add_task(get_extraction_runtime().enqueue, job_id)
+    return MemoryJobCreateResponse(job_id=job_id, status=status)

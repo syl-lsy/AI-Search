@@ -518,10 +518,11 @@ class TestKbSeedDefaults:
 
     def test_kb_seed_keys_b19_surface(self):
         """kb 节键集锁定（nacos-config §3 v1.46 B19 增 `embedding_enabled` + `route`
-        子节——13 → 15 键；v1.59 REQ-071 增 `supply_floor` 子节——15 → 16 键；键面
-        扩容=文档性扩展，校验层全部 Optional 灰度安全）。"""
+        子节——13 → 15 键；v1.59 REQ-071 增 `supply_floor` 子节——15 → 16 键；v1.63
+        REQ-072 增 `image` 子节——16 → 17 键；键面扩容=文档性扩展，校验层全部
+        Optional 灰度安全）。"""
         kb = BUILTIN_DEFAULTS[SPEC_DATA_ID]["kb"]
-        assert len(kb) == 16
+        assert len(kb) == 17
         assert set(kb) == {
             "top_k_per_query", "rerank_timeout_s",
             "per_query_top_k", "rrf_k", "kb_fuse_top_k", "max_rerank_candidates",
@@ -530,6 +531,8 @@ class TestKbSeedDefaults:
             "embedding_enabled", "route",
             # v1.59（REQ-071）KB 相关性硬底线子节
             "supply_floor",
+            # v1.63（REQ-072/A58）KB 图片管线子节（三段灰度缺省全关 = G3）
+            "image",
         }
         # v1.46 建议值（修订注 4：min_top1_score=0.012——单 query 双通道同命 rank1
         # =1/61≈0.0164 的阈值上浮；plan 0.05 不可达会致门控/纠错恒触发）

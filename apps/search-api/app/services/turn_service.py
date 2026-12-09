@@ -796,9 +796,11 @@ def _rebuild_images_briefs(image_event_row: TurnEvent | None) -> list[ImageBrief
     """turn_events images 行 → §2.5 images[]（api.md v1.12「自 turn_events 重建」）。
 
     payload["images"] 条目键可省形态透传（url 恒在；source_url/title/width/height
-    缺值键由 ImageBrief 序列化省略——不置 null）；无行/无 payload/畸形条目（非 dict、
-    缺 url、字段非法）静默跳过不拖垮回看面（同「契约 snippet 必填；来源行为空按空串
-    呈现」的防御口径）。
+    缺值键由 ImageBrief 序列化省略——不置 null）；**KB 图 origin/ref_no 同形透传**
+    （api.md v1.59——与 §7.2 事件条目同形；缺键=web 图零新键，G3；回看/刷新恢复
+    出图一致性依赖此透传）；无行/无 payload/畸形条目（非 dict、缺 url、字段非法——
+    含契约外 origin 值与 ref_no<1）静默跳过不拖垮回看面（同「契约 snippet 必填；
+    来源行为空按空串呈现」的防御口径）。
     """
     if image_event_row is None:
         return []
@@ -839,7 +841,8 @@ async def get_turn_detail(
     - images：自该轮 turn_events 的 images 事件 payload 重建（api.md §2.5 v1.12——
       A6 批次 7 前置小修起真实值；轮内至多一次，防御多行取 seq 首见；条目键可省形态
       透传（缺值键不置 null，ImageBrief 序列化省略），历史畸形条目跳过不拖垮回看面；
-      零 images 行 → 空数组）。
+      零 images 行 → 空数组）。**v1.59：KB 图 origin/ref_no 同形透传**（与 §7.2 事件
+      条目同形——回看/刷新恢复出图一致性依赖此透传，缺键=web 图零新键）。
     - stages[].thinking（v1.52/v1.54 增，B23/REQ-070）：自 turn_events thinking
       **聚合行**（payload `{stage_key, content}`）按 (stage_key, 段序) 与 stages 条目
       一一对应重建；无匹配行/无思考链段省略键；进行中轮聚合行尚未写入 → 键不存在
@@ -1098,7 +1101,30 @@ async def get_turn_detail(
         errors=errors_projection,
         attached_images=attached_images,
         vision=vision_projection,
+        # M6 批次 6（§2.5 v1.1 / 0022 列）：记忆命中投影——'{}' 存量缺省归一空命中
+        # 形态（恒非 None，恒在场——M6 起返回）
+        memory_hits=_normalize_memory_hits(getattr(turn, "memory_hits", None)),
     )
+
+
+def _normalize_memory_hits(raw: Any) -> dict[str, Any]:
+    """turns.memory_hits → §2.5 投影形态（api.md §2.5 v1.1/v1.2）。
+
+    - 列缺省 '{}'（存量轮/M5 之前）→ 归一空命中形态 {"profile_used": false, "items": []}
+      （无痕轮写入侧同形态——api.md §2.5 逐字）；畸形值同路归一（防御）；
+    - 正常形态：profile_used/items 直投；truncated 仅 true 时携带（键可省口径，
+      与写入侧一致）。
+    """
+    if not isinstance(raw, dict) or not raw:
+        return {"profile_used": False, "items": []}
+    items = raw.get("items")
+    out: dict[str, Any] = {
+        "profile_used": bool(raw.get("profile_used")),
+        "items": [item for item in items if isinstance(item, dict)] if isinstance(items, list) else [],
+    }
+    if raw.get("truncated") is True:
+        out["truncated"] = True
+    return out
 
 
 async def ensure_turn_owner(
@@ -1154,13 +1180,23 @@ def start_thread_scheduler(*, bus: EventBus | None = None) -> ThreadScheduler:
     """启动 ThreadScheduler 并注册进程级持有者（main.py lifespan 调用；B2 接线）。
 
     bus 缺省取 get_event_bus()（EventBus 先启——lifespan 顺序：EventBus →
-    ThreadScheduler）；重复启动幂等返回既有实例。
+    ThreadScheduler）；重复启动幂等返回既有实例。M6 批次 6：activity_hook 缺省挂
+    get_extraction_runtime().note_activity（trigger A idle 计时——懒加载 import 防
+    装配期循环依赖；runtime 未 start 时计时器照挂、idle fire 的 spawn 入队面
+    自守卫）。
     """
     global _thread_scheduler
     if _thread_scheduler is None:
+
+        def _default_activity_hook(thread_id: str) -> None:
+            from app.services.memory_extraction_service import get_extraction_runtime
+
+            get_extraction_runtime().note_activity(thread_id)
+
         _thread_scheduler = ThreadScheduler(
             bus=bus if bus is not None else get_event_bus(),
             checkpointer_provider=get_checkpointer,
+            activity_hook=_default_activity_hook,
         )
     return _thread_scheduler
 
@@ -1369,6 +1405,7 @@ class ThreadScheduler:
         deep_regenerate_graph_override: Any = None,
         checkpointer_provider: Any = None,
         memory_service_factory: Any = None,
+        activity_hook: Any = None,
     ) -> None:
         self._bus = bus
         self._session_factory = (
@@ -1389,6 +1426,12 @@ class ThreadScheduler:
         # 退出时 commit）。None=缺省生产装配（`_default_memory_service_factory`）；
         # 单测注入假体（零 store/零 DB 依赖）。
         self._memory_service_factory = memory_service_factory
+        # M6 批次 6（trigger A，§3.3）：线程活动钩子（done/取消/新轮排队等
+        # _nudge_thread 触点全部视作「会话活动」信号）——重置该线程 idle 计时器
+        # （无痕轮 done 同样参与 idle 计时：无痕只豁免记忆不豁免会话活动语义）。
+        # None=缺省生产装配 get_extraction_runtime().note_activity；单测注入假体/
+        # None 跳过（零 runtime 依赖）。
+        self._activity_hook = activity_hook
         # regenerate 微图（api.md §2.12 / 决策 10）：None = 用模块级单例（import 一次
         # 编译一次）；单测/联装可注入假体。deep 分支同构注入面（§2.12 v1.28）
         self._regenerate_graph = regenerate_graph_override
@@ -4445,10 +4488,12 @@ class ThreadScheduler:
 
     async def _apply_memory_injection(
         self, ctx: "_RunContext", turn: Any, initial_state: dict[str, Any]
-    ) -> None:
-        """图启动前记忆注入（memory-api.md §2 时序；调用点=首 stage 发布后、astream
-        前——M4 vision 前置步骤同款先例，ARCH §4.3「首个 stage ≤1s」不被注入检索
-        阻塞；resume 轮同样执行）。
+    ) -> "InjectionPack":
+        """图启动前记忆注入（memory-api.md §2 时序；M6 批次 6 起调用点=首 stage
+        发布**前**——§5.2 memory 事件「注入完成后、首个 stage 事件之前」时序钉定，
+        注入检索 P50≈170ms 在 ARCH §4.3「首个 stage ≤1s」预算内；resume 轮同样
+        执行）。返回 InjectionPack（空 pack=无命中/无痕/降级——memory 事件与
+        turns.memory_hits 投影的统一出口）。
 
         门控顺序（§0a 矩阵第 1 行 + §2 定稿）：**incognito=true → 直接跳过**（不调
         service、连 settings 查询都不发生——无痕优先短路）→ memory_enabled=false →
@@ -4474,7 +4519,7 @@ class ThreadScheduler:
                 message=f"无痕轮记忆注入整段跳过（§0a 短路）：turn_id={ctx.turn_id}",
                 graph="turn_runner",
             ).info()
-            return
+            return InjectionPack()
         factory = self._memory_service_factory or self._default_memory_service_factory
         try:
             async with factory() as service:
@@ -4492,11 +4537,67 @@ class ThreadScheduler:
                 ),
                 graph="turn_runner",
             ).warning()
-            return
+            return InjectionPack()
         if pack.memory_hints:
             initial_state["memory_hints"] = list(pack.memory_hints)
         if pack.memory_block:
             initial_state["memory_block"] = pack.memory_block
+        return pack
+
+    async def _emit_memory_hit_event(
+        self, ctx: "_RunContext", turn: Any, pack: "InjectionPack"
+    ) -> None:
+        """SSE memory 事件 + turns.memory_hits 落库（M6 批次 6，REQ-040；§5.2）。
+
+        - **无痕轮绝不发送**（§0a 矩阵：无注入即无命中；memory_hits 恒空形态——
+          api.md §2.5 逐字 ``{"profile_used": false, "items": []}``）；
+        - 无命中且未用 profile 不发本事件（前端不渲染空区块，对齐 images 事件先例），
+          但 memory_hits 列仍写空形态（注入完成即写一次的统一出口）；
+        - payload face={items[{memory_id,text_head,category,channel,score}],
+          profile_used, truncated}；列形态 truncated 仅 true 时出现（键可省口径）；
+        - 落库=turn_events(event_type="memory") 同 seq 短事务（_publish_and_persist
+          承载）+ turns.memory_hits 单列短事务写（_persist_memory_hits——注入完成
+          即写一次，不再变化；终态 2.5 返回）；
+        - 降级：列写入失败仅 WARN（增强层——不阻塞轮；2.5 投影缺失回落空形态）。
+        """
+        hits: dict[str, Any] = {
+            "profile_used": bool(pack.profile_used),
+            "items": list(pack.hits),
+        }
+        if pack.truncated:
+            hits["truncated"] = True
+        try:
+            await self._persist_memory_hits(ctx.turn_id, hits)
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（2.5 投影回落空形态）
+            AgentLog(
+                message=(
+                    f"turns.memory_hits 落库失败（降级，不阻塞轮）：{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning(exc)
+        if getattr(turn, "incognito", False):
+            return  # 无痕轮绝不发送本事件（§0a——即便假体误产 hits）
+        if not pack.hits and not pack.profile_used:
+            return  # 无命中且未用 profile：不发（空区块先例），列已写空形态
+        await self._publish_and_persist(
+            ctx,
+            "memory",
+            {
+                "items": list(pack.hits),
+                "profile_used": bool(pack.profile_used),
+                "truncated": bool(pack.truncated),
+            },
+        )
+
+    async def _persist_memory_hits(self, turn_id: str, hits: dict[str, Any]) -> None:
+        """turns.memory_hits 单列短事务写（注入完成即写一次；_persist_query_type
+        同款 TurnRunner 例外先例——行存活防御跳过，零事件面）。"""
+        async with self._session_factory() as session:
+            row = await session.get(Turn, uuid.UUID(turn_id))
+            if row is None:
+                return  # 行缺失静默跳过（并发删除防御——_persist_query_type 同款）
+            row.memory_hits = hits
+            await session.commit()
 
     async def _consume_memory_directive(
         self, ctx: "_RunContext", turn: Any, directive: Any
@@ -4723,6 +4824,16 @@ class ThreadScheduler:
         event = self._thread_events.get(thread_id)
         if event is not None:
             event.set()
+        # M6 批次 6（trigger A）：线程活动信号 → 抽取 idle 计时器重置（best-effort
+        # ——钩子异常不影响调度；缺事件循环时 note_activity 自守卫跳过）
+        if self._activity_hook is not None:
+            try:
+                self._activity_hook(thread_id)
+            except Exception as exc:  # noqa: BLE001 —— 增强层降级
+                AgentLog(
+                    message=f"抽取 idle 活动钩子异常（跳过）：{type(exc).__name__}",
+                    graph="turn_runner",
+                ).warning()
 
     @staticmethod
     def _fail_ctx(ctx: "_RunContext | None", turn: Any) -> "_RunContext":
@@ -5022,6 +5133,15 @@ class ThreadScheduler:
                     # 随批次 4 契约增量钉正；注入本身模式无关）
                     if resume.get("note"):
                         initial_state["approval_note"] = str(resume["note"])
+            # M5 批次 2b→M6 批次 6：记忆注入钩子（memory-api.md §2「TurnRunner 图
+            # 启动前」；M6 批次 6 起**提前至首 stage 发布前**——§5.2 memory 事件
+            # 「注入完成后、首个 stage 事件之前」时序钉定；注入检索 P50≈170ms 在
+            # ARCH §4.3「首个 stage ≤1s」预算内；门控/降级语义见方法注；resume 轮
+            # 同样执行——阶段 2 synthesis 仍消费 memory_block 通道）
+            memory_pack = await self._apply_memory_injection(ctx, turn, initial_state)
+            # M6 批次 6（REQ-040，§5.2）：SSE memory 事件 + turns.memory_hits 落库
+            # （注入完成即写一次；无痕轮绝不发送、零命中且未用 profile 不发——见方法注）
+            await self._emit_memory_hit_event(ctx, turn, memory_pack)
             # 首 stage 图前同步发布（ARCH §4.3「首个 stage ≤1s」的结构性保证：不等 LLM/
             # 图首帧——rewrite/plan 节点内不再发 running，避免重复 seq）。M2 批次 1：
             # 首 stage 按 mode——deep=plan（api.md §7.4 深度序列首事件 + §7.4 v1.4 注
@@ -5049,12 +5169,6 @@ class ThreadScheduler:
                 }
                 await self._publish_and_persist(ctx, "stage", first_stage)
                 self._absorb_stage(ctx, first_stage)  # timing.stages 配对开档（done 帧到达时合档）
-            # M5 批次 2b：记忆注入钩子（memory-api.md §2「TurnRunner 图启动前」——
-            # 首 stage 发布后、astream 前：M4 vision 前置步骤同款先例，ARCH §4.3
-            # 「首个 stage ≤1s」结构保证不被注入检索（批次 0 微基线 embedding
-            # P50≈170ms）阻塞；门控/降级语义见方法注；resume 轮同样执行——阶段 2
-            # synthesis 仍消费 memory_block 通道）
-            await self._apply_memory_injection(ctx, turn, initial_state)
             # M4 批次 3 前置步骤④（F2 钉死位置：首 stage 发布后、astream 前——首
             # stage 图前同步发布的结构性保证〔ARCH §4.3「首个 stage ≤1s」〕不被转写
             # 阻塞；**规格明写：附图轮首 stage→rewrite done（deep=plan done）间隔含

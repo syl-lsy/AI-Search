@@ -336,6 +336,8 @@ def _seed_item(store: FakeStore, text: str, *, category="fact", origin="explicit
         text=text, category=category, origin=origin, confidence=confidence,
         importance=importance, validity=validity,
         thread_id=uuid.UUID(_THREAD), turn_id=uuid.UUID(_TURN),
+        # v1.8（OQ-49）证据链：extracted 必填 source_turn_ids（假体补列）
+        **({"source_turn_ids": [uuid.UUID(_TURN)]} if origin == "extracted" else {}),
     ).model_dump(mode="json", exclude_none=True)
     item = FakeStoreItem(key, value)
     if updated_at is not None:

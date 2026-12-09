@@ -111,6 +111,7 @@ def test_metadata_contains_exactly_core_tables():
         "kb_documents",
         "kb_chunks",
         "kb_import_jobs",
+        "kb_images",
         "turn_approvals",
         "decision_divergence_samples",
         "eval_runs",
@@ -243,6 +244,7 @@ def test_turns_columns():
         "followups",
         # M5 批次 1（0019_m5_memory / §5 v1.2，REQ-036）：incognito 列——无痕轮标志
         "incognito",
+        "memory_hits",  # 0022（M6 批次 6 REQ-040）：记忆命中投影列
         "started_at",
         "finished_at",
         "duration_ms",
@@ -338,12 +340,10 @@ def test_turns_columns():
 
 
 def test_turns_excludes_later_migration_columns():
-    """0006 的增列不得提前出现（防 autogenerate 过度生成）；cancel_reason 已随
+    """后续迁移的增列不得提前出现（防 autogenerate 过度生成）；cancel_reason 已随
     0008（REQ-042）、followups 已随 0009（REQ-046）、incognito 已随 0019（M5/MB1
-    REQ-036）落地，不再属护栏清单（memory_hits 留 0020 族）。"""
+    REQ-036）落地，不再属护栏清单。"""
     turns = _table("turns")
-    for name in ("memory_hits",):
-        assert name not in turns.columns, f"{name} 属后续迁移增列，不应提前包含"
 
     # 0009（REQ-046）：followups jsonb nullable 无默认无索引（§1.3 followups 行）
     followups = _col(turns, "followups")
@@ -358,6 +358,13 @@ def test_turns_excludes_later_migration_columns():
     assert isinstance(incognito.type, Boolean)
     assert incognito.nullable is False
     assert incognito.server_default is not None
+
+    # 0022（M6 批次 6，REQ-040）：memory_hits jsonb NOT NULL DEFAULT '{}'（§5 v1.1；
+    # 内容 {"profile_used", "items"[, "truncated"]}——注入完成即写一次，§2.5 投影）
+    memory_hits = _col(turns, "memory_hits")
+    assert isinstance(memory_hits.type, JSONB)
+    assert memory_hits.nullable is False
+    assert memory_hits.server_default is not None
     assert "false" in str(incognito.server_default.arg)
 
 
@@ -1315,11 +1322,13 @@ def test_memory_settings_columns():
 
 def test_memory_extraction_jobs_columns_and_indexes():
     """memory_extraction_jobs（§4.2）：P0 建表 P0 无写入；candidates jsonb（落库=
-    过 PII 门后形态，原文不落库）；三索引含部分唯一索引。"""
+    过 PII 门后形态，原文不落库）；三索引含部分唯一索引；thread_id FK ON DELETE
+    CASCADE（迁移 0024——job 行是纯线程从属物，删线程须级联清理，修复删线程 500）。"""
     jobs = _table("memory_extraction_jobs")
     _assert_uuid_pk(jobs.columns["id"], client_default_uuid4=True)
     fk = _fk(jobs, "thread_id")
     assert fk.target_fullname == "threads.id"
+    assert fk.ondelete == "CASCADE"
     trigger = _col(jobs, "trigger_type")
     assert isinstance(trigger.type, String) and trigger.type.length == 16
     status = _col(jobs, "status")

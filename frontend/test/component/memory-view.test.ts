@@ -20,7 +20,7 @@ import { ApiError } from '@/api/client'
 import * as memoryApi from '@/api/memory'
 import { i18n } from '@/i18n'
 import MemoryView from '@/views/MemoryView.vue'
-import type { MemoryConflictItem, MemoryItem, MemorySettings } from '@/types/api'
+import type { ExtractionJob, ExtractionJobDetail, MemoryConflictItem, MemoryItem, MemorySettings } from '@/types/api'
 
 vi.mock('@/api/memory', () => ({
   fetchSettings: vi.fn(),
@@ -37,6 +37,9 @@ vi.mock('@/api/memory', () => ({
   restoreItem: vi.fn(),
   loadConflicts: vi.fn(),
   resolveConflict: vi.fn(),
+  loadJobs: vi.fn(),
+  jobDetail: vi.fn(),
+  triggerJob: vi.fn(),
 }))
 
 vi.mock('@/composables/toast', () => ({
@@ -54,6 +57,9 @@ const mockedClearAll = vi.mocked(memoryApi.clearAll)
 const mockedRestoreItem = vi.mocked(memoryApi.restoreItem)
 const mockedLoadConflicts = vi.mocked(memoryApi.loadConflicts)
 const mockedResolveConflict = vi.mocked(memoryApi.resolveConflict)
+const mockedLoadJobs = vi.mocked(memoryApi.loadJobs)
+const mockedJobDetail = vi.mocked(memoryApi.jobDetail)
+const mockedTriggerJob = vi.mocked(memoryApi.triggerJob)
 
 const MEM_A = '0b1f3a2e-0000-4000-8000-000000000001'
 const MEM_B = '0b1f3a2e-0000-4000-8000-000000000002'
@@ -114,6 +120,25 @@ async function mountView(): Promise<VueWrapper> {
   return w
 }
 
+function job(partial: Partial<ExtractionJob> = {}): ExtractionJob {
+  return {
+    job_id: '5e2d9a6b-0000-4000-8000-000000000001',
+    thread_id: THREAD_ID,
+    trigger_type: 'thread_idle',
+    status: 'completed',
+    input_turn_count: 6,
+    applied_count: 3,
+    fail_reason: null,
+    // 真实后端形态（FE-2）：MemoryJobUsage{total_tokens: int|None, cost_usd: float|None}——
+    // cost_usd 沿 M2 先例恒 null（USD 换算通道不可得），勿用 §7.2 done.usage 四键形态
+    usage: { total_tokens: 18400, cost_usd: null },
+    started_at: '2026-11-01T09:05:00Z',
+    finished_at: '2026-11-01T09:05:24Z',
+    created_at: '2026-11-01T09:05:00Z',
+    ...partial,
+  }
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.clearAllMocks()
@@ -121,6 +146,7 @@ beforeEach(() => {
   mockedFetchProfile.mockResolvedValue({ markdown: '', updated_at: null })
   mockedFetchItems.mockResolvedValue({ total: 0, items: [] })
   mockedLoadConflicts.mockResolvedValue({ total: 0, items: [] })
+  mockedLoadJobs.mockResolvedValue({ total: 0, items: [] })
 })
 
 afterEach(() => {
@@ -591,6 +617,172 @@ describe('MemoryView P1 编辑面（批次 5：添加/编辑/删除/恢复/清�
     const w = await mountView()
     expect(mockedToast).toHaveBeenCalledWith('网络异常，请稍后重试')
     expect(w.find('[data-testid="memory-conflict-section"]').exists()).toBe(false)
+    expect(w.find('[data-testid="memory-view"]').exists()).toBe(true)
+    w.unmount()
+    mockedToast.mockClear()
+  })
+})
+
+describe('MemoryView 抽取任务列表（批次 6 D13，§4.12~4.14 消费面——b3 挂账#7 核销）', () => {
+  it('任务区渲染：job 行 + 状态徽标 + 触发类型 + 元数据 + 手动触发钮（aria-label「立即整理」）', async () => {
+    mockedLoadJobs.mockResolvedValue({
+      total: 2,
+      items: [
+        job(),
+        job({
+          job_id: '5e2d9a6b-0000-4000-8000-000000000002',
+          trigger_type: 'manual',
+          status: 'failed',
+          applied_count: 0,
+          fail_reason: 'LLM 超时',
+          usage: null,
+          finished_at: '2026-11-02T10:00:00Z',
+        }),
+      ],
+    })
+    const w = await mountView()
+    const section = w.find('[data-testid="memory-jobs-section"]')
+    expect(section.exists()).toBe(true)
+    expect(section.text()).toContain('抽取任务')
+    expect(w.find('[data-testid="memory-jobs-empty"]').exists()).toBe(false)
+    const rowA = w.find('[data-testid="memory-job-row-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(rowA.exists()).toBe(true)
+    expect(rowA.text()).toContain('已完成')
+    expect(rowA.text()).toContain('会话空闲')
+    expect(rowA.text()).toContain('输入 6 轮')
+    expect(rowA.text()).toContain('写入 3 条')
+    // FE-2：cost_usd 恒 null（M2 先例）→ 仅 tokens 段、无成本尾段
+    expect(rowA.text()).toContain('18400 tokens')
+    expect(rowA.text()).not.toContain('$')
+    const triggerA = rowA.find('[data-testid="memory-job-trigger-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(triggerA.exists()).toBe(true)
+    expect(triggerA.attributes('aria-label')).toBe('立即整理')
+    const rowB = w.find('[data-testid="memory-job-row-5e2d9a6b-0000-4000-8000-000000000002"]')
+    expect(rowB.text()).toContain('失败')
+    expect(rowB.text()).toContain('手动')
+    expect(rowB.text()).toContain('LLM 超时')
+    w.unmount()
+  })
+
+  it('usage 双零键形态（FE-2 防御面）：total_tokens=null & cost_usd=null → usage 元数据段整段不渲染（零占位）', async () => {
+    mockedLoadJobs.mockResolvedValue({
+      total: 1,
+      items: [job({ usage: { total_tokens: null, cost_usd: null } })],
+    })
+    const w = await mountView()
+    const rowA = w.find('[data-testid="memory-job-row-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(rowA.exists()).toBe(true)
+    expect(rowA.text()).not.toContain('tokens ·')
+    expect(rowA.text()).not.toContain('18400')
+    w.unmount()
+  })
+
+  it('空态：loadJobs total=0 → 「暂无抽取任务」（空态注册面 memory.jobsEmpty；区块头恒渲染）', async () => {
+    const w = await mountView()
+    expect(w.find('[data-testid="memory-jobs-section"]').exists()).toBe(true)
+    const empty = w.find('[data-testid="memory-jobs-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('暂无抽取任务')
+    w.unmount()
+  })
+
+  it('applied 折叠展示：completed 行展开 → jobDetail 调用 + applied 条目（op 徽标 + key + reason）；收起不重复请求', async () => {
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: [job()] })
+    const detail: ExtractionJobDetail = {
+      ...job(),
+      applied: [
+        { op: 'add', key: 'style:回答语言', reason: '显式指令（置信 1.0）' },
+        { op: 'update', key: 'fact:主力框架', reason: 'superseded_by=0b1f3a2e-0000-4000-8000-000000000009' },
+      ],
+      input_turn_ids: ['c31b9d74-0000-4000-8000-000000000001'],
+    }
+    mockedJobDetail.mockResolvedValue(detail)
+    const w = await mountView()
+    expect(mockedJobDetail).not.toHaveBeenCalled()
+    await w.find('[data-testid="memory-job-applied-toggle-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    expect(mockedJobDetail).toHaveBeenCalledWith('5e2d9a6b-0000-4000-8000-000000000001')
+    const panel = w.find('[data-testid="memory-job-applied-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('写入明细')
+    expect(panel.text()).toContain('新增')
+    expect(panel.text()).toContain('style:回答语言')
+    expect(panel.text()).toContain('显式指令（置信 1.0）')
+    expect(panel.text()).toContain('更新')
+    expect(panel.text()).toContain('superseded_by=0b1f3a2e-0000-4000-8000-000000000009')
+    // 再次点击 = 收起（不重复请求详情）
+    await w.find('[data-testid="memory-job-applied-toggle-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    expect(mockedJobDetail).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('applied=null（pending/running 期）→ 展开显示「本轮无写入」，不渲染 op 行', async () => {
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: [job({ status: 'running', applied_count: 0 })] })
+    mockedJobDetail.mockResolvedValue({ ...job({ status: 'running', applied_count: 0 }), applied: null, input_turn_ids: [] })
+    const w = await mountView()
+    await w.find('[data-testid="memory-job-applied-toggle-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    const panel = w.find('[data-testid="memory-job-applied-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(panel.text()).toContain('本轮无写入')
+    w.unmount()
+  })
+
+  it('手动触发成功：触发钮 → triggerJob(thread_id) → 成功 toast「已开始整理该会话记忆」+ 任务列表重载', async () => {
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: [job()] })
+    const w = await mountView()
+    expect(mockedLoadJobs).toHaveBeenCalledTimes(1)
+    mockedTriggerJob.mockResolvedValue({ job_id: '5e2d9a6b-0000-4000-8000-000000000009', status: 'pending' })
+    await w.find('[data-testid="memory-job-trigger-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    expect(mockedTriggerJob).toHaveBeenCalledWith(THREAD_ID)
+    const { toast } = await import('@/composables/toast')
+    expect(vi.mocked(toast)).toHaveBeenCalledWith('已开始整理该会话记忆')
+    expect(mockedLoadJobs).toHaveBeenCalledTimes(2)
+    w.unmount()
+  })
+
+  it('409004 冲突分支：triggerJob 失败该码 → store 固定词条 toast「该会话已有进行中的整理任务」，不重载列表不上抛视图 message', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: [job()] })
+    const w = await mountView()
+    mockedTriggerJob.mockRejectedValue(new ApiError('409004', '该线程已有进行中的记忆抽取任务'))
+    await w.find('[data-testid="memory-job-trigger-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('该会话已有进行中的整理任务')
+    expect(mockedToast).not.toHaveBeenCalledWith('该线程已有进行中的记忆抽取任务')
+    expect(mockedLoadJobs).toHaveBeenCalledTimes(1) // 冲突态不重载（列表内容未变）
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('403001 关闭态分支：triggerJob 失败该码 → 固定词条警示「记忆功能已关闭」；memory_enabled=false 时触发钮禁用（门控投影）', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedLoadJobs.mockResolvedValue({ total: 1, items: [job()] })
+    const w = await mountView()
+    mockedTriggerJob.mockRejectedValue(new ApiError('403001', '记忆功能已关闭'))
+    await w.find('[data-testid="memory-job-trigger-5e2d9a6b-0000-4000-8000-000000000001"]').trigger('click')
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('记忆功能已关闭')
+    w.unmount()
+    mockedToast.mockClear()
+
+    // 门控投影：总开关关闭 → 触发钮禁用（§4.14 403001 触发面禁用投影——添加钮同款先例）
+    mockedFetchSettings.mockResolvedValue(settings({ memory_enabled: false }))
+    const w2 = await mountView()
+    const trigger2 = w2.find('[data-testid="memory-job-trigger-5e2d9a6b-0000-4000-8000-000000000001"]')
+    expect(trigger2.attributes('disabled')).toBeDefined()
+    w2.unmount()
+  })
+
+  it('loadJobs 失败：toast 服务端 message（管理面显式呈现——conflicts 同款），页面其余区块照常', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedLoadJobs.mockRejectedValue(new ApiError('500001', '网络异常，请稍后重试'))
+    const w = await mountView()
+    expect(mockedToast).toHaveBeenCalledWith('网络异常，请稍后重试')
     expect(w.find('[data-testid="memory-view"]').exists()).toBe(true)
     w.unmount()
     mockedToast.mockClear()

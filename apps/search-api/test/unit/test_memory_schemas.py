@@ -31,6 +31,9 @@ def _base_kwargs(**overrides):
         "turn_id": _RID,
     }
     kwargs.update(overrides)
+    # v1.8（OQ-49）证据链：extracted 必填 source_turn_ids——假体按 origin 二分补列
+    if kwargs.get("origin") == "extracted" and "source_turn_ids" not in kwargs:
+        kwargs["source_turn_ids"] = [_RID]
     return kwargs
 
 

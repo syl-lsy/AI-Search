@@ -328,6 +328,22 @@ def _patch_lifespan_infra(
     def _get_import_worker() -> _FakeImportWorker:
         return _FakeImportWorker()
 
+    class _FakeExtractionRuntime:
+        """memory 抽取 runtime 缝假体（M6 批次 6 MB4——startup_recover/start/stop）。"""
+
+        async def startup_recover(self) -> int:
+            log.append("extraction_recover")
+            return 0
+
+        def start(self) -> None:
+            log.append("extraction_runtime:start")
+
+        async def stop(self) -> None:
+            log.append("extraction_runtime:stop")
+
+    def _get_extraction_runtime() -> _FakeExtractionRuntime:
+        return _FakeExtractionRuntime()
+
     async def _start_asset_center(**_kwargs: object) -> _FakeCenter:
         if asset_exc is not None:
             raise asset_exc
@@ -355,6 +371,7 @@ def _patch_lifespan_infra(
     monkeypatch.setattr(main, "close_checkpointer", _close_checkpointer)
     monkeypatch.setattr(main, "get_kb_pipeline", _get_kb_pipeline)
     monkeypatch.setattr(main, "get_import_worker", _get_import_worker)
+    monkeypatch.setattr(main, "get_extraction_runtime", _get_extraction_runtime)
     return log
 
 
@@ -394,6 +411,8 @@ async def test_lifespan_runs_orphan_cleanup_before_yield_and_silences_uvicorn(
             "kb_requeue",
             "kb_pipeline:start",
             "import_worker:start",
+            "extraction_recover",
+            "extraction_runtime:start",
         ]
         assert logging.getLogger("uvicorn.error").disabled is True
         assert logging.getLogger("uvicorn.access").disabled is True
@@ -431,8 +450,11 @@ async def test_lifespan_survives_orphan_cleanup_failure(
         "kb_requeue",  # 后续钩子不被前面失败级联跳过
         "kb_pipeline:start",
         "import_worker:start",
-        # 上下文退出后的关停逆序（cron 空 → 双 worker.stop → store/checkpointer 收口
-        # → bus/center close）
+        "extraction_recover",
+        "extraction_runtime:start",
+        # 上下文退出后的关停逆序（cron 空 → 抽取 runtime → 双 worker.stop →
+        # store/checkpointer 收口 → bus/center close）
+        "extraction_runtime:stop",
         "kb_pipeline:stop",
         "import_worker:stop",
         "memory_store:stop",
@@ -550,6 +572,9 @@ async def test_lifespan_survives_kb_pipeline_start_failure(
         "seed_seq",
         "memory_store:start",
         "import_worker:start",
+        "extraction_recover",
+        "extraction_runtime:start",
+        "extraction_runtime:stop",
         "kb_pipeline:stop",
         "import_worker:stop",
         "memory_store:stop",
@@ -592,6 +617,8 @@ async def test_lifespan_wires_infra_in_order_and_teardown_reverses(
                 "kb_requeue",
                 "kb_pipeline:start",
                 "import_worker:start",
+                "extraction_recover",
+                "extraction_runtime:start",
             ]
     assert events == [
         "asset_center:start",
@@ -602,6 +629,9 @@ async def test_lifespan_wires_infra_in_order_and_teardown_reverses(
         "kb_requeue",
         "kb_pipeline:start",
         "import_worker:start",
+        "extraction_recover",
+        "extraction_runtime:start",
+        "extraction_runtime:stop",
         "kb_pipeline:stop",
         "import_worker:stop",
         "memory_store:stop",
@@ -642,8 +672,9 @@ async def test_lifespan_shutdown_order_cron_before_bus_before_center(
     async with asyncio.timeout(5):
         async with main.app.router.lifespan_context(main.app):
             await asyncio.wait_for(started.wait(), timeout=2)
-    assert events[-7:] == [
+    assert events[-8:] == [
         "cron:cancelled",
+        "extraction_runtime:stop",
         "kb_pipeline:stop",
         "import_worker:stop",
         "memory_store:stop",

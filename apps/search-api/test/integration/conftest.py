@@ -265,8 +265,11 @@ def alembic(test_db):
 
 
 def _truncate_core_tables(info: TestDbInfo) -> None:
-    """TRUNCATE 五张核心业务表（RESTART IDENTITY 清 identity 序列；CASCADE 处理 FK）。
+    """TRUNCATE 核心业务表（RESTART IDENTITY 清 identity 序列；CASCADE 处理 FK）。
 
+    含 KB 域三表（kb_documents/kb_chunks/kb_images）——kb_documents 零外键但被
+    kb_chunks/kb_images 引用，CASCADE 从 users 不可达，须显式列入（KB 图片管线批：
+    固定 UUID 播种残留跨运行污染测试库的治本修复）。
     不动 alembic_version——迁移链状态在用例间保留（重复 upgrade 为幂等 no-op）。
     """
     # SQL 为固定常量（表清单写死、无任何插值）；套 try/except 容忍 downgrade 中间态
@@ -277,7 +280,8 @@ def _truncate_core_tables(info: TestDbInfo) -> None:
             for attempt in range(3):
                 try:
                     cursor.execute(
-                        "TRUNCATE TABLE users, threads, turns, turn_events, sources "
+                        "TRUNCATE TABLE users, threads, turns, turn_events, sources, "
+                        "kb_images, kb_chunks, kb_documents "
                         "RESTART IDENTITY CASCADE"
                     )
                     break
