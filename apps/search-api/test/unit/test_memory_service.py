@@ -17,7 +17,11 @@ from typing import Any
 import pytest
 
 from app.exception import BadRequestException, MemoryDisabledException, NotFoundException
-from app.schemas.memory import MemoryItemValue, MemorySettingsUpdateRequest
+from app.schemas.memory import (
+    PROFILE_MARKDOWN_MAX_CHARS,
+    MemoryItemValue,
+    MemorySettingsUpdateRequest,
+)
 from app.services.memory_service import InjectionPack, MemoryService, compute_score_eff
 
 _USER = str(uuid.uuid4())
@@ -41,6 +45,7 @@ class FakeStore:
     def __init__(self) -> None:
         self.items: dict[tuple, dict[str, FakeStoreItem]] = {}
         self.aput_calls: list[tuple] = []
+        self.aput_indexes: list[Any] = []  # 与 aput_calls 同序（index 形参记录）
         self.adelete_calls: list[tuple] = []
         self.aget_calls: list[tuple] = []
         self.search_calls: list[dict[str, Any]] = []
@@ -50,6 +55,7 @@ class FakeStore:
 
     async def aput(self, namespace, key, value, index=None, **kw) -> None:
         self.aput_calls.append((tuple(namespace), key, value))
+        self.aput_indexes.append(index)
         self.items.setdefault(tuple(namespace), {})[key] = FakeStoreItem(key, dict(value))
 
     async def aget(self, namespace, key, **kw):
@@ -622,6 +628,135 @@ async def test_pack_injection_min_score_filters() -> None:
     assert pack.hits == [] and pack.memory_block == ""
 
 
+# ---- usage 回写（MB4 交付面；memory-api.md §2 P1 行 + memory-data-model §6
+# 「触点回写只更新 last_accessed_at/usage_count，不改 confidence/importance」） ----
+
+
+def _seed_with_usage(
+    store: FakeStore,
+    text: str,
+    *,
+    origin: str = "explicit",
+    usage_count: int = 0,
+    last_accessed_at: str | None = None,
+    category: str = "fact",
+) -> str:
+    key = str(uuid.uuid4())
+    value = MemoryItemValue(
+        text=text, category=category, origin=origin, confidence=1.0,
+        importance=0.8, validity="current",
+        thread_id=uuid.UUID(_THREAD), turn_id=uuid.UUID(_TURN),
+        usage_count=usage_count,
+        # v1.8（OQ-49）证据链：extracted 必填 source_turn_ids（同 _seed_item）
+        **({"source_turn_ids": [uuid.UUID(_TURN)]} if origin == "extracted" else {}),
+        **({"last_accessed_at": last_accessed_at} if last_accessed_at else {}),
+    ).model_dump(mode="json", exclude_none=True)
+    store.items.setdefault(_mem_ns(), {})[key] = FakeStoreItem(key, value)
+    return key
+
+
+async def test_usage_writeback_touches_lru_fields_only() -> None:
+    """命中即回写主判据：usage_count+1、last_accessed_at 刷为 now；**除 LRU 两键
+    外其余键逐位原值**（confidence/importance/text/validity…——两账分离，§6 逐字）。"""
+    store = FakeStore()
+    db = _fake_db()
+    service = _make_service(store, db)
+    before = datetime.now(UTC) - timedelta(days=1)
+    key = _seed_with_usage(
+        store, "偏好官方文档站点", usage_count=2, last_accessed_at=before.isoformat()
+    )
+    value_before = dict(store.items[_mem_ns()][key].value)
+    touched = await service.record_usage_writeback(user_id=_USER, memory_ids=[key])
+    assert touched == 1
+    value_after = store.items[_mem_ns()][key].value
+    assert value_after["usage_count"] == value_before["usage_count"] + 1 == 3
+    refreshed = datetime.fromisoformat(value_after["last_accessed_at"])
+    assert refreshed > before  # 触点刷新（衰减锚点不再回落 created_at）
+    # 只动 LRU 两字段：变化键集恰为 {usage_count, last_accessed_at}（§6 逐字）
+    changed = {
+        k
+        for k in set(value_before) | set(value_after)
+        if value_before.get(k) != value_after.get(k)
+    }
+    assert changed == {"usage_count", "last_accessed_at"}
+    # text 未变 → 不重嵌入（index=False；store 既有向量原样保留）
+    assert store.aput_indexes == [False]
+    assert len(db.added) == 0  # touch 非内容变更——零审计（memory_events 面外）
+
+
+async def test_usage_writeback_extracted_item_keeps_two_ledgers() -> None:
+    """extracted 条目同面：confidence=0.9 与 source_turn_ids 证据链原值透传，
+    终检重校验（origin/来源列二分）不因 touch 翻转。"""
+    store = FakeStore()
+    db = _fake_db()
+    service = _make_service(store, db)
+    key = _seed_with_usage(store, "用户在做 AI 搜索引擎", origin="extracted", usage_count=0)
+    store.items[_mem_ns()][key].value["confidence"] = 0.9
+    value_before = dict(store.items[_mem_ns()][key].value)
+    touched = await service.record_usage_writeback(user_id=_USER, memory_ids=[key])
+    assert touched == 1
+    value_after = store.items[_mem_ns()][key].value
+    assert value_after["usage_count"] == 1
+    assert value_after["confidence"] == 0.9  # 写入正确性账原值（extracted 无夹取）
+    assert value_after["source_turn_ids"] == [_TURN]
+    assert "last_accessed_at" in value_after
+    changed = {
+        k
+        for k in set(value_before) | set(value_after)
+        if value_before.get(k) != value_after.get(k)
+    }
+    assert changed == {"usage_count", "last_accessed_at"}
+
+
+async def test_usage_writeback_dedups_and_skips_missing() -> None:
+    """重复 id 不重复涨计数；缺失 id（竞态删除）跳过不复活。"""
+    store = FakeStore()
+    db = _fake_db()
+    service = _make_service(store, db)
+    key = _seed_with_usage(store, "中文回答")
+    ghost = str(uuid.uuid4())
+    touched = await service.record_usage_writeback(
+        user_id=_USER, memory_ids=[key, ghost, key]
+    )
+    assert touched == 1
+    assert store.items[_mem_ns()][key].value["usage_count"] == 1
+    aget_keys = [call[1] for call in store.aget_calls]
+    assert aget_keys.count(key) == 1  # 去重——单 id 只 aget 一次
+    assert ghost not in aget_keys or store.items[_mem_ns()].get(ghost) is None
+
+
+async def test_usage_writeback_single_failure_does_not_break_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单条失败 WARN 忽略不中断批次（§2「失败忽略」逐字）；成功条照常触点。"""
+    store = FakeStore()
+    db = _fake_db()
+    service = _make_service(store, db)
+    ok_key = _seed_with_usage(store, "正常条目")
+    boom_key = _seed_with_usage(store, "写坏条目")
+    real_aput = store.aput
+
+    async def _flaky_aput(namespace, key, value, index=None, **kw):
+        if key == boom_key:
+            raise RuntimeError("store write down")
+        return await real_aput(namespace, key, value, index=index, **kw)
+
+    monkeypatch.setattr(store, "aput", _flaky_aput)
+    touched = await service.record_usage_writeback(
+        user_id=_USER, memory_ids=[boom_key, ok_key]
+    )
+    assert touched == 1  # 仅成功条计数
+    assert store.items[_mem_ns()][ok_key].value["usage_count"] == 1
+    assert store.items[_mem_ns()][boom_key].value["usage_count"] == 0  # 失败条零污染
+
+
+async def test_usage_writeback_empty_ids_zero_store_calls() -> None:
+    store = FakeStore()
+    db = _fake_db()
+    service = _make_service(store, db)
+    touched = await service.record_usage_writeback(user_id=_USER, memory_ids=[])
+    assert touched == 0
+    assert store.aget_calls == [] and store.aput_calls == []
+
+
 # ---- PII 终检包络（§7.1：扩展 patterns 运行面走线程+超时包络——单条超时=该条
 # 停用 + WARN，fail-close 不扩散全局；灾难性回溯正则不得同步裸跑挂死事件循环） ----
 
@@ -686,6 +821,47 @@ async def test_pii_final_check_timeout_isolates_per_pattern(
         service._pii_final_check("普通文本 员工编号AB1234"), timeout=5.0
     )
     assert verdict == "ext_pattern"  # 停用条不影响后续条目判定
+
+
+async def test_pii_final_check_profile_window_covers_beyond_500() -> None:
+    """评审 f22：profile 域（max_chars=2000）扩展正则包络覆盖 >500 位置——修复前
+    缺省窗同位置零命中（EMPTY-BYPASS）；缺省窗语义不变（显式指令域）。"""
+    service = _service_with_patterns(
+        {"memory": {"pii_gate": {"patterns": ["员工编号[A-Z]{2}\\d{4}"]}}}
+    )
+    text = "x" * 600 + "员工编号AB1234"
+    bypass = await asyncio.wait_for(service._pii_final_check(text), timeout=5.0)
+    assert bypass is None  # 缺省窗（500 域）：盲区现状语义
+    verdict = await asyncio.wait_for(
+        service._pii_final_check(text, max_chars=PROFILE_MARKDOWN_MAX_CHARS), timeout=5.0
+    )
+    assert verdict == "ext_pattern"  # profile 全量窗：检出
+
+
+async def test_update_profile_pii_beyond_500_rejected() -> None:
+    """评审 f22：PUT /memory/profile 画像编辑 PII 门扫描窗=2000 全量域——>500
+    位置的 PII 直拒 400001 不落库（修复前盲区落库→每轮注入画像段→导出全文）。"""
+    store = FakeStore()
+    db = _fake_db()
+    db._settings_row = _settings_row(memory_enabled=True, profile_enabled=True)
+    service = _make_service(store, db)
+    markdown = "x" * 600 + "手机号 13800138000"
+    with pytest.raises(BadRequestException):
+        await service.update_profile(user_id=_USER, markdown=markdown)
+    assert await store.aget(_prof_ns(), "main") is None  # 直拒不落库（保留旧版语义）
+
+
+async def test_update_profile_long_clean_content_passes() -> None:
+    """>500 干净长文过门不误伤（窗提升只扩覆盖面；种子正则线性，长文零误报）。"""
+    store = FakeStore()
+    db = _fake_db()
+    db._settings_row = _settings_row(memory_enabled=True, profile_enabled=True)
+    service = _make_service(store, db)
+    markdown = "## 画像\n\n" + "偏好中文回答。" * 100  # >500 字符干净内容
+    result = await service.update_profile(user_id=_USER, markdown=markdown)
+    assert result.markdown == markdown
+    stored = await store.aget(_prof_ns(), "main")
+    assert stored is not None and dict(stored.value)["markdown"] == markdown
 
 
 # ---- settings 服务面（真库行为归 integration；此处覆盖校验逻辑） ----

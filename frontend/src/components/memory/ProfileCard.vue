@@ -8,7 +8,11 @@
  *  - profile_enabled=true ∧ markdown 空 → 已开启未生成态（「画像尚未生成」，REQ-033）；
  *  - markdown 非空（防御形态/P1 数据域）→ 只读渲染画像内容：markdown-it+DOMPurify 净化管道
  *    （与答案渲染同源卫生链——红线「profile 文本渲染一律过 DOMPurify」，禁 v-html 原文注入）。
- * P0 零编辑入口（A16 GWT#4 只读约束）；P1 编辑态归 MemoryEditModal 同域（批次 5/6）。
+ * P0 零编辑入口（A16 GWT#4 只读约束）；P1 编辑态已落（f12 清偿 2026-12-10）：已开启分支卡头
+ * 编辑钮 emit edit → MemoryView 编排 ProfileEditModal（同域弹窗，提交走 store.saveProfile
+ * §4.11）；未开启引导态无编辑钮（引导仅经开启 CTA——403001「画像功能未开启」为竞态防御分支，
+ * 由视图 toast 分支承接）。编辑钮 403001 门控投影（§4.11 有 403001——memory_enabled=false
+ * 禁用，添加钮/裁决钮同款先例）经 editDisabled prop 注入。
  */
 import { computed } from 'vue'
 
@@ -19,9 +23,11 @@ import type { MemoryProfile } from '@/types/api'
 const props = defineProps<{
   profileEnabled: boolean
   profile: MemoryProfile | null
+  /** §4.11 403001 门控投影（memory_enabled=false → 编辑钮禁用；settings 未加载不预判禁用） */
+  editDisabled?: boolean
 }>()
 
-const emit = defineEmits<{ enable: [] }>()
+const emit = defineEmits<{ enable: []; edit: [] }>()
 
 const hasContent = computed(() => (props.profile?.markdown ?? '').trim() !== '')
 
@@ -34,11 +40,25 @@ const sanitizedHtml = computed(() => (hasContent.value ? renderPlainMarkdown(pro
   <div class="profile-card" :data-testid="`memory-profile-card`">
     <span class="profile-ico"><UiIcon :name="hasContent ? 'i-spark' : 'i-clock'" /></span>
     <div class="profile-txt">
-      <h3>
-        {{ $t('memory.sectionProfile') }}
-        <span v-if="!profileEnabled" class="badge badge-outline">{{ $t('memory.profileBadgeOff') }}</span>
-        <span v-else-if="!hasContent" class="badge badge-outline">{{ $t('memory.profileBadgeEmpty') }}</span>
-      </h3>
+      <div class="profile-head">
+        <h3>
+          {{ $t('memory.sectionProfile') }}
+          <span v-if="!profileEnabled" class="badge badge-outline">{{ $t('memory.profileBadgeOff') }}</span>
+          <span v-else-if="!hasContent" class="badge badge-outline">{{ $t('memory.profileBadgeEmpty') }}</span>
+        </h3>
+        <!-- P1 编辑入口（§4.11——设计稿线框③ [编辑]* 形态；仅已开启分支，未开启态引导经开启 CTA） -->
+        <button
+          v-if="profileEnabled"
+          type="button"
+          class="btn btn-bordered btn-sm profile-edit"
+          data-testid="profile-edit-cta"
+          :aria-label="$t('memory.profileEdit')"
+          :disabled="editDisabled === true"
+          @click="emit('edit')"
+        >
+          <UiIcon name="i-pencil" size="sm" />{{ $t('memory.profileEdit') }}
+        </button>
+      </div>
 
       <!-- 分支一：未开启引导态（D4 采纳；「开启画像」钮 = settings PUT {profile_enabled:true}） -->
       <template v-if="!profileEnabled">
@@ -56,7 +76,7 @@ const sanitizedHtml = computed(() => (hasContent.value ? renderPlainMarkdown(pro
         <p class="note">{{ $t('memory.profileEmptyHint') }}</p>
       </template>
 
-      <!-- 防御形态/P1 数据域：已有内容只读渲染（DOMPurify 净化管道，零编辑入口） -->
+      <!-- 防御形态/P1 数据域：已有内容只读渲染（DOMPurify 净化管道；编辑经卡头编辑钮→ProfileEditModal） -->
       <template v-else>
         <div class="profile-content" data-testid="profile-content" v-html="sanitizedHtml"></div>
       </template>
@@ -95,6 +115,23 @@ const sanitizedHtml = computed(() => (hasContent.value ? renderPlainMarkdown(pro
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+}
+/* 卡头行（标题+徽标 | 编辑钮靠右——设计稿线框③ [编辑]* 形态；窄屏换行） */
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.profile-head h3 {
+  flex: 1;
+  min-width: 0;
+}
+.profile-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 .profile-body {
   margin-top: var(--space-2);

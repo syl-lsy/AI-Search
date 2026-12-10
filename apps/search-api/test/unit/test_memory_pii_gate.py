@@ -95,6 +95,17 @@ def test_scan_truncates_at_500_chars() -> None:
     assert isinstance(verdict, list) and verdict
 
 
+def test_scan_window_parameter_covers_profile_domain() -> None:
+    """评审 f22：扫描窗参数化——profile 域（max_chars=2000）全量扫描，>500 位置
+    PII 可检出（修复前 EMPTY-BYPASS：盲区落库→注入画像段→导出全文）；缺省窗
+    维持 500=显式指令/条目 text 长度域（上一用例锁定，语义不变）。"""
+    tail_pii = "x" * 600 + "13800138000"
+    assert scan_pii_final(tail_pii) == []  # 缺省窗：500 域外不扫（现状语义）
+    verdict = scan_pii_final(tail_pii, max_chars=2000)
+    assert isinstance(verdict, list) and verdict
+    assert verdict[0].kind == "mobile"
+
+
 # ---- 扩展并集（Nacos 只加强不削弱；运行面=线程+超时包络，§7.1） ----
 
 

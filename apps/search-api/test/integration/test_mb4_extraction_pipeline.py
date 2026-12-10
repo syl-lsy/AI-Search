@@ -241,6 +241,37 @@ class TestEightStepPipeline:
         assert model.run_names == ["memory.extract", "memory.consolidate"]
         assert model.bound and "response_format" in model.bound[0]
 
+    async def test_consolidate_wrapped_form_consumed_end_to_end(self, pipeline_runtime) -> None:
+        """评审 f2 端到端锁死（包裹形态负例）：模型遵 memory.consolidate 提示词
+        教形输出 ``{"decisions":[...]}``（提示词=模型唯一可靠可见形态指令——SYS-1
+        json_schema 被上游忽略）时，决策不得整批静默丢弃——ADD 照常应用、审计
+        照常落、job 照常 completed 且 applied 非空。修复前本用例红（applied=[]）。"""
+        store = pipeline_runtime.store
+        uid = common_settings.default_user_id
+        thread, turns = await _seed_thread_turns([{"query": "用什么技术栈？"}])
+        job_id = await _seed_job(thread.id, [turns[0].id])
+        extract = json.dumps({"candidates": [_candidate()]})
+        # 包裹形=提示词教形（consolidate.txt:2 逐字形态）；裸数组形态由上一用例覆盖
+        consolidate = json.dumps(
+            {
+                "decisions": [
+                    {"op": "ADD", "target_key": None, "new_text": None, "reason": "包裹形回归锁"}
+                ]
+            }
+        )
+        model = _make_model([extract, consolidate])
+        await _service(store, model=model).run_job(job_id)
+        job = await _load_job(job_id)
+        assert job.status == "completed"
+        assert [a["op"] for a in job.applied] == ["ADD"]
+        assert job.applied[0]["reason"] == "包裹形回归锁"
+        items = await _store_items(store, uid)
+        assert len(items) == 1  # 决策被消费：extracted 条目真落 store
+        value = MemoryItemValue.model_validate(dict(items[0].value))
+        assert value.origin == "extracted" and value.validity == "current"
+        events = [e for e in await _load_events() if e.actor == "pipeline"]
+        assert len(events) == 1 and events[0].op == "add"
+
     async def test_schema_gate_drops_and_not_persisted(self, pipeline_runtime) -> None:
         store = pipeline_runtime.store
         uid = common_settings.default_user_id
@@ -601,13 +632,103 @@ class TestEightStepPipeline:
             model = _make_model(
                 [
                     json.dumps({"candidates": [_candidate()]}),
-                    json.dumps([]),
+                    # ADD 决策=applied 非空 → profile_update 步真跑（空决策时该步早退，
+                    # 门不经过——本用例须真正抵达 profile PII 门）
+                    json.dumps([{"op": "ADD", "target_key": None, "new_text": None,
+                                 "reason": "稳定事实"}]),
                     "画像含手机号 13712345678 请回电。",
                 ]
             )
             await _service(store, model=model).run_job(job_id)
             profile = await store.aget(("users", uid, "profile"), "main")
             assert dict(profile.value)["markdown"] == old_markdown  # 整版不写入保留旧版
+        finally:
+            async with factory() as session:
+                from app.db.models import UserMemorySettings
+
+                row = await session.get(UserMemorySettings, uuid.UUID(uid))
+                if row is not None:
+                    row.profile_enabled = False
+                    await session.commit()
+
+    async def test_profile_pii_beyond_500_keeps_old_version(self, pipeline_runtime) -> None:
+        """评审 f22 端到端锁死（扫描窗盲区）：profile 产出 PII 位于 >500 位置——
+        修复前缺省窗（500）扫不到 → 盲区落库→每轮注入画像段→导出全文；修复后
+        扫描窗=PROFILE_MARKDOWN_MAX_CHARS 全量域，整版不写入保留旧版。"""
+        store = pipeline_runtime.store
+        uid = common_settings.default_user_id
+        factory = get_session_factory()
+        async with factory() as session:
+            from app.db.models import UserMemorySettings
+
+            row = await session.get(UserMemorySettings, uuid.UUID(uid))
+            if row is None:
+                row = UserMemorySettings(user_id=uuid.UUID(uid), profile_enabled=True)
+                session.add(row)
+            else:
+                row.profile_enabled = True
+            await session.commit()
+        old_markdown = "## 旧画像\n\n干净内容。"
+        await store.aput(("users", uid, "profile"), "main",
+                         {"kind": "profile", "markdown": old_markdown,
+                          "updated_at": datetime.now(UTC).isoformat()})
+        try:
+            thread, turns = await _seed_thread_turns([{"query": "q"}])
+            job_id = await _seed_job(thread.id, [turns[0].id])
+            # PII 在位置 ~600（>500 缺省窗外、<2000 profile 域内）；ADD 决策=profile
+            # 步真跑（空决策早退不经过门）
+            model = _make_model(
+                [
+                    json.dumps({"candidates": [_candidate()]}),
+                    json.dumps([{"op": "ADD", "target_key": None, "new_text": None,
+                                 "reason": "稳定事实"}]),
+                    "x" * 600 + "手机号 13712345678 请回电。",
+                ]
+            )
+            await _service(store, model=model).run_job(job_id)
+            profile = await store.aget(("users", uid, "profile"), "main")
+            assert dict(profile.value)["markdown"] == old_markdown  # 整版不写入保留旧版
+        finally:
+            async with factory() as session:
+                from app.db.models import UserMemorySettings
+
+                row = await session.get(UserMemorySettings, uuid.UUID(uid))
+                if row is not None:
+                    row.profile_enabled = False
+                    await session.commit()
+
+    async def test_profile_output_capped_at_2000(self, pipeline_runtime) -> None:
+        """评审 f22：管道 profile 产出加长度帽 ≤2000 对齐 REST 面（修复前无帽直落库）；
+        落库终形=扫描窗=帽三者一致，杜绝「写面长度域 > 扫描窗」组合再现。"""
+        store = pipeline_runtime.store
+        uid = common_settings.default_user_id
+        factory = get_session_factory()
+        async with factory() as session:
+            from app.db.models import UserMemorySettings
+
+            row = await session.get(UserMemorySettings, uuid.UUID(uid))
+            if row is None:
+                row = UserMemorySettings(user_id=uuid.UUID(uid), profile_enabled=True)
+                session.add(row)
+            else:
+                row.profile_enabled = True
+            await session.commit()
+        try:
+            thread, turns = await _seed_thread_turns([{"query": "q"}])
+            job_id = await _seed_job(thread.id, [turns[0].id])
+            model = _make_model(
+                [
+                    json.dumps({"candidates": [_candidate()]}),
+                    json.dumps([{"op": "ADD", "target_key": None, "new_text": None,
+                                 "reason": "稳定事实"}]),
+                    "## 画像\n\n" + "好" * 2600,  # 干净长产出（>2000 帽）
+                ]
+            )
+            await _service(store, model=model).run_job(job_id)
+            profile = await store.aget(("users", uid, "profile"), "main")
+            markdown = dict(profile.value)["markdown"]
+            assert len(markdown) == 2000  # 帽后落库（REST 面 MemoryProfileUpdateRequest 同域）
+            assert markdown.startswith("## 画像")
         finally:
             async with factory() as session:
                 from app.db.models import UserMemorySettings

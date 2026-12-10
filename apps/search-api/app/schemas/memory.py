@@ -254,6 +254,12 @@ MemoryVerdict = Literal["new", "old", "both", "dismiss"]
 #: 无界落库；非契约字段约束，评审可调）
 _NOTE_MAX_CHARS = 200
 
+#: profile markdown 长度域单一事实源（§4.11 REST DTO 上限 = 管道产出帽 = PII 扫描窗
+#: 上限——评审 f22：三处共享一常量，杜绝再现「写面长度域 > 扫描窗」组合盲区；
+#: PII 门 profile 通道全量扫描窗提升到该帽，位置 >500 的 PII 不再绕过种子与扩展
+#: patterns 落库/入注 prompt 画像段/导出全文）
+PROFILE_MARKDOWN_MAX_CHARS = 2000
+
 
 class MemoryItemCreateRequest(BaseModel):
     """POST /api/v1/memory/items 请求体（§4.5）：text 1~500 字符、category 七值枚举
@@ -314,7 +320,7 @@ class MemoryProfileUpdateRequest(BaseModel):
     """PUT /api/v1/memory/profile 请求体（§4.11）：markdown ≤2000 字符；空串=清空
     画像（不受 profile_enabled/memory_enabled 限制，§4.2 v1.6）。"""
 
-    markdown: str = Field(max_length=2000)
+    markdown: str = Field(max_length=PROFILE_MARKDOWN_MAX_CHARS)
 
 
 class MemoryConflictAgainst(BaseModel):

@@ -190,6 +190,21 @@ class TestPiiGate:
         )
         assert passed == [] and rejected == 1
 
+    async def test_scan_window_parameter_covers_profile_domain(self) -> None:
+        """评审 f22：_scan_text_for_pii 扫描窗参数化——profile 域（2000）覆盖
+        >500 位置（种子与扩展正则两窗同步提升）；缺省窗 500 语义不变（候选字段域）。"""
+        import re
+
+        from app.services.memory_extraction_service import _scan_text_for_pii
+
+        patterns = (re.compile(r"员工编号[A-Z]{2}\d{4}"),)
+        text = "x" * 600 + "员工编号AB1234"
+        assert await _scan_text_for_pii(patterns, text) is None  # 缺省窗：盲区现状语义
+        verdict = await _scan_text_for_pii(patterns, text, max_chars=2000)
+        assert verdict == "ext_pattern"  # profile 全量窗：检出
+        tail_mobile = "x" * 600 + "13800138000"
+        assert await _scan_text_for_pii((), tail_mobile, max_chars=2000) == "pii:mobile"
+
 
 # ---- ④置信门 ----
 
@@ -266,6 +281,52 @@ class TestConversationBlock:
         ]
         block = build_conversation_block(rows, answer_head_chars=500)
         assert block.index("q1") < block.index("a1") < block.index("q2") < block.index("a2")
+
+
+# ---- ⑦consolidate 决策 wire 形归一（评审 f2 钉齐：提示词教包裹形
+# {"decisions":[...]}、CONSOLIDATE_JSON_SCHEMA 声明裸数组——双形收，两者皆非=[]。
+# 修复前只收裸数组：模型遵提示词输出包裹形时决策整批静默丢弃、job 照常
+# completed（applied=[]），四操作仲裁全空转） ----
+
+
+class TestConsolidateWireForm:
+    def test_wrapped_form_consumed_not_dropped(self) -> None:
+        """包裹形（提示词教形，模型唯一可靠可见形态指令——SYS-1 上游忽略
+        json_schema）必须被消费：raw["decisions"] 原序原内容透传。"""
+        from app.services.memory_extraction_service import normalize_consolidate_decisions
+
+        decisions = [
+            {"op": "ADD", "target_key": None, "new_text": None, "reason": "新事实无冲突"},
+            {"op": "NOOP", "target_key": None, "new_text": None, "reason": ""},
+        ]
+        out = normalize_consolidate_decisions({"decisions": decisions})
+        assert out == decisions
+        assert out[0]["op"] == "ADD"
+
+    def test_bare_array_still_consumed(self) -> None:
+        """裸数组（CONSOLIDATE_JSON_SCHEMA 声明形——SYS-1 修复后 schema 主导形）
+        原生路径不回归。"""
+        from app.services.memory_extraction_service import normalize_consolidate_decisions
+
+        decisions = [{"op": "DELETE", "target_key": "k1", "new_text": None, "reason": "矛盾"}]
+        assert normalize_consolidate_decisions(decisions) == decisions
+
+    def test_wrapped_with_non_list_decisions_is_noise(self) -> None:
+        """包裹键存在但值非列表 → []（噪音语义不变）。"""
+        from app.services.memory_extraction_service import normalize_consolidate_decisions
+
+        assert normalize_consolidate_decisions({"decisions": "ADD"}) == []
+        assert normalize_consolidate_decisions({"decisions": None}) == []
+
+    def test_garbage_shapes_zero_decisions(self) -> None:
+        """其余形态（字符串/数值/None/无 decisions 键的 Mapping）→ []（零决策=
+        全 NOOP，job 照常走完——修复前裸数组分支同语义）。"""
+        from app.services.memory_extraction_service import normalize_consolidate_decisions
+
+        assert normalize_consolidate_decisions("ADD") == []
+        assert normalize_consolidate_decisions(42) == []
+        assert normalize_consolidate_decisions(None) == []
+        assert normalize_consolidate_decisions({"ops": []}) == []
 
 
 # ---- TTL/consolidate 分类纯函数（HITL 门判定） ----

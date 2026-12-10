@@ -57,6 +57,7 @@ from app.exception import (
     NotFoundException,
 )
 from app.schemas.memory import (
+    PROFILE_MARKDOWN_MAX_CHARS,
     MemoryAppliedEntry,
     MemoryItemValue,
     MemoryJobBrief,
@@ -84,6 +85,7 @@ __all__ = [
     "build_conversation_block",
     "conflict_gate_hit",
     "get_extraction_runtime",
+    "normalize_consolidate_decisions",
     "validate_extract_payload",
 ]
 
@@ -289,13 +291,17 @@ def _clean_candidate(item: Any) -> dict[str, Any] | None:
 # ---- ③PII 门（纯函数编排——扫描原语/扩展并集装载复用 memory_service 内核） ----
 
 
-async def _scan_text_for_pii(ext_patterns: tuple, text: str) -> str | None:
+async def _scan_text_for_pii(
+    ext_patterns: tuple, text: str, *, max_chars: int = _PII_SCAN_MAX_CHARS
+) -> str | None:
     """单字段扫描：种子+占位词（同步原语）→ 扩展正则（线程+超时包络，§7.1）。
 
+    max_chars=扫描窗（缺省 500=候选字段长度域；profile 产出通道传
+    PROFILE_MARKDOWN_MAX_CHARS=2000 全量域——评审 f22：扫描窗必须 ≥ 写面长度域）。
     返回 None=通过；返回命中类目描述=命中（与 MemoryService._pii_final_check 同形）。
     """
     try:
-        verdict = scan_pii_final(text[:_PII_SCAN_MAX_CHARS])
+        verdict = scan_pii_final(text, max_chars=max_chars)
         if isinstance(verdict, list):
             if verdict:
                 return "pii:" + ",".join(sorted({f.kind for f in verdict}))
@@ -304,7 +310,7 @@ async def _scan_text_for_pii(ext_patterns: tuple, text: str) -> str | None:
         for pattern in ext_patterns:
             try:
                 hit = await asyncio.wait_for(
-                    asyncio.to_thread(pattern.search, text[:_PII_SCAN_MAX_CHARS]),
+                    asyncio.to_thread(pattern.search, text[:max_chars]),
                     timeout=_PII_EXT_PATTERN_TIMEOUT_S,
                 )
             except (TimeoutError, asyncio.TimeoutError):
@@ -462,6 +468,26 @@ def _parse_llm_json(content: str) -> Any:
                 except json.JSONDecodeError:
                     continue
         raise ValueError("memory LLM 输出不可解析为 JSON")
+
+
+def normalize_consolidate_decisions(raw: Any) -> list[Any]:
+    """consolidate 决策 wire 形归一（评审 f2 钉齐；纯函数）：**双形收**——
+
+    - 包裹形 ``{"decisions": [...]}``：memory.consolidate 提示词教形（提示词是
+      模型唯一可靠可见的形态指令——SYS-1 json_schema 被上游忽略；extract 侧
+      validate_extract_payload 同款「代码适配提示词包裹形」先例）；
+    - 裸数组 ``[...]``：CONSOLIDATE_JSON_SCHEMA 声明形（SYS-1 修复后 schema
+      主导时模型回落此形，原生路径不回归）；
+    - 两者皆非 → ``[]``（原噪音语义不变——零决策=全 NOOP，job 照常走完）。
+
+    修复前只有裸数组分支：模型遵提示词输出包裹形时决策整批静默丢弃、
+    job 照常 completed（applied=[]），四操作仲裁全空转。
+    """
+    if isinstance(raw, Mapping) and isinstance(raw.get("decisions"), list):
+        return list(raw["decisions"])
+    if isinstance(raw, list):
+        return raw
+    return []
 
 
 def _utcnow() -> datetime:
@@ -1000,7 +1026,7 @@ class MemoryExtractionService(BaseService):
                 )
             similar_block.append({"candidate": candidate["text"], "similar": entries})
 
-        # ⑦consolidate 四操作仲裁（wire 形=裸数组）
+        # ⑦consolidate 四操作仲裁（wire 形=包裹形/裸数组双收——normalize_consolidate_decisions）
         consolidate_prompt = render_prompt(
             resolve_prompt("memory.consolidate"),
             {
@@ -1021,8 +1047,8 @@ class MemoryExtractionService(BaseService):
             metadata=metadata,
         )
         _absorb(delta)
-        decisions_raw = _parse_llm_json(content)
-        decisions = decisions_raw if isinstance(decisions_raw, list) else []
+        # wire 形归一（f2 钉齐）：包裹形（提示词教形）∪ 裸数组（schema 声明形）双收
+        decisions = normalize_consolidate_decisions(_parse_llm_json(content))
 
         # 仲裁应用（⑧aput+审计；UPDATE 需 update_min_confidence + new_text apply 前过 PII 门）
         applied = await self._apply_decisions(
@@ -1123,10 +1149,12 @@ class MemoryExtractionService(BaseService):
                 applied.append({"op": "DELETE", "key": str(target_key), "reason": reason})
         return applied
 
-    async def _scan_candidate_text(self, text: str) -> str | None:
+    async def _scan_candidate_text(
+        self, text: str, *, max_chars: int = _PII_SCAN_MAX_CHARS
+    ) -> str | None:
         """单文本 PII 扫描（consolidate new_text/profile 产出复用——含扩展正则包络）。"""
         ext_patterns = _compile_ext_patterns(self._spec())
-        return await _scan_text_for_pii(ext_patterns, text)
+        return await _scan_text_for_pii(ext_patterns, text, max_chars=max_chars)
 
     async def _aput_extracted(
         self,
@@ -1367,8 +1395,13 @@ class MemoryExtractionService(BaseService):
             return
         for key in usage_acc:
             usage_acc[key] += int(delta.get(key) or 0)
-        markdown = content.strip()
-        verdict = await self._scan_candidate_text(markdown)
+        # 长度帽 ≤2000 对齐 REST 面（schemas.PROFILE_MARKDOWN_MAX_CHARS 单一事实源
+        # ——评审 f22：管道产出原无帽直落库；帽后**再**扫，扫描窗=帽=落库终形全量，
+        # 杜绝「写面长度域 > 扫描窗」组合盲区）
+        markdown = content.strip()[:PROFILE_MARKDOWN_MAX_CHARS]
+        verdict = await self._scan_candidate_text(
+            markdown, max_chars=PROFILE_MARKDOWN_MAX_CHARS
+        )
         if verdict is not None or not markdown:
             AgentLog(
                 message="profile_update 产出 PII 门命中或为空——整版不写入保留旧版（零 payload）",

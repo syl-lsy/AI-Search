@@ -4560,6 +4560,9 @@ class ThreadScheduler:
         - 落库=turn_events(event_type="memory") 同 seq 短事务（_publish_and_persist
           承载）+ turns.memory_hits 单列短事务写（_persist_memory_hits——注入完成
           即写一次，不再变化；终态 2.5 返回）；
+        - usage 回写（MB4 交付面，memory-api.md §2 P1 行）：命中即触点回写
+          usage_count/last_accessed_at（_writeback_memory_usage——失败忽略，
+          无痕轮无此步）；
         - 降级：列写入失败仅 WARN（增强层——不阻塞轮；2.5 投影缺失回落空形态）。
         """
         hits: dict[str, Any] = {
@@ -4590,6 +4593,58 @@ class ThreadScheduler:
                 "truncated": bool(pack.truncated),
             },
         )
+        # MB4 usage 回写（memory-api.md §2 P1 行 + memory-data-model §5/§6）：
+        # 命中即触点回写；发布后执行（memory 事件先出，回写耗时不占事件时序）；
+        # 失败忽略——增强层降级 REQ-035，不产生 SSE error
+        if pack.hits:
+            await self._writeback_memory_usage(turn, pack)
+
+    async def _writeback_memory_usage(
+        self, turn: Any, pack: "InjectionPack"
+    ) -> None:
+        """注入命中 usage 回写（memory-api.md §2 时序 P1 行「异步批量回写
+        usage_count / last_accessed_at（失败忽略；无痕轮无此步）」；
+        memory-data-model §5 短事务变体 + §6「触点回写只更新 last_accessed_at/
+        usage_count，不改 confidence」）。
+
+        - 调用方门控：非无痕轮（§0a——上方 incognito return 已挡）且 pack.hits
+          非空（无注入即无命中，自然无回写——§2 注）；
+        - 批量与失败忽略在 service 层 record_usage_writeback 承载（逐条
+          aget→aput，单条失败不中断批次）；本方法外层再兜整体异常（store/工厂
+          级失败）→ WARN，主链路永不为记忆让路（REQ-035）；
+        - 短事务变体：memory_service_factory 自持 session 写入即提交
+          （_default_memory_service_factory 同款 TurnRunner 例外先例）。
+        """
+        memory_ids: list[str] = []
+        for hit in pack.hits:
+            hit_id = hit.get("memory_id") if isinstance(hit, Mapping) else None
+            if isinstance(hit_id, str) and hit_id and hit_id not in memory_ids:
+                memory_ids.append(hit_id)
+        if not memory_ids:
+            return
+        factory = self._memory_service_factory or self._default_memory_service_factory
+        try:
+            async with factory() as service:
+                touched = await service.record_usage_writeback(
+                    user_id=str(turn.user_id),
+                    memory_ids=memory_ids,
+                )
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035，不阻塞主链路）
+            AgentLog(
+                message=(
+                    f"记忆 usage 回写失败（降级，不阻塞轮）：{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning(exc)
+            return
+        if touched < len(memory_ids):
+            AgentLog(
+                message=(
+                    f"记忆 usage 回写部分跳过（缺失/单条失败）："
+                    f"{len(memory_ids) - touched}/{len(memory_ids)} 条未触点"
+                ),
+                graph="turn_runner",
+            ).info()
 
     async def _persist_memory_hits(self, turn_id: str, hits: dict[str, Any]) -> None:
         """turns.memory_hits 单列短事务写（注入完成即写一次；_persist_query_type

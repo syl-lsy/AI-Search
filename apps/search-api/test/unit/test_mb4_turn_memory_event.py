@@ -47,12 +47,17 @@ class _FakeMemoryService:
     def __init__(self, packs: list[InjectionPack] | None = None) -> None:
         self._packs = list(packs or [])
         self.pack_calls = 0
+        self.writeback_calls: list[tuple[str, list[str]]] = []
 
     async def pack_injection(self, *, user_id, query, incognito, spec_payload=None):
         self.pack_calls += 1
         if self._packs:
             return self._packs.pop(0)
         return InjectionPack()
+
+    async def record_usage_writeback(self, *, user_id, memory_ids):
+        self.writeback_calls.append((user_id, list(memory_ids)))
+        return len(memory_ids)
 
     async def save_explicit(self, **kwargs: Any):  # 兜底（本文件不消费）
         raise AssertionError("本文件不应触发显式写入路径")
@@ -190,6 +195,65 @@ class TestIncognitoExemption:
         scheduler = _scheduler(bus, turn)  # 无 memory service（防御面：不应触工厂）
         await scheduler._execute_turn(turn)
         assert turn.memory_hits == {"profile_used": False, "items": []}
+
+
+class TestUsageWriteback:
+    """MB4 usage 回写接线（memory-api.md §2 P1 行：命中即触点回写，失败忽略，
+    无痕轮无此步；memory-data-model §6 LRU 两字段——service 侧细粒度见
+    test_memory_service.py usage 回写节）。"""
+
+    async def test_hit_round_writeback_called_with_hit_ids(self) -> None:
+        """命中轮：memory 事件发布后按 hits 内 memory_id 触发回写（命中即回写）。"""
+        bus = _bus()
+        turn = _TurnRow(status="running")
+        svc = _FakeMemoryService(packs=[_pack()])
+        scheduler = _scheduler(bus, turn, memory_service=svc)
+        await scheduler._execute_turn(turn)
+        published = await _drain_all(bus, str(turn.id))
+        # memory 事件照常发出（回写不挤占事件面）
+        assert published[0].event_type == "memory"
+        assert svc.writeback_calls == [(str(turn.user_id), [_HIT_ITEM["memory_id"]])]
+
+    async def test_incognito_round_no_writeback(self) -> None:
+        """无痕轮无此步（§2 P1 行逐字）——假体误产 hits 也不回写。"""
+        bus = _bus()
+        turn = _TurnRow(status="running")
+        turn.incognito = True
+        svc = _FakeMemoryService(packs=[_pack()])
+        scheduler = _scheduler(bus, turn, memory_service=svc)
+        await scheduler._execute_turn(turn)
+        assert svc.writeback_calls == []
+
+    async def test_zero_hits_round_no_writeback_even_with_profile(self) -> None:
+        """零命中（profile_used=true）轮：无注入即无命中，不回写。"""
+        bus = _bus()
+        turn = _TurnRow(status="running")
+        svc = _FakeMemoryService(packs=[_pack(hits=[], profile_used=True)])
+        scheduler = _scheduler(bus, turn, memory_service=svc)
+        await scheduler._execute_turn(turn)
+        published = await _drain_all(bus, str(turn.id))
+        assert any(e.event_type == "memory" for e in published)  # 事件照发
+        assert svc.writeback_calls == []
+
+    async def test_writeback_failure_ignored_round_completes(self) -> None:
+        """回写失败（增强层降级）：WARN 忽略——memory 事件照发、零 SSE error、
+        轮照常完成（REQ-035 主链路永不为记忆让路）。"""
+        bus = _bus()
+        turn = _TurnRow(status="running")
+
+        class _BoomWriteback(_FakeMemoryService):
+            async def record_usage_writeback(self, *, user_id, memory_ids):
+                raise RuntimeError("store down")
+
+        svc = _BoomWriteback(packs=[_pack()])
+        scheduler = _scheduler(bus, turn, memory_service=svc)
+        await scheduler._execute_turn(turn)
+        published = await _drain_all(bus, str(turn.id))
+        assert any(e.event_type == "memory" for e in published)
+        assert all(e.event_type != "error" for e in published)
+        assert turn.status == "completed"
+
+
 
 
 class TestDegradedPaths:

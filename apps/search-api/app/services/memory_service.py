@@ -50,6 +50,7 @@ from app.core.logger import AgentLog
 from app.db.models import MemoryArchive, MemoryEvent, UserMemorySettings
 from app.exception import BadRequestException, MemoryDisabledException, NotFoundException
 from app.schemas.memory import (
+    PROFILE_MARKDOWN_MAX_CHARS,
     MemoryConflictAgainst,
     MemoryConflictItem,
     MemoryConflictListResponse,
@@ -187,20 +188,27 @@ def _compile_ext_patterns(spec_payload: dict[str, Any] | None) -> tuple[re.Patte
     return tuple(compiled)
 
 
-def scan_pii_final(text: str) -> list[PiiFinding] | Literal["placeholder"]:
+def scan_pii_final(
+    text: str,
+    *,
+    max_chars: int = _PII_SCAN_MAX_CHARS,
+) -> list[PiiFinding] | Literal["placeholder"]:
     """PII 终检同步原语（§7.1 内核；纯函数——异常处理在调用方 fail-close 包络）。
 
     判定序：占位词视同命中（ADR-M6 ⑨——B13 已在 rewrite 前覆写 PII，占位词事实=
-    垃圾记忆不入库，**全写入面通则**）→ detect_pii 四形态内置种子（先截断 ≤500
-    再匹配）。**扩展正则不进本原语**——种子是代码内置零风险形态，扩展 patterns
-    是运营输入（可能含灾难性回溯形态），必须唯一走 `_pii_final_check` 的
-    to_thread+wait_for 线程+超时包络（§7.1「单条超时=该条停用，fail-close 不扩散
-    全局」；同步裸跑=事件循环挂死面，评审 P1 实证）。返回值：PiiFinding 列表
-    （内置种子命中）/"placeholder"（占位词命中）；无命中返回空列表。
+    垃圾记忆不入库，**全写入面通则**）→ detect_pii 四形态内置种子（先截断 ≤
+    max_chars 再匹配；缺省 500=显式指令/条目 text 长度域——契约 §7.1 截断判据；
+    profile 通道由调用方传 PROFILE_MARKDOWN_MAX_CHARS=2000 全量域，评审 f22：
+    扫描窗必须 ≥ 写面长度域，否则窗外 PII 静默绕门）。**扩展正则不进本原语**——
+    种子是代码内置零风险形态，扩展 patterns 是运营输入（可能含灾难性回溯形态），
+    必须唯一走 `_pii_final_check` 的 to_thread+wait_for 线程+超时包络（§7.1
+    「单条超时=该条停用，fail-close 不扩散全局」；同步裸跑=事件循环挂死面，
+    评审 P1 实证）。返回值：PiiFinding 列表（内置种子命中）/"placeholder"
+    （占位词命中）；无命中返回空列表。
     """
     if not isinstance(text, str):
         return []
-    scanned = text[:_PII_SCAN_MAX_CHARS]
+    scanned = text[:max_chars]
     for word in PII_PLACEHOLDERS:
         if word in scanned:
             return "placeholder"
@@ -383,19 +391,24 @@ class MemoryService(BaseService):
 
     # ---- PII 终检（§7.1 / ADR-M6：改变内容的写全部 aput 前复检终值） ----
 
-    async def _pii_final_check(self, text: str) -> str | None:
+    async def _pii_final_check(
+        self, text: str, *, max_chars: int = _PII_SCAN_MAX_CHARS
+    ) -> str | None:
         """终检包络（fail-close：门自身异常按命中处置——宁可漏写不可误写）。
 
         返回 None=通过；返回命中类目描述（"placeholder"/"ext_pattern"/
         "pii:<kind 列表>"）=命中或 fail-close（对外同形，调用方统一硬拦 + WARN）。
-        执行形态（§7.1）：占位词+内置种子在 scan_pii_final 同步原语内判定（代码
-        内置零风险形态）；扩展 patterns **唯一**执行路径=下方逐条 to_thread+
-        wait_for 线程+超时包络（单条超时=该条停用 + WARN，fail-close 不扩散
-        全局——评审 P1：同步裸跑灾难性回溯正则即事件循环挂死=服务级 DoS 面）。
+        max_chars=扫描窗（缺省 500=显式指令/条目 text 长度域——契约 §7.1 截断判据；
+        profile 通道传 PROFILE_MARKDOWN_MAX_CHARS=2000 全量域，评审 f22：扫描窗
+        必须 ≥ 写面长度域）。执行形态（§7.1）：占位词+内置种子在 scan_pii_final
+        同步原语内判定（代码内置零风险形态；种子正则线性，2000 字符窗在包络内
+        可承受）；扩展 patterns **唯一**执行路径=下方逐条 to_thread+wait_for
+        线程+超时包络（单条超时=该条停用 + WARN，fail-close 不扩散全局——评审
+        P1：同步裸跑灾难性回溯正则即事件循环挂死=服务级 DoS 面）。
         """
         ext_patterns = _compile_ext_patterns(self._spec_payload_provider())
         try:
-            verdict = scan_pii_final(text)
+            verdict = scan_pii_final(text, max_chars=max_chars)
             if isinstance(verdict, list):
                 if not verdict:
                     pass  # 种子面零命中——继续扩展正则包络遍
@@ -403,7 +416,7 @@ class MemoryService(BaseService):
                     return "pii:" + ",".join(sorted({f.kind for f in verdict}))
             else:
                 return "placeholder"
-            scanned = text[:_PII_SCAN_MAX_CHARS]
+            scanned = text[:max_chars]
             for pattern in ext_patterns:
                 try:
                     hit = await asyncio.wait_for(
@@ -963,8 +976,13 @@ class MemoryService(BaseService):
                 raise MemoryDisabledException("记忆功能已关闭")
             if not settings.profile_enabled:
                 raise MemoryDisabledException("画像功能未开启")
-            # PII 门（v1.6：画像编辑命中直拒不落库——保留旧版）
-            verdict = await self._pii_final_check(markdown)
+            # PII 门（v1.6：画像编辑命中直拒不落库——保留旧版）。扫描窗=PROFILE_
+            # MARKDOWN_MAX_CHARS 全量域（评审 f22：DTO 长度域 2000 > 缺省窗 500，
+            # 缺省窗会让 >500 位置的 PII 绕过种子与扩展 patterns 落库→注入画像段
+            # →导出全文）
+            verdict = await self._pii_final_check(
+                markdown, max_chars=PROFILE_MARKDOWN_MAX_CHARS
+            )
             if verdict is not None:
                 AgentLog(
                     message=f"memory PII 门拦截画像编辑（kind={verdict}，零 payload）",
@@ -1465,3 +1483,62 @@ class MemoryService(BaseService):
             profile_used=profile_used,
             truncated=truncated,
         )
+
+    async def record_usage_writeback(
+        self,
+        *,
+        user_id: str,
+        memory_ids: list[str],
+    ) -> int:
+        """注入命中 usage 回写（MB4 交付面；memory-api.md §2 时序 P1 行「异步批量
+        回写 usage_count / last_accessed_at（失败忽略；无痕轮无此步）」；
+        memory-data-model §6「触点回写只更新 last_accessed_at/usage_count，不改
+        confidence/importance 字段」逐字）。
+
+        - hits 内 memory_id 逐条 **aget→aput**（读改写以 aget 终值为准——复用
+          pack_injection 的 asearch 快照回写会以旧 usage_count 覆盖并发触点）；
+          `index=False` 跳过重嵌入（text 未变——LRU 触点不是内容变更，省一次
+          embedding 调用且 store 既有向量原样保留）；
+        - 只动 LRU 两字段，其余字段原值透传（写入正确性与访问活跃两账分离）；
+          条目缺失（竞态删除）跳过不复活；单条失败 WARN 忽略不中断批次
+          （§2「失败忽略」逐字）；返回成功触点条数；
+        - 无痕轮无此步（调用方门控——§0a，本方法不感知 incognito）；零审计
+          （touch 非内容变更，memory_events 仅「已生效内容变更」面外，§4.3）；
+        - 短事务变体（memory-data-model §5 注——store 自持连接 autocommit，
+          本方法零 session 依赖，写入即落）。
+        """
+        touched = 0
+        seen: set[str] = set()
+        for memory_id in memory_ids:
+            if not memory_id or memory_id in seen:
+                continue  # 空值/重复 id 防御（hits 理论无重复——去重不涨计数）
+            seen.add(memory_id)
+            try:
+                item = await self._store.aget(self._memories_namespace(user_id), memory_id)
+                if item is None:
+                    continue  # 竞态删除——跳过（不复活条目）
+                value = MemoryItemValue.model_validate(dict(item.value))
+                touched_value = value.model_copy(
+                    update={
+                        "usage_count": value.usage_count + 1,
+                        "last_accessed_at": _utcnow(),
+                    }
+                )
+                # 触点回写不改 origin/validity/来源列，cross-field 规则不受影响；
+                # model_copy 不触发 validator——仍走 _revalidated 终检（写入口统一校验纪律）
+                await self._store.aput(
+                    self._memories_namespace(user_id),
+                    memory_id,
+                    self._dump_value(self._revalidated(touched_value)),
+                    index=False,
+                )
+                touched += 1
+            except Exception as exc:  # noqa: BLE001 —— §2「失败忽略」：单条失败不中断批次
+                AgentLog(
+                    message=(
+                        f"记忆 usage 回写单条失败（忽略）：memory_id={memory_id}，"
+                        f"{type(exc).__name__}"
+                    ),
+                    graph="memory",
+                ).warning(exc)
+        return touched

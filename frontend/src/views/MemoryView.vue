@@ -8,13 +8,16 @@
  * → 记忆条目列表（P1 行级编辑/删除/恢复 + 加载/空/错误三态 + 页码分页 + 添加入口）。
  *
  * P1 模态编排（本页承载）：MemoryEditModal（create/edit 两用——§4.5 手工添加/§4.6 编辑）、
+ * ProfileEditModal（§4.11 profile 编辑——ProfileCard 卡头编辑钮承接，f12 清偿 2026-12-10）、
  * 删除确认 ThreadModal（alertdialog——§4.7 物理删除唯一出口二次确认）、ClearConfirmModal
  * （§4.8 二次确认 + scope=all 联动清画像）、MemoryExportButton（§4.9）。
  *
  * 403001 写入口禁用投影（逐节错误面核定，不扩面）：仅「添加记忆」钮随 memory_enabled=false
  * 禁用（§4.5 有 403001）；编辑/删除/恢复（§4.6/4.7/4.15 错误面无 403001）与清空/导出
  * （§4.8/4.9 契约明文「不受 memory_enabled 限制」）照常可用。冲突裁决钮禁用投影由
- * ConflictCard 内消费同一设置态（§4.17 有 403001）。
+ * ConflictCard 内消费同一设置态（§4.17 有 403001）；profile 编辑钮同款投影经 ProfileCard
+ * editDisabled prop（§4.11 有 403001 双语义——画像未开启侧由卡态可见性承接：未开启引导态
+ * 不渲染编辑钮）。
  *
  * 错误语义：settings 首载失败 toast 服务端 message + 开关区错误条失败终态（重试钮重载，
  * 重试路径不 toast 双报）；profile 失败 toast 服务端 message；列表失败渲染错误条+重试；
@@ -35,6 +38,7 @@ import MemoryExportButton from '@/components/memory/MemoryExportButton.vue'
 import MemoryList from '@/components/memory/MemoryList.vue'
 import MemoryToggle from '@/components/memory/MemoryToggle.vue'
 import ProfileCard from '@/components/memory/ProfileCard.vue'
+import ProfileEditModal from '@/components/memory/ProfileEditModal.vue'
 import ThreadModal from '@/components/threads/ThreadModal.vue'
 import UiIcon from '@/components/icons/UiIcon.vue'
 import DOMPurify from 'dompurify'
@@ -220,6 +224,60 @@ async function onClearConfirm(scope: 'all' | 'auto'): Promise<void> {
 /** 冲突卡 resolved 事件承接：store.resolveConflict 内已重载 conflicts + 刷新列表——本页
  * 零额外动作；conflicts 清空时冲突区整区自然消失（v-if 驱动） */
 function onConflictResolved(): void {}
+
+/* ProfileEditModal（§4.11 profile 编辑——ProfileCard 卡头编辑钮承接，f12 清偿 2026-12-10） */
+
+/**
+ * memory-api §4.11/v1.6 + memory_service.update_profile 双开关门序——403001 双语义唯一可判据
+ * （同码不同 message）：「画像功能未开启」=profile_enabled=false 拒非空保存；「记忆功能已关闭」
+ * =memory_enabled=false（A21 GWT#6 文案）。
+ */
+const PROFILE_NOT_ENABLED_MESSAGE = '画像功能未开启'
+
+const profileEditOpen = ref(false)
+const profileSubmitting = ref(false)
+
+function onProfileEdit(): void {
+  profileEditOpen.value = true
+}
+
+/** §4.11 提交：成功关弹窗（store.saveProfile 权威回写 profile 态——卡片即时更新即反馈，
+ * 静默沿 editItem 先例）；失败 toast 分支且弹窗保留（PII 直拒/开关态——可改文案或开开关后
+ * 重试） */
+async function onProfileSubmit(payload: { markdown: string }): Promise<void> {
+  if (profileSubmitting.value) return
+  profileSubmitting.value = true
+  try {
+    await store.saveProfile(payload)
+    profileEditOpen.value = false
+  } catch (error) {
+    toastProfileSaveError(error)
+  } finally {
+    profileSubmitting.value = false
+  }
+}
+
+/** §4.11 错误分支：403001 双语义按契约 message 分支固定词条（画像未开启/总开关关闭——
+ * memory_service.update_profile 门序 message 原文）；PII 400001 与其余沿 toastWriteError
+ * （PII 钉值固定词条/服务端 message 直达；404001 不在 §4.11 错误面，分支不可达为防御位） */
+function toastProfileSaveError(error: unknown): void {
+  const api = normalizeError(error)
+  if (api.code === '403001' && api.message === PROFILE_NOT_ENABLED_MESSAGE) {
+    toast(t('memory.profileLockedToast'))
+    return
+  }
+  if (api.code === '403001') {
+    toast(t('memory.memoryDisabledTitle'))
+    return
+  }
+  toastWriteError(error)
+}
+
+/** §4.11 403001 门控投影（memory_enabled=false → 编辑钮禁用——添加钮/裁决钮同款先例；
+ * settings 未加载不预判禁用） */
+const profileEditDisabled = computed(
+  () => store.settings !== null && store.settings.memory_enabled === false,
+)
 
 /* ---------- D13 抽取任务列表（批次 6，§4.12~4.14 消费面——b3 挂账#7 核销） ---------- */
 
@@ -494,13 +552,15 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- ② profile 卡（P0 空态两分支） -->
+      <!-- ② profile 卡（P0 空态两分支 + P1 编辑入口 §4.11——卡头编辑钮 emit edit 本页编排） -->
       <section class="sec">
         <h2 class="sec-title">{{ $t('memory.sectionProfile') }}</h2>
         <ProfileCard
           :profile-enabled="store.settings?.profile_enabled === true"
           :profile="store.profile"
+          :edit-disabled="profileEditDisabled"
           @enable="onEnableProfile"
+          @edit="onProfileEdit"
         />
       </section>
 
@@ -678,6 +738,16 @@ onMounted(() => {
         :submitting="editSubmitting"
         @close="editModalOpen = false"
         @submit="onEditSubmit"
+      />
+
+      <!-- profile 编辑弹窗（§4.11——空 markdown=清空画像不受双开关限制 v1.6；
+           403001 双语义分支在 toastProfileSaveError） -->
+      <ProfileEditModal
+        :open="profileEditOpen"
+        :initial-markdown="store.profile?.markdown ?? ''"
+        :submitting="profileSubmitting"
+        @close="profileEditOpen = false"
+        @submit="onProfileSubmit"
       />
 
       <!-- 删除确认（§4.7 物理删除唯一出口——alertdialog 二次确认，ThreadModal 壳） -->

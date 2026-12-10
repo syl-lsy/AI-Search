@@ -372,6 +372,15 @@ const zhCN = {
     profileEmptyHint: '画像将随使用自动生成——完成一两次对话并等待后台整理后，画像会出现在这里。',
     profileEnableCta: '开启画像',
     profileDefaultBadge: '默认关',
+    // —— profile 编辑（§4.11，f12 清偿 2026-12-10——ProfileCard 编辑钮 + ProfileEditModal；
+    // profileLockedToast 为 403001「画像功能未开启」契约 message 固定词条分支（双语义另一侧
+    // 复用 memoryDisabledTitle）；其余沿实施新增键随批上报先例，提交钮复用 editSubmit）——
+    profileEdit: '编辑画像',
+    profileEditTitle: '编辑画像',
+    profileEditLabel: '画像内容',
+    profileEditPlaceholder: '写一段你的稳定偏好、背景或习惯…',
+    profileEditHint: '保存后参与每次回答注入；含手机号/身份证号/银行卡号/邮箱等敏感信息将被拒绝；清空内容即清除画像',
+    profileLockedToast: '画像功能未开启',
     hintPrefix: '关闭后：',
     empty: '还没有记忆条目',
     loadFailed: '加载失败',
@@ -883,6 +892,16 @@ const enUS: typeof zhCN = {
     profileEmptyHint: 'The profile is generated automatically as you use it — finish a chat or two and it will appear here after background processing.',
     profileEnableCta: 'Enable profile',
     profileDefaultBadge: 'Off by default',
+    // profile editing (§4.11, f12 remediation — ProfileCard edit button + ProfileEditModal;
+    // profileLockedToast is the fixed-term branch for the 403001 "profile not enabled"
+    // contract message; the other 403001 side reuses memoryDisabledTitle. Submit button
+    // reuses editSubmit — zh/en paired with the zh block above)
+    profileEdit: 'Edit profile',
+    profileEditTitle: 'Edit profile',
+    profileEditLabel: 'Profile content',
+    profileEditPlaceholder: 'Describe your stable preferences, background or habits…',
+    profileEditHint: 'The saved profile joins every answer; sensitive info like phone/ID/bank-card/email is rejected; clearing the content erases the profile',
+    profileLockedToast: 'Profile is not enabled',
     hintPrefix: 'When off: ',
     empty: 'No memories yet',
     loadFailed: 'Failed to load',

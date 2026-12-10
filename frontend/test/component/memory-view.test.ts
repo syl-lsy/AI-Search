@@ -54,6 +54,7 @@ const mockedAddItem = vi.mocked(memoryApi.addItem)
 const mockedEditItem = vi.mocked(memoryApi.editItem)
 const mockedRemoveItem = vi.mocked(memoryApi.removeItem)
 const mockedClearAll = vi.mocked(memoryApi.clearAll)
+const mockedSaveProfile = vi.mocked(memoryApi.saveProfile)
 const mockedRestoreItem = vi.mocked(memoryApi.restoreItem)
 const mockedLoadConflicts = vi.mocked(memoryApi.loadConflicts)
 const mockedResolveConflict = vi.mocked(memoryApi.resolveConflict)
@@ -618,6 +619,127 @@ describe('MemoryView P1 编辑面（批次 5：添加/编辑/删除/恢复/清�
     expect(mockedToast).toHaveBeenCalledWith('网络异常，请稍后重试')
     expect(w.find('[data-testid="memory-conflict-section"]').exists()).toBe(false)
     expect(w.find('[data-testid="memory-view"]').exists()).toBe(true)
+    w.unmount()
+    mockedToast.mockClear()
+  })
+})
+
+describe('MemoryView profile 编辑面（§4.11——f12 清偿：ProfileCard 编辑钮 + ProfileEditModal + 403001 双语义分支）', () => {
+  const PROFILE_MD = '# 画像\n- 回答使用中文'
+
+  /** profile_enabled=true 基座（A16 GWT#3 分支二/内容态共用；A21 GWT#6 承载面） */
+  function profiled(partial: Partial<MemorySettings> = {}): void {
+    mockedFetchSettings.mockResolvedValue(settings({ profile_enabled: true, ...partial }))
+    mockedFetchProfile.mockResolvedValue({ markdown: PROFILE_MD, updated_at: '2026-12-08T08:00:00Z' })
+    mockedFetchItems.mockResolvedValue({ total: 0, items: [] })
+  }
+
+  it('编辑钮可见性：已开启（空态/内容态）卡头编辑钮可见；未开启引导态无编辑钮（引导仅经开启 CTA——403001「画像功能未开启」为竞态防御分支）', async () => {
+    profiled()
+    mockedFetchProfile.mockResolvedValue({ markdown: '', updated_at: null })
+    const emptyW = await mountView()
+    expect(emptyW.find('[data-testid="profile-edit-cta"]').exists()).toBe(true)
+    emptyW.unmount()
+
+    profiled()
+    const contentW = await mountView()
+    const editBtn = contentW.find('[data-testid="profile-edit-cta"]')
+    expect(editBtn.exists()).toBe(true)
+    expect(editBtn.attributes('aria-label')).toBe('编辑画像')
+    contentW.unmount()
+
+    // 恢复缺省 settings（profile_enabled=false）——profiled() 的 mockResolvedValue 会跨 mount 持续
+    mockedFetchSettings.mockResolvedValue(settings())
+    mockedFetchProfile.mockResolvedValue({ markdown: '', updated_at: null })
+    const lockedW = await mountView()
+    expect(lockedW.find('[data-testid="profile-edit-cta"]').exists()).toBe(false)
+    lockedW.unmount()
+  })
+
+  it('总开关关闭（memory_enabled=false）：编辑钮禁用（§4.11 403001 门控投影——添加钮/裁决钮同款先例；A21 GWT#6 尝试面=API 层拒绝）', async () => {
+    profiled({ memory_enabled: false })
+    const w = await mountView()
+    expect(w.find('[data-testid="profile-edit-cta"]').attributes('disabled')).toBeDefined()
+    w.unmount()
+  })
+
+  it('点击编辑钮 → ProfileEditModal 打开并预填既有 markdown；保存 → store.saveProfile({markdown}) + 弹窗关闭（卡片权威态即时更新）', async () => {
+    profiled()
+    const w = await mountView()
+    await w.find('[data-testid="profile-edit-cta"]').trigger('click')
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="profile-edit-textarea"]')!
+    expect(ta).not.toBeNull()
+    expect(ta.value).toBe(PROFILE_MD)
+    const saved = { markdown: '更新后的画像', updated_at: '2026-12-10T08:00:00Z' }
+    mockedSaveProfile.mockResolvedValue(saved)
+    ta.value = '更新后的画像'
+    ta.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="profile-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedSaveProfile).toHaveBeenCalledWith({ markdown: '更新后的画像' })
+    expect(document.querySelector('[data-testid="profile-edit-textarea"]')).toBeNull()
+    // store 权威回写 → 卡片内容即时更新（saveProfile 内 profile.value=saved）
+    expect(w.find('[data-testid="profile-content"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('400001 PII 直拒分支：saveProfile 失败 message=「含敏感信息，未保存」→ 固定词条 toast + 弹窗保留可改后重试', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    profiled()
+    const w = await mountView()
+    await w.find('[data-testid="profile-edit-cta"]').trigger('click')
+    mockedSaveProfile.mockRejectedValue(new ApiError('400001', '含敏感信息，未保存'))
+    document.querySelector<HTMLButtonElement>('[data-testid="profile-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('含敏感信息，未保存')
+    expect(document.querySelector('[data-testid="profile-edit-textarea"]')).not.toBeNull()
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('403001 双语义分支一（画像未开启，v1.6）：message=「画像功能未开启」→ 固定词条 toast + 弹窗保留', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    profiled()
+    const w = await mountView()
+    await w.find('[data-testid="profile-edit-cta"]').trigger('click')
+    mockedSaveProfile.mockRejectedValue(new ApiError('403001', '画像功能未开启'))
+    document.querySelector<HTMLButtonElement>('[data-testid="profile-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('画像功能未开启')
+    expect(mockedToast).not.toHaveBeenCalledWith('记忆功能已关闭')
+    expect(document.querySelector('[data-testid="profile-edit-textarea"]')).not.toBeNull()
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('403001 双语义分支二（总开关关闭）：message=「记忆功能已关闭」→ 固定词条 toast + 弹窗保留（A21 GWT#6 文案）', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    profiled()
+    const w = await mountView()
+    await w.find('[data-testid="profile-edit-cta"]').trigger('click')
+    mockedSaveProfile.mockRejectedValue(new ApiError('403001', '记忆功能已关闭'))
+    document.querySelector<HTMLButtonElement>('[data-testid="profile-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('记忆功能已关闭')
+    expect(document.querySelector('[data-testid="profile-edit-textarea"]')).not.toBeNull()
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('其余错误（校验 400001/500001）→ 服务端 message 直达（§2 信封约定）', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    profiled()
+    const w = await mountView()
+    await w.find('[data-testid="profile-edit-cta"]').trigger('click')
+    mockedSaveProfile.mockRejectedValue(new ApiError('400001', 'markdown 长度须为 1~2000 字符'))
+    document.querySelector<HTMLButtonElement>('[data-testid="profile-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedToast).toHaveBeenCalledWith('markdown 长度须为 1~2000 字符')
     w.unmount()
     mockedToast.mockClear()
   })
