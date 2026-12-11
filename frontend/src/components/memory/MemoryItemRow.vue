@@ -8,6 +8,9 @@
  *  - 编辑（§4.6）/删除（§4.7 物理删除唯一出口，视图确认弹窗前置）：全条目可见；
  *  - 恢复（§4.15）：仅可恢复态 superseded/stale/expired/archived 可见（current 无可恢复态
  *    400001、pending_review 归冲突卡 §4.16 分域——均不渲染恢复钮）。
+ * A21 GWT⑥ 编辑门控（memory-api v1.12 §4.6）：editDisabled 仅作用于编辑钮（memory_enabled=
+ * false → disabled；§4.6 有 403001，ProfileCard editDisabled 同款先例）——删除/恢复钮不受门
+ * 零扩面（§4.7/4.15 错误面无 403001）。
  * 文本渲染 = 文本插值（Vue 模板转义）+ DOMPurify 纵深（红线「条目文本一律过 DOMPurify」）——
  * text 为 1~500 字符纯文本，插值前经 sanitize 归一（沿 SnapshotModal excerpt 先例语义）。
  */
@@ -18,7 +21,12 @@ import UiIcon from '@/components/icons/UiIcon.vue'
 import DOMPurify from 'dompurify'
 import type { MemoryItem, MemoryValidity } from '@/types/api'
 
-const props = defineProps<{ item: MemoryItem }>()
+const props = defineProps<{
+  item: MemoryItem
+  /** §4.6 403001 门控投影（memory_enabled=false → 编辑钮禁用；v1.12 补登——仅编辑钮，
+   * 删除/恢复钮零扩面照常） */
+  editDisabled?: boolean
+}>()
 
 /** 行级操作事件（载荷=条目本身；确认弹窗/写动作编排归 MemoryView） */
 const emit = defineEmits<{
@@ -134,6 +142,7 @@ const hasSource = computed(() => props.item.thread_id !== null && props.item.tur
         data-testid="memory-row-edit"
         :aria-label="$t('memory.edit')"
         :title="$t('memory.edit')"
+        :disabled="editDisabled === true"
         @click="emit('edit', item)"
       >
         <UiIcon name="i-pencil" size="sm" />

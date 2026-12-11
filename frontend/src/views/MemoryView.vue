@@ -12,18 +12,20 @@
  * 删除确认 ThreadModal（alertdialog——§4.7 物理删除唯一出口二次确认）、ClearConfirmModal
  * （§4.8 二次确认 + scope=all 联动清画像）、MemoryExportButton（§4.9）。
  *
- * 403001 写入口禁用投影（逐节错误面核定，不扩面）：仅「添加记忆」钮随 memory_enabled=false
- * 禁用（§4.5 有 403001）；编辑/删除/恢复（§4.6/4.7/4.15 错误面无 403001）与清空/导出
- * （§4.8/4.9 契约明文「不受 memory_enabled 限制」）照常可用。冲突裁决钮禁用投影由
- * ConflictCard 内消费同一设置态（§4.17 有 403001）；profile 编辑钮同款投影经 ProfileCard
- * editDisabled prop（§4.11 有 403001 双语义——画像未开启侧由卡态可见性承接：未开启引导态
- * 不渲染编辑钮）。
+ * 403001 写入口禁用投影（逐节错误面核定，不扩面）：memory_enabled=false 禁用四类——「添加记忆」
+ * 钮（§4.5 有 403001）、条目行级编辑钮（§4.6 有 403001，memory-api v1.12 补登=A21 GWT⑥
+ * 编辑门控，经 MemoryList→MemoryItemRow editDisabled prop 透传）、profile 编辑钮（§4.11 有
+ * 403001 双语义——画像未开启侧由卡态可见性承接：未开启引导态不渲染编辑钮，经 ProfileCard
+ * editDisabled prop）、手动触发钮（§4.14 有 403001）；冲突裁决钮禁用投影由 ConflictCard 内
+ * 消费同一设置态（§4.17 有 403001）。删除/恢复（§4.7/4.15 错误面无 403001）与清空/导出
+ * （§4.8/4.9 契约明文「不受 memory_enabled 限制」）照常可用。
  *
  * 错误语义：settings 首载失败 toast 服务端 message + 开关区错误条失败终态（重试钮重载，
  * 重试路径不 toast 双报）；profile 失败 toast 服务端 message；列表失败渲染错误条+重试；
  * P1 写面 400001 双语义分支——PII 直拒按契约钉死 message（§3.2「含敏感信息，未保存」）
  * 走固定词条 toast（零原文回显、弹窗保留可改后重试），其余 400001 校验 message 直达；
- * 404001 单条族走 goneToast 固定词条（D14 两 toast 分立）。
+ * 404001 单条族走 goneToast 固定词条（D14 两 toast 分立）；403001 走 memoryDisabledTitle
+ * 固定词条（§4.5/§4.6 v1.12——弹窗在途总开关被关的竞态兜底，A21 GWT⑥）。
  * 无痕三件照常可用（控制面不受无痕影响——memory-api §0a 矩阵行 6）；API 经 src/api/memory.ts
  * 唯一出口。
  */
@@ -110,7 +112,9 @@ const settingsError = ref('')
 const PII_REJECT_MESSAGE = '含敏感信息，未保存'
 
 /** P1 写面错误 toast 分支：PII 400001 → 固定词条；404001 单条族 → goneToast（D14）；
- * 其余 → 服务端 message 直达（§2 信封约定） */
+ * 403001 → 关闭态固定词条（§4.5/§4.6 v1.12——弹窗在途总开关被关的竞态兜底，A21 GWT⑥；
+ * 条目写面 403001 单语义=memory_enabled=false，无 profile 侧双语义判别；§4.7/4.15 错误面
+ * 无 403001，分支对删除/恢复不可达为防御位）；其余 → 服务端 message 直达（§2 信封约定） */
 function toastWriteError(error: unknown): void {
   const api = normalizeError(error)
   if (api.code === '400001' && api.message === PII_REJECT_MESSAGE) {
@@ -119,6 +123,10 @@ function toastWriteError(error: unknown): void {
   }
   if (api.code === '404001') {
     toast(t('memory.goneToast'))
+    return
+  }
+  if (api.code === '403001') {
+    toast(t('memory.memoryDisabledTitle'))
     return
   }
   toast(api.message)
@@ -145,6 +153,13 @@ function onRowEdit(item: MemoryItem): void {
   editTarget.value = item
   editModalOpen.value = true
 }
+
+/** §4.6 403001 门控投影（memory_enabled=false → 条目行级编辑钮禁用——添加钮/触发钮同款
+ * 先例；memory-api v1.12 补登 PATCH items 403001=A21 GWT⑥ 编辑门控；settings 未加载
+ * 不预判禁用）经 MemoryList→MemoryItemRow editDisabled prop 透传（删除/恢复钮零扩面） */
+const itemEditDisabled = computed(
+  () => store.settings !== null && store.settings.memory_enabled === false,
+)
 
 /** §4.5/§4.6 提交：成功关弹窗（create 静默——列表刷新即反馈）；失败 toast 分支且弹窗保留
  * （PII 直拒不关弹窗——用户可改文案重试） */
@@ -714,6 +729,7 @@ onMounted(() => {
         <template v-else>
           <MemoryList
             :items="store.items"
+            :edit-disabled="itemEditDisabled"
             @edit="onRowEdit"
             @remove="onRowRemove"
             @restore="onRowRestore"

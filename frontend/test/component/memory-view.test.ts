@@ -7,6 +7,8 @@
  * P1（批次 5）：手工添加入口 + MemoryEditModal（create/edit 两模式）/ 行级编辑删除恢复 /
  * ClearConfirmModal 二次确认 / MemoryExportButton / MemoryConflictCard（D9）/
  * 400001 PII 直拒固定词条 toast 分支 + 404001 goneToast 分支。
+ * A21 GWT⑥ 编辑门控（memory-api v1.12，2026-12-10）：§4.6 PATCH items 补 403001 →
+ * 行级编辑钮禁用投影（删除/恢复/清空/导出零扩面照常）+ 弹窗在途竞态兜底固定词条 toast。
  * store 动作经 memoryStore（api mock 断言经 store 层）。A16 GWT#4「零操作入口」为 P0 期口径，
  * P1 行级操作落位后翻改为「current 行=编辑+删除两钮、非 current 行增恢复钮」形态断言。
  */
@@ -432,13 +434,15 @@ describe('MemoryView P1 编辑面（批次 5：添加/编辑/删除/恢复/清�
     w.unmount()
   })
 
-  it('总开关关闭（memory_enabled=false）：添加记忆钮禁用（403001 门控投影），编辑/删除/恢复/清空/导出照常可用（§4.6/4.7/4.5/4.8/4.9 逐节错误面无 403001）', async () => {
+  it('总开关关闭（memory_enabled=false）：添加记忆钮 + 条目行级编辑钮禁用（403001 门控投影——§4.5/§4.6，后者 memory-api v1.12 补登=A21 GWT⑥ 编辑门控），删除/恢复/清空/导出照常可用（零扩面）', async () => {
     mockedFetchSettings.mockResolvedValue(settings({ memory_enabled: false }))
     mockedFetchItems.mockResolvedValue({ total: 1, items: [item({ validity: 'superseded' })] })
     const w = await mountView()
     expect(w.find('[data-testid="memory-disabled-strip"]').exists()).toBe(true)
     expect(w.find('[data-testid="memory-add"]').attributes('disabled')).toBeDefined()
-    expect(w.find('[data-testid="memory-row-edit"]').attributes('disabled')).toBeUndefined()
+    // §4.6 PATCH items 403001（v1.12 补登）→ 行级编辑钮禁用（ProfileCard editDisabled 同款先例）
+    expect(w.find('[data-testid="memory-row-edit"]').attributes('disabled')).toBeDefined()
+    // 零扩面：删除/恢复/清空/导出不受门（PRD A21 GWT⑥ 原文「删除/清空/导出/查看均成功」；§4.7/4.8/4.9 无 403001）
     expect(w.find('[data-testid="memory-row-delete"]').attributes('disabled')).toBeUndefined()
     expect(w.find('[data-testid="memory-row-restore"]').exists()).toBe(true)
     expect(w.find('[data-testid="memory-clear"]').attributes('disabled')).toBeUndefined()
@@ -547,6 +551,26 @@ describe('MemoryView P1 编辑面（批次 5：添加/编辑/删除/恢复/清�
     document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
     await flushPromises()
     expect(mockedToast).toHaveBeenCalledWith('text 长度须为 1~500 字符')
+    w.unmount()
+    mockedToast.mockClear()
+  })
+
+  it('403001 竞态兜底（§4.6 memory-api v1.12 补登，A21 GWT⑥）：弹窗在途总开关被关 → editItem 失败 403001 → 固定词条「记忆功能已关闭」toast（memoryDisabledTitle 复用）+ 弹窗保留可改后重试', async () => {
+    const { toast } = await import('@/composables/toast')
+    const mockedToast = vi.mocked(toast)
+    mockedFetchItems.mockResolvedValue({ total: 1, items: [item()] })
+    const w = await mountView()
+    await w.find('[data-testid="memory-row-edit"]').trigger('click')
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="memory-edit-textarea"]')!
+    expect(ta.value).toBe('回答使用中文，代码注释用英文')
+    // 竞态：弹窗打开期间 settings 开关被翻关 → PATCH items 403001（§5.3 message=「记忆功能已关闭」）
+    mockedEditItem.mockRejectedValue(new ApiError('403001', '记忆功能已关闭'))
+    document.querySelector<HTMLButtonElement>('[data-testid="memory-edit-submit"]')!.click()
+    await flushPromises()
+    expect(mockedEditItem).toHaveBeenCalledWith(MEM_A, { text: '回答使用中文，代码注释用英文', category: 'style' })
+    expect(mockedToast).toHaveBeenCalledWith('记忆功能已关闭')
+    // 弹窗保留（重开开关后可改文案重试——PII 直拒不关弹窗同款形态）
+    expect(document.querySelector('[data-testid="memory-edit-textarea"]')).not.toBeNull()
     w.unmount()
     mockedToast.mockClear()
   })

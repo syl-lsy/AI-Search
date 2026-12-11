@@ -315,6 +315,49 @@ async def test_patch_item_pii_404_and_validation_faces(memory_clean) -> None:
         assert resp.json()["code"] == "400001", bad
 
 
+async def test_patch_item_disabled_403001_delete_still_ok(memory_clean) -> None:
+    """A21 GWT⑥ 编辑门控（memory-api.md v1.12 §4.6）：memory_enabled=false 时
+    PATCH items 被拒=403001（非 400001——门在 PII/长度校验之前）；同开关下
+    删除/查看仍成功（§4.7/§2 零扩面，PRD A21 GWT⑥「删除/清空/导出/查看均成功」）。"""
+    store = memory_clean.store
+    uid = common_settings.default_user_id
+    ns = ("users", uid, "memories")
+    key = str(uuid.uuid4())
+    await store.aput(ns, key, {
+        "text": "待编辑条目", "category": "fact", "origin": "user_manual",
+        "confidence": 1.0, "importance": 1.0, "validity": "current", "usage_count": 0,
+    })
+    await _set_memory_enabled(False)
+    try:
+        # 干净文本编辑 → 403001（门在 PII/长度校验前，先于写库）
+        resp = await _call("PATCH", f"/api/v1/memory/items/{key}", json_body={"text": "改后文本"})
+        assert resp.status_code == 403
+        body = resp.json()
+        assert body["code"] == "403001"
+        assert body["message"] == "记忆功能已关闭"
+        assert dict((await store.aget(ns, key)).value)["text"] == "待编辑条目"  # 原值未动
+        assert [e for e in await _events() if e.op == "update"] == []  # 零审计落痕
+        # 门序锁死：命中 PII 的新 text 在关闭态返回 403001 而非 400001
+        resp = await _call(
+            "PATCH", f"/api/v1/memory/items/{key}", json_body={"text": _PII_MOBILE_TEXT}
+        )
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "403001"
+        # category-only 编辑同样被门（§4.6 全端点面，非仅 text 通道）
+        resp = await _call("PATCH", f"/api/v1/memory/items/{key}", json_body={"category": "style"})
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "403001"
+        # 零扩面：同一关闭态下查看仍 200、删除仍 200（§4.7 不受 memory_enabled 限制）
+        resp = await _call("GET", "/api/v1/memory/items?limit=10")
+        assert resp.status_code == 200
+        resp = await _call("DELETE", f"/api/v1/memory/items/{key}")
+        assert resp.status_code == 200
+        assert resp.json()["data"] == {"deleted": True}
+        assert await store.aget(ns, key) is None
+    finally:
+        await _set_memory_enabled(True)
+
+
 # ---- §4.7 删除（物理删除 + before 快照审计 + 复删/越权 404001） ----
 
 

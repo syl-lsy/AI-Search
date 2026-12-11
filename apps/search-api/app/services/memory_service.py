@@ -895,7 +895,14 @@ class MemoryService(BaseService):
         §3.2 二分铁律：origin=user_edit 的来源列（thread_id/turn_id）恒 null——
         explicit/extracted 条目被编辑时来源列随 origin 翻转清空（终检重校验强制）。
         元数据外本方法必带 text 通道（category-only 编辑保持原 text）。
+
+        门：memory_enabled=false → 403001（§4.6 v1.12 补登，A21 GWT⑥「编辑被拒」；
+        沿 save_manual「门在 PII/长度校验前」+ resolve_conflict「门在存在性校验前」
+        先例。§4.7/§4.8/§4.9 查看删除清空导出零扩面——不在本方法加门）。
         """
+        settings = await self._get_or_create_settings(user_id)
+        if not settings.memory_enabled:
+            raise MemoryDisabledException("记忆功能已关闭")
         item = await self._store.aget(self._memories_namespace(user_id), memory_id)
         if item is None:
             raise NotFoundException("记忆条目不存在")
