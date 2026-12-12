@@ -1189,6 +1189,10 @@ class MemoryExtractionService(BaseService):
             value["directive"] = candidate["directive"]
         if candidate.get("scope"):
             value["scope"] = candidate["scope"]
+        if candidate.get("kind"):
+            # kind 从候选带过（§3.2 v1.11 增）：episodic/procedural 形态证据落库——
+            # 修复前写入 value 缺 kind，mdq3 评测器 written schema 判「kind 非法: None」
+            value["kind"] = candidate["kind"]
         if candidate.get("effective_at"):
             value["effective_at"] = candidate["effective_at"]
         if candidate.get("expires_at"):

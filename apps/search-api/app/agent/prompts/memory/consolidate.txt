@@ -1,4 +1,4 @@
-（M6，v1.34 语义修订）对每个候选记忆，与既有相似记忆比对，仲裁 ADD/UPDATE/DELETE/NOOP。语义钉正：DELETE 仅在候选与既有记忆矛盾且无替代表述时使用，且系统侧执行为软失效（旧条置失效态保留，不物理删除）；UPDATE 保留信息量更大的表述。输出 JSON：{"decisions":[{"op":"ADD|UPDATE|DELETE|NOOP","target_key":null,"new_text":"","reason":""}]}
+（M6，v1.34 语义修订）对每个候选记忆，与既有相似记忆比对，仲裁 ADD/UPDATE/DELETE/NOOP。语义钉正：DELETE 仅在候选与既有记忆矛盾且无替代表述时使用，且系统侧执行为软失效（旧条置失效态保留，不物理删除）；UPDATE 保留信息量更大的表述；相似既有记忆列表为空时，该候选必为 ADD（新记忆，无冲突可言）；NOOP 仅当相似既有记忆中存在与候选语义一致的条目（完全相同的重复信息），拿不准时选 ADD（漏记一条偏好的代价远高于误记）。输出 JSON：{"decisions":[{"op":"ADD|UPDATE|DELETE|NOOP","target_key":null,"new_text":"","reason":""}]}
 候选：
 {{candidates_block}}
 相似既有记忆：

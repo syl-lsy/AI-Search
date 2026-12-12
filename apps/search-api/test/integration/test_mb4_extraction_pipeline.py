@@ -241,6 +241,58 @@ class TestEightStepPipeline:
         assert model.run_names == ["memory.extract", "memory.consolidate"]
         assert model.bound and "response_format" in model.bound[0]
 
+    async def test_add_written_value_carries_kind_from_candidate(self, pipeline_runtime) -> None:
+        """缺陷修复（2026-12-11）：写入条目 kind 不得丢失——raw 候选 kind=episodic 经
+        aput 落库后须在场（mdq3 评测器 written schema 硬判 kind 非 None；修复前
+        _aput_extracted 构造 value 未带 kind → store value 缺键、评测器判 schema 非法）。"""
+        store = pipeline_runtime.store
+        uid = common_settings.default_user_id
+        thread, turns = await _seed_thread_turns([{"query": "用什么技术栈？"}])
+        job_id = await _seed_job(thread.id, [turns[0].id])
+        model = _make_model(
+            [
+                json.dumps({"candidates": [_candidate()]}),
+                json.dumps([{"op": "ADD", "target_key": None, "new_text": None, "reason": "新事实"}]),
+            ]
+        )
+        await _service(store, model=model).run_job(job_id)
+        items = await _store_items(store, uid)
+        assert len(items) == 1
+        assert dict(items[0].value).get("kind") == "episodic"
+
+    async def test_update_preserves_candidate_kind_on_new_value(self, pipeline_runtime) -> None:
+        """缺陷修复（2026-12-11）：UPDATE 新条 kind 从候选带过（new_text 更新不抹 kind）——
+        procedural 候选 UPDATE 后新 current 条 kind 须为 procedural（旧条 superseded 不变）。"""
+        store = pipeline_runtime.store
+        uid = common_settings.default_user_id
+        old_id = await _seed_manual_item(store, uid, "回答时用中文")
+        thread, turns = await _seed_thread_turns([{"query": "q"}])
+        job_id = await _seed_job(thread.id, [turns[0].id])
+        candidate = _candidate(
+            kind="procedural",
+            subject=None,
+            predicate=None,
+            object=None,
+            directive="回答时始终用中文",
+            scope="global",
+            text="回答时始终用中文",
+            category="language",
+            importance=0.6,  # <0.8 且 category 非 gate 类 → 直裁 supersede（不走 HITL）
+        )
+        model = _make_model(
+            [
+                json.dumps({"candidates": [candidate]}),
+                json.dumps([{"op": "UPDATE", "target_key": old_id,
+                             "new_text": "回答时始终用中文", "reason": "指令细化"}]),
+            ]
+        )
+        await _service(store, model=model).run_job(job_id)
+        items = {str(i.key): dict(i.value) for i in await _store_items(store, uid)}
+        assert len(items) == 2
+        new_value = items[new_key_of(items, old_id)]
+        assert new_value.get("kind") == "procedural"
+        assert items[old_id].get("validity") == "superseded"
+
     async def test_consolidate_wrapped_form_consumed_end_to_end(self, pipeline_runtime) -> None:
         """评审 f2 端到端锁死（包裹形态负例）：模型遵 memory.consolidate 提示词
         教形输出 ``{"decisions":[...]}``（提示词=模型唯一可靠可见形态指令——SYS-1

@@ -466,3 +466,39 @@ class TestSweepInterval:
 
         assert sweep_interval_seconds({"memory": {"ttl": {"sweep_interval_hours": 2}}}) == 7200
         assert sweep_interval_seconds({}) == 86400  # 缺省回落 24h（契约初值）
+
+
+class TestItemValueKindField:
+    """缺陷修复（2026-12-11）：MemoryItemValue 增可选 `kind`（memory-data-model §3.2 v1.11）
+    ——抽取写入条目从候选带过 episodic/procedural；历史条目/非抽取 origin 缺省 None
+    （向后兼容，extra=forbid 下未知键仍拒收）。"""
+
+    def test_kind_episodic_carried_into_dump(self) -> None:
+        from app.schemas.memory import MemoryItemValue
+
+        value = MemoryItemValue(
+            text="用户的主力技术栈是 Vue3",
+            category="fact",
+            origin="extracted",
+            confidence=0.9,
+            importance=0.9,
+            thread_id="00000000-0000-4000-8000-000000000001",
+            turn_id="00000000-0000-4000-8000-000000000002",
+            source_turn_ids=["00000000-0000-4000-8000-000000000002"],
+            kind="episodic",
+        )
+        assert value.kind == "episodic"
+        assert value.model_dump(mode="json", exclude_none=True)["kind"] == "episodic"
+
+    def test_kind_optional_backward_compatible(self) -> None:
+        from app.schemas.memory import MemoryItemValue
+
+        value = MemoryItemValue(
+            text="历史条目无 kind",
+            category="fact",
+            origin="user_manual",
+            confidence=1.0,
+            importance=1.0,
+        )
+        assert value.kind is None
+        assert "kind" not in value.model_dump(mode="json", exclude_none=True)

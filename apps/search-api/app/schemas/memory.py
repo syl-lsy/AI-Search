@@ -38,6 +38,7 @@ __all__ = [
     "MemoryJobDetail",
     "MemoryJobListResponse",
     "MemoryJobUsage",
+    "MemoryKind",
     "MemoryOrigin",
     "MemoryProfileResponse",
     "MemoryProfileUpdateRequest",
@@ -64,6 +65,11 @@ MemoryValidity = Literal["current", "superseded", "stale", "expired", "pending_r
 
 #: scope 枚举（§3.2 procedural 旁路键作用域）
 MemoryScope = Literal["global", "thread"]
+
+#: kind 二值枚举（memory-data-model §3.2 v1.11 增量；抽取候选形态二分——episodic=
+#: 情景类事实/偏好、procedural=程序类持久指令）。可选字段：抽取写入条目从候选带过，
+#: 历史条目/非抽取 origin 缺省 None（向后兼容）。
+MemoryKind = Literal["episodic", "procedural"]
 
 
 class MemoryReviewState(BaseModel):
@@ -101,6 +107,9 @@ class MemoryItemValue(BaseModel):
     text: str = Field(min_length=1, max_length=500)  # 唯一嵌入源（ADR-M2）
     category: MemoryCategory
     origin: MemoryOrigin
+    # 抽取候选形态（§3.2 v1.11 增）：episodic=情景类事实/偏好、procedural=程序类持久
+    # 指令；抽取写入自候选带过，历史条目/非抽取 origin 缺省 None（可选，向后兼容）
+    kind: MemoryKind | None = None
     confidence: float = Field(ge=0, le=1)
     validity: MemoryValidity = "current"
     superseded_by: uuid.UUID | None = None  # AUDN UPDATE 时指向替代条目（store key）

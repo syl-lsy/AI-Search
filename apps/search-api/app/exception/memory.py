@@ -1,7 +1,7 @@
 """记忆域领域异常（memory-api.md §5.3 错误码增量；M5 批次 1 MB1 注册 403001）。
 
-403001「记忆功能已关闭」：memory_enabled=false 时调用 POST items / POST extraction
-jobs / PUT profile；v1.6 起并覆盖「画像功能未开启」（profile_enabled=false，api.md
+403001「记忆功能已关闭」：memory_enabled=false 时调用 POST items / PATCH items /
+POST extraction jobs / PUT profile；v1.6 起并覆盖「画像功能未开启」（profile_enabled=false，api.md
 v1.32）——两场景同码同域（契约评审对齐定案）。settings GET/PUT 双端点本身不触发
 本码（关闭后恰常需要查看与改开关，memory-api.md §4.2 语义）。
 
