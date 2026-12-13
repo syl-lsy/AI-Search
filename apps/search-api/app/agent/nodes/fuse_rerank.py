@@ -71,6 +71,8 @@ __all__ = [
     "cap_rerank_candidates",
     "fuse_rerank",
     "has_kb_hit",
+    "rerank_document_for",
+    "rerank_input_params",
     "rerank_via_gateway",
     "select_images",
     "truncate_snippets",
@@ -88,6 +90,15 @@ _DEFAULT_FUSE_TOP_N = 10
 #: rerank 输入基数上界缺省（plan §4.3 / ARCH §4.1——kb.max_rerank_candidates 缺省 30；
 #: 行为增量契约钉定 R27：合并超限按 origin/RRF 得分截取，被截者不进 rerank 不丢来源池）
 _DEFAULT_MAX_RERANK_CANDIDATES = 30
+
+#: rerank 输入形态缺省（§3 v1.68 REQ-074——kb.rerank_input 缺省 title=现状逐字节；
+#: 枚举 title|title_content，validator 拒收之外的运行面第二道防线：枚举外回落 title）
+_DEFAULT_RERANK_INPUT = "title"
+
+#: rerank 正文截断长度缺省（§3 v1.68——kb.rerank_content_max_chars 缺省 400，
+#: 800 字符 chunk 的半窗；仅 title_content 态消费、值域 100~4000 越界回落缺省）
+_DEFAULT_RERANK_CONTENT_MAX_CHARS = 400
+_RERANK_CONTENT_MAX_CHARS_RANGE = (100, 4000)
 
 #: images 事件条目上限（api.md §7.2「≤3 张（OQ-6）」；ARCH:413「按相关度取 3」——
 #: 语义化代码常量，口径已裁决不进 Nacos）
@@ -110,6 +121,53 @@ def has_kb_hit(candidates: Any) -> bool:
         if origin == "kb":
             return True
     return False
+
+
+def rerank_input_params(kb_section: Any) -> tuple[str, int]:
+    """§3 v1.68 rerank 输入形态两键安全读取（REQ-074 W1；validator 拒收之外的
+    运行面第二道防线——畸形回落缺省=现状逐字节）。
+
+    返回 (mode, max_chars)：mode ∈ {title, title_content}（枚举外回落 title）；
+    max_chars 整数 100~4000（越界/非整数回落 400——仅 title_content 态消费）。
+    """
+    section = kb_section if isinstance(kb_section, Mapping) else {}
+    raw_mode = section.get("rerank_input")
+    mode = raw_mode if raw_mode in ("title", "title_content") else _DEFAULT_RERANK_INPUT
+    raw_chars = section.get("rerank_content_max_chars")
+    low, high = _RERANK_CONTENT_MAX_CHARS_RANGE
+    if isinstance(raw_chars, bool) or not isinstance(raw_chars, int):
+        max_chars = _DEFAULT_RERANK_CONTENT_MAX_CHARS
+    elif low <= raw_chars <= high:
+        max_chars = raw_chars
+    else:
+        max_chars = _DEFAULT_RERANK_CONTENT_MAX_CHARS
+    return mode, max_chars
+
+
+def rerank_document_for(item: Mapping[str, Any], *, mode: str, max_chars: int) -> str:
+    """候选 → rerank document 文本（W1 两消费点共用单一事实源——调研 §5.3②「门与
+    供给同批切换，防两套 rerank 分口径」）。
+
+    - title 态（缺省）：`title or url` 逐字节现状（全通道适用）；
+    - title_content 态：**仅 KB 卡**改「标题链 + 正文前 N 字符」（标题链=heading_path
+      join " > "，正文截断 max_chars；标题链或正文缺失侧自然省略、双缺回落 title/url
+      ——不伪造）；web 卡维持 title（RQ-074-OQ-03：web 卡正文参与 rerank 的时延面
+      与收益面未评估，扩大留观察线）。
+    """
+    base = str(item.get("title") or item.get("url") or "")
+    if mode != "title_content" or not _is_kb_candidate(item):
+        return base
+    heading = item.get("heading_path")
+    chain = (
+        " > ".join(str(seg) for seg in heading)
+        if isinstance(heading, (list, tuple)) and heading
+        else ""
+    )
+    content = str(item.get("content") or "")
+    body = content[: max(0, int(max_chars))]
+    if chain and body:
+        return f"{chain}\n{body}"
+    return chain or body or base
 
 
 def truncate_snippets(candidates: list[Candidate]) -> list[Candidate]:
@@ -536,8 +594,13 @@ async def fuse_rerank(state: Any, config: RunnableConfig | None = None) -> dict[
         mapping = configurable.get("model_mapping")
         mapping = mapping if isinstance(mapping, Mapping) else MODEL_MAPPING_CONFIG
         alias = str(mapping.get("rerank") or MODEL_MAPPING_CONFIG["rerank"])
+        # REQ-074 W1：rerank 输入形态键控（§3 v1.68）——缺省 title=「title or url」
+        # 逐字节现状；title_content 态 KB 卡=「标题链+正文前 N 字符」、web 卡维持
+        # title（与门内 kb_gate preview 同批切换——两消费点单一事实源）
+        rerank_mode, rerank_max_chars = rerank_input_params(kb_section)
         documents = [
-            str(item.get("title") or item.get("url") or "") for item in fused_input
+            rerank_document_for(item, mode=rerank_mode, max_chars=rerank_max_chars)
+            for item in fused_input
         ]
         try:
             scores = await rerank_via_gateway(

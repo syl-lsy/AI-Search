@@ -1093,7 +1093,8 @@ KB_CHUNKING_MAX: dict[str, int] = {
 #: 本文件只管枚举合法域）。
 
 #: KbSpec 整数键清单（形态闸面——显式 null 与布尔形态拒收：「缺省请删键」，防热更
-#: null 语义歧义与 pydantic lax bool→int coerce）
+#: null 语义歧义与 pydantic lax bool→int coerce）。v1.68 扩（REQ-074）：检索质量
+#: 优化键组三整数键同纪律（值域由各字段 Field(ge/le) 承担）。
 _KB_INT_KEYS: tuple[str, ...] = (
     "top_k_per_query",
     "rerank_timeout_s",
@@ -1104,6 +1105,9 @@ _KB_INT_KEYS: tuple[str, ...] = (
     "dual_channel_timeout_s",
     "chunk_size",
     "chunk_overlap",
+    "rerank_content_max_chars",
+    "merge_group_keep",
+    "sibling_attach_max",
 )
 
 #: KbImageSpec 整数键清单（v1.63 §3 kb.image，REQ-072/A58）——同形态闸面：显式 null 与
@@ -1219,6 +1223,64 @@ class KbSupplyFloorSpec(BaseModel):
         return value
 
 
+class KbLiteralBoostSpec(BaseModel):
+    """§3 kb.literal_boost（v1.68 REQ-074——专名必现降权两键；KbSupplyFloorSpec 两键
+    形态先例）。
+
+    缺省态=现状逐字节 G3：`enabled=false`（融合段零新增行为——字面腿只在 gate zones
+    阶梯 step1 既有面）+ `action=demote`（demote=RRF 后、kb_fuse_top_k 截取前把
+    「无任一专名匹配形命中」的候选排到窗口尾部〔留痕诊断码〕；drop=剔除不占 ref_no，
+    B15 drop 先例——先降权标定后热切 drop，沿 B15 flag→drop 两档先例）。
+    安全侧语义（实现硬约束，消费面执行）：子查询零专名 term / term 未检查 /
+    `literal_vet.state != present` → 本机制不生效（「失败不是零命中」纪律）；
+    term 作用域沿 REQ-071 OQ-2（只看子问题自身）。零 LLM 零 IO。
+    子节整节缺失=合法（回落代码内置缺省 enabled=false——灰度安全）。
+    键名严禁含 key/secret/token/password（撞 §2 密钥嗅探）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    action: Literal["demote", "drop"] = "demote"
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @model_validator(mode="after")
+    def _warn_unknown_keys(self) -> "KbLiteralBoostSpec":
+        """P3-9（修复轮）：未知键软告警——`extra="allow"` 兼容保留（前滚/热更
+        不因新增键拒收），差集非空落 ConfigLog WARNING（告警不拒收）。"""
+        from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
+
+        for message in literal_boost_unknown_key_warnings(dict(self.model_extra or {})):
+            ConfigLog(message=message, data_id="ai_search.agent.spec.json").warning()
+        return self
+
+
+def literal_boost_unknown_key_warnings(boost_section: Mapping[str, Any]) -> list[str]:
+    """§3 v1.68 `kb.literal_boost` 未知键软告警（REQ-074 修复轮 P3-9）。
+
+    对照模型已定义字段集与输入键集，差集非空即返回告警（含字段名与**值类型**、
+    不回显值——值可能含敏感内容）。保留 `extra="allow"` 是兼容选择（未知键继续
+    通过校验、运行面不消费）。落点仅本子节；`supply_floor` 等其它 extra="allow"
+    子节的同类泛化挂候选（交付说明登记，不随本批扩面）。
+    """
+    if not isinstance(boost_section, Mapping):
+        return []
+    known = set(KbLiteralBoostSpec.model_fields)
+    unknown = sorted(str(key) for key in boost_section if key not in known)
+    if not unknown:
+        return []
+    detail = "、".join(
+        f"{name}（{type(boost_section[name]).__name__}）" for name in unknown
+    )
+    return [
+        f"kb.literal_boost：未知键 {detail}——保留兼容放行、运行面不消费"
+        "（疑似键名拼写错误；只报字段名与值类型，不回显值）"
+    ]
+
+
 class KbImageSpec(BaseModel):
     """§3 kb.image KB 图片管线（v1.63 增，REQ-072/A58——用户裁决 img-OQ-01/02=A3 lease 中继、img-OQ-03=F1）。
 
@@ -1328,6 +1390,15 @@ class KbSpec(BaseModel):
     supply_floor: KbSupplyFloorSpec | None = None
     #: §3 v1.63（REQ-072/A58）：KB 图片管线子节（缺失回落代码缺省=三段灰度全关——G3）
     image: KbImageSpec | None = None
+    #: §3 v1.68（REQ-074）检索质量优化键组——rerank 输入形态两键 + 归并组内保留三键
+    #: （值域 Field 承担 + _KB_INT_KEYS 形态闸）+ 专名必现降权两键（子节缺失=合法）
+    rerank_input: Literal["title", "title_content"] | None = None
+    rerank_content_max_chars: int | None = Field(default=None, ge=100, le=4000)
+    merge_group_keep: int | None = Field(default=None, ge=1, le=5)
+    #: 严格布尔 kill switch（merge_image_exempt——字符串/数字形态拒收，es_enabled 同款）
+    merge_image_exempt: bool | None = None
+    sibling_attach_max: int | None = Field(default=None, ge=0, le=10)
+    literal_boost: KbLiteralBoostSpec | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1351,6 +1422,13 @@ class KbSpec(BaseModel):
     @field_validator("embedding_enabled", mode="before")
     @classmethod
     def _check_embedding_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @field_validator("merge_image_exempt", mode="before")
+    @classmethod
+    def _check_merge_image_exempt_strict_bool(cls, value: Any) -> Any:
+        """§3 v1.68：merge_image_exempt 严格布尔（kill switch 防形态漂移——
+        'true'/1 形态会让豁免面静默失真，es_enabled 同款拒收）。"""
         return _strict_bool_or_raise(value)
 
     @field_validator("type_weights", mode="before")

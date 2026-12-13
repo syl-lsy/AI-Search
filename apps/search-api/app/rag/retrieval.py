@@ -194,9 +194,12 @@ class KbRetriever:
         content.en 双查）。
 
         行投影：{chunk_id, kb_doc_id, content, score, heading_path(list), node_id,
-        channel:"bm25"}——heading_path 由 ES 联结串按 " > " 还原列表
+        channel:"bm25"}——heading_path 由 ES 联结串按 " > " 还原
         （es_mapping.build_chunk_doc 同一 join 口径逆变换）；node_id 与 vector 行
         投影对齐（溯源寻址）；零命中 → 空表（KB 空=降级链第一级）。
+        **REQ-074 W2 增补**：`kind`（ES keyword 字段——node_kinds[node_id] 派生，
+        caption chunk="image"）键可省投影（_source 无 kind/None → 零键不伪造——
+        merge_image_exempt 豁免与兄弟挂接优先级的识别事实源）。
         """
         client = self._es_factory()
         es_query = {
@@ -221,17 +224,19 @@ class KbRetriever:
                 continue
             source = hit.get("_source") or {}
             joined = str(source.get("heading_path") or "")
-            rows.append(
-                {
-                    "chunk_id": source.get("chunk_id"),
-                    "kb_doc_id": source.get("kb_doc_id"),
-                    "content": str(source.get("content") or ""),
-                    "score": float(hit.get("_score") or 0.0),
-                    "heading_path": [seg for seg in joined.split(" > ") if seg],
-                    "node_id": source.get("node_id"),
-                    "channel": "bm25",
-                }
-            )
+            row: dict[str, Any] = {
+                "chunk_id": source.get("chunk_id"),
+                "kb_doc_id": source.get("kb_doc_id"),
+                "content": str(source.get("content") or ""),
+                "score": float(hit.get("_score") or 0.0),
+                "heading_path": [seg for seg in joined.split(" > ") if seg],
+                "node_id": source.get("node_id"),
+                "channel": "bm25",
+            }
+            kind = source.get("kind")
+            if isinstance(kind, str) and kind:
+                row["kind"] = kind  # 键可省（普通文本 chunk 零键=行逐字节现状）
+            rows.append(row)
         return rows
 
     async def vector_search(
@@ -246,7 +251,10 @@ class KbRetriever:
         ready 文档不参与检索」）**：EXISTS 半连接 kb_documents 过滤
         d.status = :doc_status（失败/非 ready 文档切片不进向量腿，与 BM25 腿
         结构性排除统一）；行投影同 bm25_search（channel:"vector"，heading_path/
-        node_id 直读 meta 七键物化列）。
+        node_id 直读 meta 七键物化列）；**REQ-074 W2 增补**：`image_id`（caption
+        chunk meta 第八键）键可省投影（meta 无 image_id → 零键不伪造——pg 行无
+        kind 列，image_id 在场即 caption 识别事实源，与 ES kind 统一判据
+        `is_caption_card`）。
         """
         vectors = await self._embed_fn([query_text])
         vector = vectors[0]
@@ -280,17 +288,19 @@ class KbRetriever:
         for row in rows:
             meta = row.meta if isinstance(row.meta, Mapping) else {}
             path = meta.get("heading_path")
-            out.append(
-                {
-                    "chunk_id": str(row.id),
-                    "kb_doc_id": str(row.kb_doc_id),
-                    "content": str(row.content or ""),
-                    "score": float(row.score) if row.score is not None else 0.0,
-                    "heading_path": [str(seg) for seg in path] if isinstance(path, list) else [],
-                    "node_id": meta.get("node_id"),
-                    "channel": "vector",
-                }
-            )
+            item: dict[str, Any] = {
+                "chunk_id": str(row.id),
+                "kb_doc_id": str(row.kb_doc_id),
+                "content": str(row.content or ""),
+                "score": float(row.score) if row.score is not None else 0.0,
+                "heading_path": [str(seg) for seg in path] if isinstance(path, list) else [],
+                "node_id": meta.get("node_id"),
+                "channel": "vector",
+            }
+            image_id = meta.get("image_id")
+            if isinstance(image_id, str) and image_id:
+                item["image_id"] = image_id  # 键可省（普通文本 chunk 零键=行逐字节现状）
+            out.append(item)
         return out
 
     async def corpus_chunk_count(self, *, prefer_es: bool, user_id: Any) -> int:

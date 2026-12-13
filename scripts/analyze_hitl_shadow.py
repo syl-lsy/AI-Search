@@ -220,8 +220,10 @@ def _zone_summary(
     行不得混算；缺失/非法值归 `unknown` 桶不猜）。
     - zone_counts：阶梯后轮级分区计数（pure/gray/low/no_hit）；
     - zone_before_counts：阶梯前分区计数；
-    - ladder：step1（hit/miss/off）与 step2（upgraded/dropped/stayed/skipped/failed/off）
+    - ladder：step1（hit/vector_blocked/miss/off）与 step2（upgraded/dropped/stayed/skipped/failed/off）
       计数；ladder_ms：阶梯耗时分位（R57 ≤3s 验证面，gate_ms 不含阶梯）；
+      **step1 语义注（REQ-074 修复轮 P2-3）**：vector_blocked=字面命中但向量腿未确认
+      （sim 缺失/未达 vector_pure_min），不升格、落 step2 扩档；
     - counterfactual_popup_rate：（gray + low）/ gated（低带阶梯后仍 low 或阶梯关；
       pure 直答轮不计入弹窗分子）——对照 OQ-36 的 40% 上限；**混合口径仅作历史
       对照**，正式判定读 `counterfactual_popup_rate_by_gate`；

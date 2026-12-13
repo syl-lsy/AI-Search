@@ -416,14 +416,33 @@ async def test_zones_ladder_runtime_point_step2_without_floor_stays():
     assert judged.round_after == "gray"
 
 
-async def test_zones_ladder_runtime_point_step1_literal_upgrades_vector_gap_gray():
-    """step1 字面命中把「达线向量不足」灰题升 pure（升格不要求向量腿）；step2 不跑。"""
-    cfg = _runtime_point_cfg(floor=0.44)
+def _classic_band_cfg(*, floor: float = 0.44) -> _ZonesConfig:
+    """经典带位（pure 0.95 / gray 0.80 / vector 0.70）：rerank 0.85 落灰带——
+    P2-3 step1 向量前提三臂的公共配置。"""
+    return _zones_params(
+        {
+            "enabled": True,
+            "pure_kb_min": 0.95,
+            "gray_min": 0.80,
+            "vector_pure_min": 0.70,
+        },
+        noise_floor={
+            "enabled": floor > 0,
+            "vector_sim_min": 0.0,
+            "rerank_top1_min": floor,
+        },
+    )
+
+
+async def test_zones_ladder_runtime_point_step1_literal_upgrades_with_vector_confirmed():
+    """REQ-074 修复轮 P2-3（P2-A 用户裁决）：step1 字面命中 + 向量腿确认
+    （top1_vector_sim ≥ vector_pure_min）→ 升 pure（本用例锁「现状保持」臂）。"""
+    cfg = _classic_band_cfg()
     calls: list[str] = []
 
     async def widen(idx: int, query: str) -> GateQueryResult:
         calls.append(query)
-        raise AssertionError("step1 命中后不得触发 step2 扩档")
+        raise AssertionError("step1 命中且向量确认后不得触发 step2 扩档")
 
     judged = await _evaluate_zones_ladder(
         results=[
@@ -432,8 +451,8 @@ async def test_zones_ladder_runtime_point_step1_literal_upgrades_vector_gap_gray
                 entries=[{"content": "DeepSeek-R1 介绍"}],
                 preview_entries=[{"content": "DeepSeek-R1 介绍"}],
                 top_k_count=1,
-                top1_rerank=0.50,
-                top1_vector_sim=0.60,
+                top1_rerank=0.85,
+                top1_vector_sim=0.82,
             )
         ],
         queries=["DeepSeek-R1 是什么"],
@@ -449,3 +468,150 @@ async def test_zones_ladder_runtime_point_step1_literal_upgrades_vector_gap_gray
     assert judged.block["ladder"]["step2"] == "skipped"
     assert judged.round_after == "pure"
     assert calls == []
+
+
+async def test_zones_ladder_step1_literal_hit_vector_gap_blocked_then_step2():
+    """P2-3 核心新语义：字面命中但向量 < vector_pure_min → **不升格**（保守方向），
+    走 step2 扩档；审计 step1 用可区分值 `vector_blocked`（与 hit/miss 并列，加值
+    不改既有键——analyze_hitl_shadow.py 计数面只读兼容）。"""
+    cfg = _classic_band_cfg()
+    calls: list[str] = []
+
+    async def widen(idx: int, query: str) -> GateQueryResult:
+        calls.append(query)
+        return _widened_result(rerank=0.96)
+
+    judged = await _evaluate_zones_ladder(
+        results=[
+            GateQueryResult(
+                status="ok",
+                entries=[{"content": "DeepSeek-R1 介绍"}],
+                preview_entries=[{"content": "DeepSeek-R1 介绍"}],
+                top_k_count=1,
+                top1_rerank=0.85,
+                top1_vector_sim=0.60,  # < 0.70 向量门
+            )
+        ],
+        queries=["DeepSeek-R1 是什么"],
+        zones_cfg=cfg,
+        widen_pass=widen,
+        node_label="kb_gate",
+        graph="fast",
+    )
+    assert calls == ["DeepSeek-R1 是什么"]  # step2 真跑（不升格）
+    assert judged.block["ladder"]["step1"] == "vector_blocked"
+    assert judged.block["ladder"]["step2"] == "upgraded"
+    assert judged.final_zones == ["pure"]
+    assert judged.zone_srcs == ["widen"]  # 升格来源=扩档而非字面
+    assert judged.round_after == "pure"
+
+
+async def test_zones_ladder_step1_literal_hit_vector_missing_blocked_then_step2():
+    """P2-3：向量通道缺失（top1_vector_sim=None）→ 不升格（保守方向——向量腿
+    静默退化到 step2 扩档；扩档向量腿照常检索）。"""
+    cfg = _classic_band_cfg()
+    calls: list[str] = []
+
+    async def widen(idx: int, query: str) -> GateQueryResult:
+        calls.append(query)
+        return _widened_result(rerank=0.30)  # < 地板 0.44 → dropped
+
+    judged = await _evaluate_zones_ladder(
+        results=[
+            GateQueryResult(
+                status="ok",
+                entries=[{"content": "DeepSeek-R1 介绍"}],
+                preview_entries=[{"content": "DeepSeek-R1 介绍"}],
+                top_k_count=1,
+                top1_rerank=0.85,
+                top1_vector_sim=None,
+            )
+        ],
+        queries=["DeepSeek-R1 是什么"],
+        zones_cfg=cfg,
+        widen_pass=widen,
+        node_label="kb_gate",
+        graph="fast",
+    )
+    assert calls == ["DeepSeek-R1 是什么"]
+    assert judged.block["ladder"]["step1"] == "vector_blocked"
+    assert judged.block["ladder"]["step2"] == "dropped"
+    assert judged.final_zones == ["empty"]
+    assert judged.round_after == "no_hit"
+
+
+def test_literal_entry_hits_precompiles_ascii_patterns_once(monkeypatch: pytest.MonkeyPatch):
+    """P3-3 修复轮：ASCII 匹配形整词边界正则**每形恰编译一次**复用（原实现
+    逐条目×逐形重复 re.compile）；行为零变化（同结果断言——命中面与逐条目粒度
+    均保持）。"""
+    from app.agent.nodes import kb_literal_vet as literal_module
+
+    calls: list[str] = []
+    real = literal_module.ascii_form_pattern
+
+    def _counting(form: str):
+        calls.append(form)
+        return real(form)
+
+    monkeypatch.setattr(literal_module, "ascii_form_pattern", _counting)
+    entries = [
+        {"content": "A200 甲"},
+        {"content": "A200 乙"},
+        {"content": "完全无关"},
+    ]
+    hits = literal_module.literal_entry_hits(("A200",), entries)
+
+    assert hits == [True, True, False]  # 行为零变化
+    # 预编译一次复用：编译次数=匹配形个数（与条目数无关——原实现为 3×形数）
+    assert len(calls) == len(literal_module.literal_match_forms("A200"))
+
+
+# ---------------------------------------------------------------------------
+# REQ-074 W3：literal_hit_in_entries 逐条目重构（单 bool → 逐条目 bool；命中面
+# 仍限 rerank 后 preview 子集 + 词边界 + stoplist 口径不变，只改返回粒度；
+# 修复轮 P3-3 另加匹配形正则预编译复用）
+# ---------------------------------------------------------------------------
+
+
+def test_literal_entry_hits_returns_per_entry_bools():
+    """逐条目粒度：返回与条目等长的 bool 列表——命中条目 True、无关条目 False
+    （词边界/NFKC/casefold 口径与单 bool 形逐字节同源）。"""
+    from app.agent.nodes.kb_literal_vet import literal_entry_hits
+
+    entries = [
+        {"content": "A200 机身银灰色金属"},
+        {"content": "完全无关的正文"},
+        {"content": "另一段 a200 引用"},
+    ]
+    hits = literal_entry_hits(("A200",), entries)
+    assert hits == [True, False, True]  # 逐条目判定（casefold 归一）
+
+
+def test_literal_entry_hits_word_boundary_per_entry():
+    """词边界口径逐条目保持：main 内的 ain 子串不算命中；每条目独立归一化。"""
+    from app.agent.nodes.kb_literal_vet import literal_entry_hits
+
+    entries = [
+        {"content": "this domain is broad"},
+        {"content": "the main idea"},
+    ]
+    assert literal_entry_hits(("Main",), entries) == [False, True]
+
+
+def test_literal_entry_hits_empty_terms_or_entries():
+    """零 term / 零条目 → 全 False（与单 bool 形 miss 语义一致）。"""
+    from app.agent.nodes.kb_literal_vet import literal_entry_hits
+
+    assert literal_entry_hits((), [{"content": "任意"}]) == [False]
+    assert literal_entry_hits(("A200",), []) == []
+
+
+def test_literal_hit_in_entries_is_any_of_per_entry_hits():
+    """单 bool 公共面语义保持：任一条目命中即 True（消费侧按任一条目命中接线）；
+    拼接后单 bool 的跨条目边界假阳性被逐条目归一消除。"""
+    entries = [
+        {"content": "无关内容"},
+        {"content": "量子计算入门"},
+    ]
+    assert literal_hit_in_entries(("量子计算",), entries) is True
+    assert literal_hit_in_entries(("量子计算",), [entries[0]]) is False

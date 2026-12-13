@@ -444,3 +444,224 @@ def test_evaluate_noise_floor_matrix(
         )
         is expected
     )
+
+
+# ---------------------------------------------------------------------------
+# REQ-074 W1：门内 preview rerank documents 同批键控（两消费点同形——调研 §5.3②）
+# ---------------------------------------------------------------------------
+
+
+async def test_preview_rerank_documents_title_content_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """title_content 态：门内 preview rerank documents=「标题链 + 正文前 N 字符」
+    （与供给链同批切换，防两套 rerank 分口径）；缺省 title 态=「title or url」逐字节
+    （既有用例 test_pipeline_fuses_dual_channel_and_reranks_preview_subset 锁面）。"""
+    retriever = _dual_channel_retriever(vec_score=0.83)
+    fake = _FakeRerank([0.2, 0.8, 0.5])
+    monkeypatch.setattr(kb_gate, "rerank_via_gateway", fake)
+
+    result = await retrieve_top_k_single_query(
+        retriever,
+        "RRF 融合怎么做的？",
+        **_pipeline_kwargs(rerank_input="title_content", rerank_content_max_chars=100),
+    )
+
+    # RRF 序 subset=[a, c, b]；documents=「标题链\n正文」（行假体 content=「内容 {id}」）
+    assert fake.calls[0] == [
+        "文档a > 检索融合\n内容 a",
+        "文档c > 训练技巧\n内容 c",
+        "文档b > 代码块\n内容 b",
+    ]
+    assert result.status == "ok"
+
+
+async def test_preview_rerank_documents_default_title_g3_with_content_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G3 缺省锁死：行带 content/heading_path、无 rerank_input 参数 → 门内 documents
+    仍=「title or url」逐字节（正文不参与）。"""
+    retriever = _dual_channel_retriever(vec_score=0.83)
+    fake = _FakeRerank([0.2, 0.8, 0.5])
+    monkeypatch.setattr(kb_gate, "rerank_via_gateway", fake)
+
+    await retrieve_top_k_single_query(retriever, "任意", **_pipeline_kwargs())
+
+    assert fake.calls[0] == ["检索融合", "训练技巧", "代码块"]
+
+
+# ---------------------------------------------------------------------------
+# REQ-074 W3：literal_boost 专名必现降权/剔除（门内接线——融合段 rrf_fuse_kb 消费；
+# 安全侧：零 term / term 未检查（vet None）/ state != present → 不生效）
+# ---------------------------------------------------------------------------
+
+
+def _a200_retriever() -> _FakeRetriever:
+    """bm25 两行（行序=channel_rank 序）：n=无关正文（miss，rank1）、a=含专名「A200」
+    正文（hit，rank2）——不同节前缀防归并；缺省 RRF 序 [n, a]，demote 后反转为
+    [a, n]（重排可证）。"""
+    rows = [
+        {
+            "chunk_id": "n",
+            "kb_doc_id": "d1",
+            "content": "完全无关的正文内容",
+            "score": 12.0,
+            "heading_path": ["其他手册", "别的章"],
+            "node_id": None,
+            "channel": "bm25",
+        },
+        {
+            "chunk_id": "a",
+            "kb_doc_id": "d1",
+            "content": "A200 机身采用银灰色金属",
+            "score": 9.0,
+            "heading_path": ["A200 手册", "外观"],
+            "node_id": None,
+            "channel": "bm25",
+        },
+    ]
+    return _FakeRetriever(bm25_rows=rows, vec_rows=[])
+
+
+async def _run_with_boost(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    action: str,
+    vet_state: str | None,
+    query: str = "A200 是什么样的？",
+    literal_boost_enabled: bool = True,
+) -> tuple[Any, list[list[str]]]:
+    """literal_boost 门内接线驱动器：rerank 假体按 documents 长度回满分（子集长度
+    随 boost 激活态变化——drop/demote/不生效三分支统一适配），断言面只看序与标记键。"""
+    from app.agent.nodes.kb_literal_vet import LiteralVetOutcome
+
+    retriever = _a200_retriever()
+
+    async def _full_scores(query: str, documents: list[str], *, model_alias: str, timeout_s: float) -> list[float | None]:
+        calls.append(list(documents))
+        return [0.9] * len(documents)
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(kb_gate, "rerank_via_gateway", _full_scores)
+    vet = LiteralVetOutcome(vet_state, 1) if vet_state is not None else None
+    result = await retrieve_top_k_single_query(
+        retriever,
+        query,
+        **_pipeline_kwargs(
+            guards=None,
+            literal_vet=vet,
+            literal_boost_enabled=literal_boost_enabled,
+            literal_boost_action=action,
+            literal_boost_stoplist=(),
+        ),
+    )
+    return result, calls
+
+
+async def test_literal_boost_demote_moves_miss_card_to_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """demote 档：无任一专名匹配形命中的卡排到窗口尾部（RRF 序被打乱——n 的 RRF 分
+    低于 a，但此处以「hit 在前、miss 垫尾」为准）+ 幸存卡带内部标记键。"""
+    result, calls = await _run_with_boost(monkeypatch, action="demote", vet_state="present")
+    assert [e["chunk_id"] for e in result.entries] == ["a", "n"]  # a=hit 在前、n=miss 垫尾
+    assert result.entries[1].get("literal_boost") == "demote"  # 留痕诊断码（内部键）
+    assert "literal_boost" not in result.entries[0]
+
+
+async def test_literal_boost_drop_removes_miss_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """drop 档：miss 卡剔除不进 entries（不占 ref_no——B15 drop 先例语义）。"""
+    result, _ = await _run_with_boost(monkeypatch, action="drop", vet_state="present")
+    assert [e["chunk_id"] for e in result.entries] == ["a"]
+    assert result.top_k_count == 1
+
+
+async def test_literal_boost_disabled_no_effect_g3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G3：literal_boost_enabled=False（缺省）→ 零重排零标记（现状逐字节——RRF 原序
+    [n, a] 保持）。"""
+    result, _ = await _run_with_boost(
+        monkeypatch, action="demote", vet_state="present", literal_boost_enabled=False
+    )
+    assert [e["chunk_id"] for e in result.entries] == ["n", "a"]  # RRF 原序
+    assert "literal_boost" not in result.entries[0]
+
+
+async def test_literal_boost_requires_vet_checked_and_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """安全侧：term 未检查（vet=None——hitl.literal_vet 未启用）/ state=unknown
+    → 机制不生效（「失败不是零命中」纪律——实现硬约束）。"""
+    result_none, _ = await _run_with_boost(monkeypatch, action="drop", vet_state=None)
+    assert [e["chunk_id"] for e in result_none.entries] == ["n", "a"]
+    result_unknown, _ = await _run_with_boost(monkeypatch, action="drop", vet_state="unknown")
+    assert [e["chunk_id"] for e in result_unknown.entries] == ["n", "a"]
+
+
+async def test_literal_boost_zero_terms_no_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """安全侧：子查询零专名 term → 机制不生效（不把任意卡垫尾/剔除）。"""
+    result, _ = await _run_with_boost(
+        monkeypatch, action="drop", vet_state="present", query="一个普通问题没有任何专名"
+    )
+    assert [e["chunk_id"] for e in result.entries] == ["n", "a"]
+
+
+async def test_literal_boost_absent_vet_clears_subquery_before_boost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """既有 absent 语义不变：state=absent → 该子问题视同空（与 floor OR——literal_boost
+    不改变既有 absent 清空路径）。"""
+    result, _ = await _run_with_boost(monkeypatch, action="demote", vet_state="absent")
+    assert result.entries == []
+    assert result.top_k_count == 0
+
+
+async def test_merge_group_keep_threads_through_gate_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W2 门内接线：retrieve_top_k_single_query 透传 merge 参数 → 同节兄弟块在门内
+    融合序保留 N 张（与供给链同源 rrf_fuse_kb——报告 §8.3 门内 preview 同步注）。"""
+    same_section = [
+        {
+            "chunk_id": "s1",
+            "kb_doc_id": "d1",
+            "content": "同节第一块",
+            "score": 12.0,
+            "heading_path": ["手册", "同章"],
+            "node_id": None,
+            "channel": "bm25",
+        },
+        {
+            "chunk_id": "s2",
+            "kb_doc_id": "d1",
+            "content": "同节第二块",
+            "score": 9.0,
+            "heading_path": ["手册", "同章"],
+            "node_id": None,
+            "channel": "bm25",
+        },
+        {
+            "chunk_id": "s3",
+            "kb_doc_id": "d1",
+            "content": "同节第三块",
+            "score": 5.0,
+            "heading_path": ["手册", "同章"],
+            "node_id": None,
+            "channel": "bm25",
+        },
+    ]
+    retriever = _FakeRetriever(bm25_rows=same_section, vec_rows=[])
+    fake = _FakeRerank([0.2, 0.8])
+    monkeypatch.setattr(kb_gate, "rerank_via_gateway", fake)
+
+    result = await retrieve_top_k_single_query(
+        retriever,
+        "同章节",
+        **_pipeline_kwargs(merge_group_keep=2),
+    )
+    assert [e["chunk_id"] for e in result.entries] == ["s1", "s2"]  # 组内保留前 2 张

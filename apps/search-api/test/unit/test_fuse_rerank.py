@@ -582,3 +582,121 @@ class TestKbOnlyFallbackTrace:
         _stages(monkeypatch)
         update = await fuse_rerank(state)
         assert update.get("errors") is None or update["errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# REQ-074 W1：rerank 输入形态键控（kb.rerank_input / kb.rerank_content_max_chars，
+# nacos-config §3 v1.68——两消费点同批改：供给链 fuse_rerank 与门内 kb_gate preview）
+# ---------------------------------------------------------------------------
+
+
+def _kb_rerank_cand(
+    chunk_id: str,
+    *,
+    title: str = "第一章",
+    heading_path: list[str] | None = None,
+    content: str = "KB 正文内容",
+    score: float = 0.9,
+    url: str | None = None,
+) -> dict[str, Any]:
+    """KB 卡假体（kb_search._candidate_from_row 形态子集——content/heading_path 全带）。"""
+    card: dict[str, Any] = {
+        "chunk_id": chunk_id,
+        "kb_doc_id": "44444444-4444-4444-8444-000000000001",
+        "title": title,
+        "content": content,
+        "snippet": content[:500],
+        "score": score,
+        "origin": "kb",
+        "channel": "bm25",
+        "channel_rank": 1,
+        "search_query_index": 0,
+        "heading_path": heading_path if heading_path is not None else ["示例文档", "第一章"],
+    }
+    if url is not None:
+        card["url"] = url
+    return card
+
+
+class TestRerankInputMode:
+    """W1 rerank 输入=标题+正文截断（键控灰度——缺省 title=现状逐字节 G3）。"""
+
+    async def test_default_title_mode_kb_cards_emit_title_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """G3 缺省锁死：spec 无 rerank_input → KB 卡（带 content/heading）documents
+        仍=「title or url」逐字节（正文不参与）。"""
+        seen = _mock_reranker(monkeypatch, [0.9, 0.5])
+        _sources(monkeypatch)
+        _stages(monkeypatch)
+        candidates = [
+            _kb_rerank_cand("c1", title="检索融合", heading_path=["手册", "检索融合"], content="正文" * 500),
+            _cand("https://w/1", origin="tavily"),
+        ]
+        update = await fuse_rerank(
+            {"fused": candidates, "query": "q", "spec": _spec()}, _config()
+        )
+        assert seen == [["检索融合", "t:https://w/1"]]  # title-only 逐字节（含 web 卡）
+        assert update["degraded"] is False
+
+    async def test_title_content_mode_kb_card_chain_plus_truncated_content(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """title_content 态：KB 卡 documents=「标题链 + 正文前 N 字符」（标题链=heading
+        join " > "；正文截断 N=消费键值）；web 卡维持 title（RQ-074-OQ-03）。"""
+        seen = _mock_reranker(monkeypatch, [0.9, 0.5])
+        _sources(monkeypatch)
+        _stages(monkeypatch)
+        content = "A" * 150
+        candidates = [
+            _kb_rerank_cand("c1", title="外观", heading_path=["A200 手册", "外观"], content=content),
+            _cand("https://w/1", origin="tavily"),
+        ]
+        spec = _spec()
+        spec["kb"]["rerank_input"] = "title_content"
+        spec["kb"]["rerank_content_max_chars"] = 100  # 值域下沿（100~4000）
+        await fuse_rerank({"fused": candidates, "query": "q", "spec": spec}, _config())
+        assert seen == [["A200 手册 > 外观\n" + content[:100], "t:https://w/1"]]
+
+    async def test_title_content_mode_default_max_chars_400(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """title_content 态缺省 N=400（rerank_content_max_chars 键缺失回落契约缺省）。"""
+        seen = _mock_reranker(monkeypatch, [0.9])
+        _sources(monkeypatch)
+        _stages(monkeypatch)
+        content = "字" * 800
+        candidates = [_kb_rerank_cand("c1", heading_path=["手册", "章"], content=content)]
+        spec = _spec()
+        spec["kb"]["rerank_input"] = "title_content"
+        await fuse_rerank({"fused": candidates, "query": "q", "spec": spec}, _config())
+        assert seen == [["手册 > 章\n" + content[:400]]]
+
+    async def test_bogus_rerank_input_falls_back_to_title(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """防御性回落：rerank_input 枚举外（validator 拒收之外的运行面第二道防线）
+        → title 态=现状逐字节。"""
+        seen = _mock_reranker(monkeypatch, [0.9])
+        _sources(monkeypatch)
+        _stages(monkeypatch)
+        candidates = [_kb_rerank_cand("c1", title="检索融合", content="正文")]
+        spec = _spec()
+        spec["kb"]["rerank_input"] = "bogus"
+        await fuse_rerank({"fused": candidates, "query": "q", "spec": spec}, _config())
+        assert seen == [["检索融合"]]
+
+    async def test_title_content_mode_out_of_range_max_chars_falls_back_400(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """防御性回落：rerank_content_max_chars 越界（99）→ 400 缺省。"""
+        seen = _mock_reranker(monkeypatch, [0.9])
+        _sources(monkeypatch)
+        _stages(monkeypatch)
+        content = "字" * 800
+        candidates = [_kb_rerank_cand("c1", heading_path=["手册", "章"], content=content)]
+        spec = _spec()
+        spec["kb"]["rerank_input"] = "title_content"
+        spec["kb"]["rerank_content_max_chars"] = 99
+        await fuse_rerank({"fused": candidates, "query": "q", "spec": spec}, _config())
+        assert seen == [["手册 > 章\n" + content[:400]]]

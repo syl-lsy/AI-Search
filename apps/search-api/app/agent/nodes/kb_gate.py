@@ -42,7 +42,6 @@ from typing import Any, get_args
 import asyncio
 import math
 import re
-import unicodedata
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
@@ -50,16 +49,31 @@ from langgraph.types import Send
 from app.agent.graphs.signals import emit_stage
 from app.agent.guards import TurnCanceledSignal, ensure_not_canceled
 from app.agent.nodes.hitl_override import override_scope_of
-from app.agent.nodes.fuse_rerank import MODEL_MAPPING_CONFIG, rerank_via_gateway
+from app.agent.nodes.fuse_rerank import (
+    MODEL_MAPPING_CONFIG,
+    rerank_document_for,
+    rerank_input_params,
+    rerank_via_gateway,
+)
 from app.agent.nodes.kb_literal_vet import (
     LITERAL_VET_TIMEOUT_S,
+    STEP1_ASCII_MIN_LEN,
+    STEP1_ASCII_RE,
     LiteralVetOutcome,
+    ascii_form_pattern,
+    entry_haystack,
     extract_proper_terms,
-    literal_match_forms,
+    is_ascii_term,
+    literal_entry_hits,
     literal_vet_outcome,
 )
 from app.agent.nodes.kb_search import _candidate_from_row, attach_image_descriptors
-from app.agent.nodes.merge_dedupe import rrf_fuse_kb
+from app.agent.nodes.merge_dedupe import (
+    LiteralBoostParams,
+    MergeQualityParams,
+    merge_quality_params,
+    rrf_fuse_kb,
+)
 from app.agent.safety.content_guard import ContentGuardConfig, filter_candidates
 from app.agent.safety.config import load_content_guard_config
 from app.agent.state import QueryType
@@ -210,6 +224,20 @@ def _literal_observations(
     return outcome.state, outcome.term_count
 
 
+def _literal_boost_params(kb_section: Mapping[str, Any]) -> tuple[bool, str]:
+    """§3 v1.68 `kb.literal_boost` 两键安全读取（REQ-074 W3；validator 拒收之外的
+    运行面第二道防线——畸形回落缺省 false/demote=现状逐字节）。返回 (enabled,
+    action)：enabled 严格布尔（is True）；action 枚举 demote|drop（枚举外回落
+    demote）。"""
+    section = kb_section.get("literal_boost") if isinstance(kb_section, Mapping) else None
+    if not isinstance(section, Mapping):
+        return False, "demote"
+    enabled = section.get("enabled") is True
+    raw_action = section.get("action")
+    action = raw_action if raw_action in ("demote", "drop") else "demote"
+    return enabled, action
+
+
 # ---- 门三段置信带路由（REQ-073/A59，v1.64；zone-OQ-01~14）----
 #
 # 判定零 LLM：分区纯函数（zone_of/round_zone_of）+ step1 片段级字面命中纯函数
@@ -237,11 +265,10 @@ _ZONE_RANK: dict[str, int] = {ZONE_LOW: 0, ZONE_GRAY: 1, ZONE_PURE: 2}
 #: 挂审计 `zones.ladder_ms`）。灰带子问题并发执行（gather），上界与子题数解耦。
 LADDER_TIMEOUT_S = 3.0
 
-#: step1 片段级字面命中的 ASCII term 最短长度（≤3 字符 ASCII term 不参与——
-#: 评审 P1-1：「AI」类短缩写对 said/main 等无关文本的假阳性面过大）
-_STEP1_ASCII_MIN_LEN = 4
-#: 纯 ASCII 字母数字 term 判据（含常见复合分隔符；命中走整词边界）
-_STEP1_ASCII_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\- ]*\Z")
+#: step1 片段级字面命中积木已迁 kb_literal_vet（REQ-074 W3——kb_gate 与 merge_dedupe
+#: 融合段两消费面共用单一事实源；私有名保留为别名=既有调用面零改动）
+_STEP1_ASCII_MIN_LEN = STEP1_ASCII_MIN_LEN
+_STEP1_ASCII_RE = STEP1_ASCII_RE
 
 
 @dataclass(frozen=True)
@@ -257,9 +284,10 @@ class _ZonesConfig:
     gray→弹窗——「0~floor 仍有概率，要问用户」）。
     `vector_pure_min`（v1.65 双轴向量门）= pure 判定的第二必要条件：仅当
     `rerank_top1 ≥ pure_kb_min ∧ 向量 top1 ≥ 本值` 才判 pure；缺键缺省 0.70
-    （种子值——**不做缺键退单轴**，键在节里缺失时运行面取种子）。**阶梯升格路径
-    除外**：step1 字面命中（不要求向量腿）与 step2 加宽重排可把灰带升 pure
-    （契约 zones.ladder v1.66 形态注 / R55 观测面）——上句仅指首轮分区。
+    （种子值——**不做缺键退单轴**，键在节里缺失时运行面取种子）。**阶梯升格路径**：
+    step1 字面命中同样须向量确认（REQ-074 修复轮 P2-3——`_vector_confirms_pure`
+    前提；sim 缺失/未达线 → 不升格、静默退化到 step2 扩档，step2 加宽重排按双轴
+    重判仍可把灰带升 pure——契约 zones.ladder v1.66 形态注 / R55 观测面）。
     """
 
     enabled: bool
@@ -455,24 +483,18 @@ def round_zone_of(zones: Sequence[str]) -> str:
 
 
 def _entry_haystack(entry: Mapping[str, Any]) -> str:
-    """条目匹配文本（content + title + heading_path 联结）——供 step1 字面命中。"""
-    parts = [str(entry.get("content") or ""), str(entry.get("title") or "")]
-    heading = entry.get("heading_path")
-    if isinstance(heading, (list, tuple)):
-        parts.append(" > ".join(str(seg) for seg in heading))
-    return " ".join(parts)
+    """条目匹配文本（单一事实源迁 kb_literal_vet.entry_haystack——REQ-074 W3）。"""
+    return entry_haystack(entry)
 
 
 def _is_ascii_term(term: str) -> bool:
-    """纯 ASCII 字母数字形态 term（走整词边界 + 最短长度门槛）。"""
-    return bool(_STEP1_ASCII_RE.match(term))
+    """纯 ASCII term 判定（单一事实源迁 kb_literal_vet.is_ascii_term）。"""
+    return is_ascii_term(term)
 
 
 def _ascii_form_pattern(form: str) -> re.Pattern[str]:
-    """ASCII 匹配形的整词边界正则（边界=ASCII 字母数字；`said`/`main` 内 `ai` 不命中）。"""
-    return re.compile(
-        rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])"
-    )
+    """ASCII 匹配形整词边界正则（单一事实源迁 kb_literal_vet.ascii_form_pattern）。"""
+    return ascii_form_pattern(form)
 
 
 def literal_hit_in_entries(
@@ -489,30 +511,13 @@ def literal_hit_in_entries(
     字符 ASCII term 不参与 step1）；中文/混合 term 维持子串匹配（中文无词边界，
     `extract_proper_terms` 已注记无引号专名探测盲区）。**不依赖
     `hitl.literal_vet.enabled`**（阶梯自持，zone-OQ-03）。
+
+    **REQ-074 W3 逐条目重构**：原「条目拼接后单 bool」改为 `literal_entry_hits`
+    逐条目判定后按任一条目命中接线（消费面语义不变——拼接 `\\n` 分隔本就阻断跨
+    条目边界匹配，逐条目归一仅消除拼接形态的退化歧义）；逐条目粒度同时服务
+    `kb.literal_boost` 融合段 demote/drop（kb_gate 与 merge_dedupe 单一事实源）。
     """
-    if not terms or not entries:
-        return False
-    haystack = unicodedata.normalize(
-        "NFKC", "\n".join(_entry_haystack(entry) for entry in entries)
-    ).casefold()
-    if not haystack.strip():
-        return False
-    for term in terms:
-        stripped = str(term).strip()
-        if not stripped:
-            continue
-        ascii_term = _is_ascii_term(stripped)
-        if ascii_term and len(stripped) < _STEP1_ASCII_MIN_LEN:
-            continue  # 短 ASCII term 不参与（假阳性面过大）
-        for form in literal_match_forms(term):
-            if not form:
-                continue
-            if ascii_term:
-                if _ascii_form_pattern(form).search(haystack):
-                    return True
-            elif form in haystack:
-                return True
-    return False
+    return any(literal_entry_hits(terms, entries))
 
 
 @dataclass(frozen=True)
@@ -579,6 +584,15 @@ async def _evaluate_zones_ladder(
     rerank 达 pure 线但向量门不足/缺分 → gray 弹窗。step2 扩档同样按双轴重判
     （扩档向量腿照常检索，`top1_vector_sim` 随 widen 结果携带）；step2 降格下界
     （`noise_floor_rerank`）与低带不进阶梯的守卫均不变。
+
+    **step1 升格加向量前提（REQ-074 修复轮 P2-3 / P2-A 用户裁决）**：step1 字面
+    命中不再单独升 pure——须 `_vector_confirms_pure(top1_vector_sim,
+    vector_pure_min)` 同时成立（双轴运行点下 step1 曾是唯一的向量门旁路；W3
+    literal_boost 翻键后 demote/drop 会把字面命中卡前置进 preview 窗、使
+    literal_hit 近乎恒真，系统性放大该旁路）。**sim 缺失（None）→ 不升格**（保守
+    方向）——向量腿静默退化到 step2 扩档（step2 自身按双轴重判，通道可用时仍能
+    升 pure）。挡下时审计 `ladder.step1="vector_blocked"`（与 hit/miss 并列的加值，
+    既有键集不变——analyze_hitl_shadow.py 按值计数只读兼容，用于统计挡下率）。
     """
     started = perf_counter()
     base_zones: list[str] = [
@@ -597,6 +611,7 @@ async def _evaluate_zones_ladder(
     zone_srcs: list[str] = ["base"] * len(results)
     enriched_results: list[GateQueryResult] = list(results)
     step1_any_hit = False
+    step1_any_vector_blocked = False  # P2-3：字面命中但向量门挡下（可区分 trace）
     step2_outcomes: list[str] = []
     # 灰带子问题（阶梯唯一作用域——用户裁决①）；并发执行（P2-7）
     gray_indices = [
@@ -604,12 +619,27 @@ async def _evaluate_zones_ladder(
     ]
 
     async def _ladder_one(idx: int) -> tuple[int, str, str, GateQueryResult | None]:
-        """单子问题阶梯：step1 命中即升 pure，否则 step2 扩档。返回
-        (idx, step1, step2, widened)；step2 失败/通道失败返回 failed。"""
+        """单子问题阶梯：step1 命中且向量确认即升 pure，否则 step2 扩档。返回
+        (idx, step1, step2, widened)；step2 失败/通道失败返回 failed。
+
+        **REQ-074 修复轮 P2-3（P2-A 用户裁决）**：step1 升格加向量前提——
+        `literal_hit ∧ _vector_confirms_pure(top1_vector_sim, vector_pure_min)` 才
+        升 pure；向量门挡下（sim < min）/向量腿缺失（sim=None）→ **不升格**（保守
+        方向，落 step2 扩档；step1 静默退化、step2 仍可用）。step1 取值域
+        `hit | miss | vector_blocked`（`vector_blocked`=字面命中但向量门挡下，
+        供 analyze_hitl_shadow.py 统计挡下率——加值不改既有键）。
+        """
         terms = extract_proper_terms(str(queries[idx]), stoplist=stoplist)
         # 命中面=rerank 后 preview 子集（评审 P1-1：收窄到与答案供给同批条目）
+        step1_trace = "miss"
         if literal_hit_in_entries(terms, results[idx].preview_entries):
-            return idx, "hit", "skipped", None
+            if _vector_confirms_pure(
+                results[idx].top1_vector_sim, zones_cfg.vector_pure_min
+            ):
+                return idx, "hit", "skipped", None
+            # 字面命中但向量前提不成立：升格被挡，走 step2（与 miss 同一出口，
+            # 仅审计 trace 可区分——不改变 step2 行为面）
+            step1_trace = "vector_blocked"
         try:
             widened = await widen_pass(idx, str(queries[idx]))
         except Exception as exc:  # noqa: BLE001 —— 阶梯失败=升弹窗（多弹一次窗）
@@ -623,9 +653,9 @@ async def _evaluate_zones_ladder(
                 graph=graph,
                 node="kb_gate",
             ).warning()
-            return idx, "miss", "failed", None
+            return idx, step1_trace, "failed", None
         if widened.status == "channel_failed":
-            return idx, "miss", "failed", None
+            return idx, step1_trace, "failed", None
         if widened.top_k_count == 0:
             new_zone = _ZONE_EMPTY
         elif widened.top1_rerank is None:
@@ -640,10 +670,10 @@ async def _evaluate_zones_ladder(
                 vector_pure_min=zones_cfg.vector_pure_min,
             )
         if new_zone == ZONE_PURE:
-            return idx, "miss", "upgraded", widened
+            return idx, step1_trace, "upgraded", widened
         if new_zone == _ZONE_EMPTY:
             # 扩档零命中/被地板清空 → 视同空
-            return idx, "miss", "dropped", None
+            return idx, step1_trace, "dropped", None
         # ZONE_LOW：2026-12-09 用户裁决 step2 降格拆分——只看 rerank top1（zone-OQ-10，
         # 不要求向量腿同判）：`< noise_floor_rerank`（地板之下）→ 降格视同空；
         # `[noise_floor_rerank, gray_min)` → 维持 gray→弹窗（扩档已给 KB 第二次机会，
@@ -652,8 +682,8 @@ async def _evaluate_zones_ladder(
             widened.top1_rerank is not None
             and widened.top1_rerank < zones_cfg.noise_floor_rerank
         ):
-            return idx, "miss", "dropped", None
-        return idx, "miss", "stayed", widened  # [floor, gray) → 维持弹窗
+            return idx, step1_trace, "dropped", None
+        return idx, step1_trace, "stayed", widened  # [floor, gray) → 维持弹窗
 
     if zones_cfg.ladder_enabled and gray_indices:
         try:
@@ -680,6 +710,8 @@ async def _evaluate_zones_ladder(
                 zone_srcs[idx] = "literal"
                 step1_any_hit = True
                 continue
+            if step1_trace == "vector_blocked":
+                step1_any_vector_blocked = True
             if step2_trace == "upgraded" and widened is not None:
                 final_zones[idx] = ZONE_PURE
                 zone_srcs[idx] = "widen"
@@ -706,7 +738,14 @@ async def _evaluate_zones_ladder(
     if not zones_cfg.ladder_enabled or not gray_indices:
         step1_trace, step2_trace = "off", "off"
     else:
-        step1_trace = "hit" if step1_any_hit else "miss"
+        # P2-3：step1 取值域 hit | vector_blocked | miss（hit 优先；挡下率由
+        # analyze_hitl_shadow.py 按值计数——只读兼容加值，审计键集不变）
+        if step1_any_hit:
+            step1_trace = "hit"
+        elif step1_any_vector_blocked:
+            step1_trace = "vector_blocked"
+        else:
+            step1_trace = "miss"
         if "upgraded" in step2_outcomes:
             step2_trace = "upgraded"
         elif "dropped" in step2_outcomes:
@@ -752,7 +791,7 @@ async def _evaluate_zones_ladder(
 
 @dataclass(frozen=True)
 class _PendingLiteralVet:
-    """并行字面验证腿的待取结果（P2-3 修复轮）。
+    """并行字面验证腿的待取结果（并发共享 task 修复轮）。
 
     `_run_literal_vet` 以共享任务与检索扇出同窗并发；每个子问题在检索重活完成后
     从**同一任务**取自己的 outcome（await 共享 Task 幂等）——等待重叠在检索耗时
@@ -884,6 +923,14 @@ async def retrieve_top_k_single_query(
     noise_floor: Mapping[str, Any] | None = None,
     guards: ContentGuardConfig | None = None,
     literal_vet: LiteralVetOutcome | _PendingLiteralVet | None = None,
+    rerank_input: str = "title",
+    rerank_content_max_chars: int = 400,
+    merge_group_keep: int = 1,
+    merge_image_exempt: bool = False,
+    sibling_attach_max: int = 0,
+    literal_boost_enabled: bool = False,
+    literal_boost_action: str = "demote",
+    literal_boost_stoplist: Sequence[str] = (),
 ) -> GateQueryResult:
     """单 query「检索到 Top K」可复用管线（门节点消费；kb_search 共享形态）。
 
@@ -893,10 +940,24 @@ async def retrieve_top_k_single_query(
     非空时仅 preview 子集 rerank（OQ-10）→ 多信号地板判定（视同空则清空条目）→
     专名字面验证（`literal_vet.state=="absent"` 同样清空——与地板 OR 关系）。
 
+    **REQ-074 检索质量键组（§3 v1.68，全部键控缺省=现状逐字节 G3）**：
+    - `rerank_input`/`rerank_content_max_chars`（W1）：门内 preview rerank documents
+      形态——title 态（缺省）=「title or url」逐字节；title_content 态=「标题链+
+      正文前 N 字符」（与供给链 fuse_rerank 同批切换——调研 §5.3② 防两套口径）；
+    - `merge_group_keep`/`merge_image_exempt`/`sibling_attach_max`（W2）：融合段
+      rrf_fuse_kb 组内保留/豁免/挂接（报告 §8.3 门内 preview 同步注——门与供给
+      同源 rrf_fuse_kb 自动同形）；
+    - `literal_boost_*`（W3）：专名必现降权/剔除——**安全侧硬约束**：子查询零
+      term / term 未检查（literal_vet 未启用=None）/ `literal_vet.state != present`
+      → 机制不生效（构造 LiteralBoostParams 才传入 rrf_fuse_kb）；启用时字面验证
+      在融合段之前提前取结果（await 共享任务幂等——并发共享 task 修复轮），
+      缺省路径取结果时点不变（逐字节）。
+
     失败语义：全部启用通道失败 → `status="channel_failed"`（不判无）；rerank 失败
     → 异常上抛（R38——调用方回落现状 hybrid）；单通道失败 → 成功通道结果照常
     （部分成功≠未知）。`literal_vet=None`（未启用）=零行为面（G3 现状逐字节）；
-    传 `_PendingLiteralVet`（门并发面）时仅在判定出口 await 共享任务（P2-3）。
+    传 `_PendingLiteralVet`（门并发面）时仅在判定出口 await 共享任务（并发共享
+    task 修复轮）。
     """
     weights = _weights_or_default(type_weights)
 
@@ -949,12 +1010,43 @@ async def retrieve_top_k_single_query(
         if finite_scores:
             top1_vector_sim = max(finite_scores)
 
-    fused = rrf_fuse_kb(kept, rrf_k=rrf_k, kb_fuse_top_k=kb_fuse_top_k, weights=weights)
+    # REQ-074 W3（§3 v1.68）：专名必现融合段——安全侧前置（零 term / term 未检查 /
+    # state != present → None=不生效）；启用时字面验证提前取结果（await 共享任务
+    # 幂等——并发共享 task），缺省路径取结果时点不变
+    literal_boost_filter: LiteralBoostParams | None = None
+    literal_boost_outcome: LiteralVetOutcome | None = None
+    if literal_boost_enabled:
+        literal_boost_outcome = await _resolve_literal_vet(literal_vet)
+        boost_terms = extract_proper_terms(query, stoplist=literal_boost_stoplist)
+        if (
+            literal_boost_outcome is not None
+            and literal_boost_outcome.state == "present"
+            and boost_terms
+        ):
+            literal_boost_filter = LiteralBoostParams(
+                action=literal_boost_action if literal_boost_action in ("demote", "drop") else "demote",
+                terms=boost_terms,
+            )
+
+    fused = rrf_fuse_kb(
+        kept,
+        rrf_k=rrf_k,
+        kb_fuse_top_k=kb_fuse_top_k,
+        weights=weights,
+        merge_params=MergeQualityParams(
+            merge_group_keep=merge_group_keep,
+            merge_image_exempt=merge_image_exempt,
+            sibling_attach_max=sibling_attach_max,
+        ),
+        literal_boost=literal_boost_filter,
+    )
 
     if not fused:
         # A3 硬约束：RRF 空=判空、跳过 rerank（空 documents 裸调=网关 400）
         literal_state, literal_terms = _literal_observations(
-            await _resolve_literal_vet(literal_vet)
+            literal_boost_outcome
+            if literal_boost_enabled
+            else await _resolve_literal_vet(literal_vet)
         )
         return GateQueryResult(
             status="ok",
@@ -971,7 +1063,12 @@ async def retrieve_top_k_single_query(
     # OQ-10：只 rerank 预览所需少量条目（cap=preview_count，validator 值域 1~5）
     cap = max(1, int(preview_rerank_cap))
     subset = fused[:cap]
-    documents = [str(item.get("title") or item.get("url") or "") for item in subset]
+    # REQ-074 W1：documents 形态键控（§3 v1.68）——title 态（缺省）=「title or url」
+    # 逐字节；title_content 态 KB 卡=「标题链+正文前 N 字符」（与供给链同批切换）
+    documents = [
+        rerank_document_for(item, mode=rerank_input, max_chars=rerank_content_max_chars)
+        for item in subset
+    ]
     scores = await rerank_via_gateway(
         query, documents, model_alias=rerank_alias, timeout_s=rerank_timeout_s
     )
@@ -1002,8 +1099,13 @@ async def retrieve_top_k_single_query(
     )
     # 专名字面验证腿（REQ-071 A 段）：absent → 该子问题视同空（与地板 OR 关系）；
     # 与 floor 同一出口（entries/preview 清空、top_k_count=0），verdict 聚合照常。
-    # P2-3：并发面在此取共享任务结果（检索重活已先完成，等待重叠在扇出内）。
-    literal_outcome = await _resolve_literal_vet(literal_vet)
+    # 并发共享 task：并发面在此取共享任务结果（检索重活已先完成，等待重叠在扇出内）；
+    # REQ-074 W3：literal_boost 启用时结果已提前取（同一共享任务 await 幂等）——复用。
+    literal_outcome = (
+        literal_boost_outcome
+        if literal_boost_enabled
+        else await _resolve_literal_vet(literal_vet)
+    )
     literal_absent = literal_outcome is not None and literal_outcome.state == "absent"
     empty = floored or literal_absent
     literal_state, literal_terms = _literal_observations(literal_outcome)
@@ -1199,7 +1301,13 @@ def _materialize_previews(
 def _dedupe_candidates(results: Sequence[GateQueryResult]) -> list[dict[str, Any]]:
     """阶段 2 复用候选：各子问题 RRF 融合条目并集按 chunk_id 去重（同 chunk 跨子
     问题留最高融合分——约束④「门内 TopK 并集按 chunk_id 去重注入 candidates」），
-    融合分降序（KB-only 注入后 merge_dedupe 按供给序消费）。"""
+    融合分降序（KB-only 注入后 merge_dedupe 按供给序消费）。
+
+    **P3-8（修复轮）持久化载荷净化**：装配出口剥离内部诊断键 `literal_boost`
+    （merge_dedupe demote 留痕；grep 实证载荷下游零消费方——本函数是 payload
+    `kb_candidates` 与 pure 轮 `state.candidates` 的单一装配出口）。剥离只在出口
+    浅拷贝时进行：门内 preview/step1 判定链与 boost 过滤仍消费原条目，零影响。
+    """
     best: dict[str, dict[str, Any]] = {}
     for result in results:
         for entry in result.entries:
@@ -1208,7 +1316,9 @@ def _dedupe_candidates(results: Sequence[GateQueryResult]) -> list[dict[str, Any
             if current is None or float(entry.get("score") or 0.0) > float(
                 current.get("score") or 0.0
             ):
-                best[chunk_id] = entry
+                clean = dict(entry)
+                clean.pop("literal_boost", None)
+                best[chunk_id] = clean
     return sorted(best.values(), key=lambda e: float(e.get("score") or 0.0), reverse=True)
 
 
@@ -1370,6 +1480,13 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
     )
     rerank_timeout = float(kb_section.get("rerank_timeout_s") or 2)
     guard_cfg = load_content_guard_config(spec)
+    # REQ-074 检索质量键组（§3 v1.68——全部键控缺省=现状逐字节 G3）：W1 rerank 输入
+    # 形态两键 + W2 归并段三键 + W3 专名必现两键；stoplist 与 hitl.literal_vet 同源
+    # （P2-9 同一读取面——boost term 提取与字面验证同词汇表，防两套口径）
+    rerank_mode, rerank_max_chars = rerank_input_params(kb_section)
+    merge_keys = merge_quality_params(kb_section)
+    boost_enabled, boost_action = _literal_boost_params(kb_section)
+    _, boost_stoplist = _literal_vet_params(hitl.get("literal_vet"))
     if retriever is None:
         # 装配缺失（灰度安全同 kb_search kb_retriever_unwired 判读）→ 回落现状 hybrid
         AgentLog(
@@ -1387,7 +1504,7 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
     try:
         semaphore = asyncio.Semaphore(GATE_CONCURRENCY_LIMIT)
         # 专名字面验证（REQ-071 A 段）：一轮合并一次 pg 查询（启用时）；失败/超时
-        # =unknown 不判空。**P2-3：与检索扇出同窗并发**（共享任务——各子问题在
+        # =unknown 不判空。**并发共享 task：与检索扇出同窗并发**（共享任务——各子问题在
         # 检索重活后按 index 取结果；门段 wall 不再无条件叠加字面步）
         literal_task = asyncio.create_task(
             _run_literal_vet(
@@ -1418,13 +1535,24 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
                     noise_floor=hitl.get("noise_floor"),
                     guards=guard_cfg,
                     literal_vet=_PendingLiteralVet(literal_task, index),
+                    rerank_input=rerank_mode,
+                    rerank_content_max_chars=rerank_max_chars,
+                    merge_group_keep=merge_keys.merge_group_keep,
+                    merge_image_exempt=merge_keys.merge_image_exempt,
+                    sibling_attach_max=merge_keys.sibling_attach_max,
+                    literal_boost_enabled=boost_enabled,
+                    literal_boost_action=boost_action,
+                    literal_boost_stoplist=boost_stoplist,
                 )
 
         async def _widen_pass(index: int, query: str) -> GateQueryResult:
             """step2 加宽召回重排（REQ-073/A59 zone-OQ-04）：per_query_top_k × mult
             且 rerank 截取同步放宽到 `min(widen_rerank_cap, kb_fuse_top_k)`——
-            否则多召回的条目进不了 rerank、扩档白做。其余参数与首轮同源（语义不变）。
-            """
+            否则多召回的条目进不了 rerank、扩档白做。其余参数与首轮同源（语义不变，
+            REQ-074 检索质量键组共源——W1/W2/W3 全批同源生效面：加宽轮与首轮同一
+            literal task（P2-2 修复，幂等 await）→ W3 boost 在加宽轮同样生效；
+            加宽轮排序口径与首轮一致（同参 + 同 boost）。**P3-7 注**：扩档若未来补
+            字面验证（而非复用共享 task），须同步 boost 口径，防两轮两套标记面）。"""
             async with semaphore:
                 return await retrieve_top_k_single_query(
                     retriever,
@@ -1443,7 +1571,21 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
                     preview_rerank_cap=min(zones_cfg.widen_rerank_cap, base_fuse_top_k),
                     noise_floor=hitl.get("noise_floor"),
                     guards=guard_cfg,
-                    literal_vet=None,
+                    # P2-2 修复：字面 task 已由首轮扇出完成（done 才放行——防
+                    # finally 收口后的 cancel 路径），同一 task+index await 幂等
+                    literal_vet=(
+                        _PendingLiteralVet(literal_task, index)
+                        if literal_task is not None and literal_task.done()
+                        else None
+                    ),
+                    rerank_input=rerank_mode,
+                    rerank_content_max_chars=rerank_max_chars,
+                    merge_group_keep=merge_keys.merge_group_keep,
+                    merge_image_exempt=merge_keys.merge_image_exempt,
+                    sibling_attach_max=merge_keys.sibling_attach_max,
+                    literal_boost_enabled=boost_enabled,
+                    literal_boost_action=boost_action,
+                    literal_boost_stoplist=boost_stoplist,
                 )
 
         results = list(await asyncio.gather(*(_one(i, q) for i, q in enumerate(queries))))
@@ -1458,7 +1600,7 @@ async def kb_gate(state: Any, config: RunnableConfig | None = None) -> dict[str,
             "errors": [_gate_error("hitl_gate_error", {"stage": "kb_gate"})],
         }
     finally:
-        # P2-3：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
+        # 并发共享 task：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
         if literal_task is not None:
             _settle_pending_literal_task(literal_task)
     gate_ms = int((perf_counter() - started) * 1000)
@@ -1826,6 +1968,11 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
     )
     rerank_timeout = float(kb_section.get("rerank_timeout_s") or 2)
     guard_cfg = load_content_guard_config(spec)
+    # REQ-074 检索质量键组（§3 v1.68，deep 门同构共源——缺省全=现状逐字节 G3）
+    rerank_mode, rerank_max_chars = rerank_input_params(kb_section)
+    merge_keys = merge_quality_params(kb_section)
+    boost_enabled, boost_action = _literal_boost_params(kb_section)
+    _, boost_stoplist = _literal_vet_params(hitl.get("literal_vet"))
     if retriever is None:
         AgentLog(
             message="deep_kb_gate kb_retriever 未注入——回落现状路径",
@@ -1842,7 +1989,7 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
     try:
         semaphore = asyncio.Semaphore(GATE_CONCURRENCY_LIMIT)
         # 专名字面验证（REQ-071 A 段，deep 门同构）：一轮合并一次 pg 查询。
-        # P2-3：与检索扇出同窗并发（共享任务——各子问题检索重活后按 index 取结果）
+        # 并发共享 task：与检索扇出同窗并发（共享任务——各子问题检索重活后按 index 取结果）
         literal_task = asyncio.create_task(
             _run_literal_vet(
                 hitl.get("literal_vet"),
@@ -1872,13 +2019,23 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
                     noise_floor=hitl.get("noise_floor"),
                     guards=guard_cfg,
                     literal_vet=_PendingLiteralVet(literal_task, index),
+                    rerank_input=rerank_mode,
+                    rerank_content_max_chars=rerank_max_chars,
+                    merge_group_keep=merge_keys.merge_group_keep,
+                    merge_image_exempt=merge_keys.merge_image_exempt,
+                    sibling_attach_max=merge_keys.sibling_attach_max,
+                    literal_boost_enabled=boost_enabled,
+                    literal_boost_action=boost_action,
+                    literal_boost_stoplist=boost_stoplist,
                 )
 
         async def _widen_pass(index: int, subtopic: str) -> GateQueryResult:
             """step2 加宽召回重排（REQ-073/A59 zone-OQ-04，与 fast 同形）：per_query_top_k
             ×mult 且 rerank 截取同步放宽到 `min(widen_rerank_cap, kb_fuse_top_k)`；
             其余参数与首轮同源（deep 探针管线与 fast 同一 retrieve_top_k_single_query，
-            无形态差异——零降级方案需求）。
+            无形态差异——零降级方案需求）。**P2-2/P3-7（deep 侧同修）**：共享 literal
+            task 的该子课题 outcome 传入加宽轮（done 才放行）→ W3 boost 与首轮同一
+            口径（扩档若未来补字面验证须同步 boost，防两轮两套标记面）。
             """
             async with semaphore:
                 return await retrieve_top_k_single_query(
@@ -1898,7 +2055,21 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
                     preview_rerank_cap=min(zones_cfg.widen_rerank_cap, base_fuse_top_k),
                     noise_floor=hitl.get("noise_floor"),
                     guards=guard_cfg,
-                    literal_vet=None,
+                    # P2-2 修复（deep 同修）：共享 literal task 该子课题 outcome
+                    # （done 才放行；同一 task+index await 幂等）
+                    literal_vet=(
+                        _PendingLiteralVet(literal_task, index)
+                        if literal_task is not None and literal_task.done()
+                        else None
+                    ),
+                    rerank_input=rerank_mode,
+                    rerank_content_max_chars=rerank_max_chars,
+                    merge_group_keep=merge_keys.merge_group_keep,
+                    merge_image_exempt=merge_keys.merge_image_exempt,
+                    sibling_attach_max=merge_keys.sibling_attach_max,
+                    literal_boost_enabled=boost_enabled,
+                    literal_boost_action=boost_action,
+                    literal_boost_stoplist=boost_stoplist,
                 )
 
         results = list(await asyncio.gather(*(_one(i, s) for i, s in enumerate(subtopics))))
@@ -1913,7 +2084,7 @@ async def deep_kb_gate(state: Any, config: RunnableConfig | None = None) -> dict
             "errors": [_gate_error("hitl_gate_error", {"stage": "kb_gate"})],
         }
     finally:
-        # P2-3：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
+        # 并发共享 task：扇出异常/取消时收口共享字面验证任务（成功路径各子问题已 await）
         if literal_task is not None:
             _settle_pending_literal_task(literal_task)
     gate_ms = int((perf_counter() - started) * 1000)

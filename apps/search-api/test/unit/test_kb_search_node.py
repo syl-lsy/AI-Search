@@ -340,3 +340,60 @@ async def test_retriever_unwired_errors_not_crash(monkeypatch: pytest.MonkeyPatc
     assert update["candidates"] == []
     reasons = [e["reason"] for e in update["errors"]]
     assert reasons == ["kb_retriever_unwired"]
+
+
+# ---------------------------------------------------------------------------
+# REQ-074 W2：候选透传 caption 识别标记（kind/image_id 键可省——行有才带，
+# 普通行零新键=候选逐字节现状）
+# ---------------------------------------------------------------------------
+
+
+def test_candidate_from_row_passes_kind_and_image_id_when_present():
+    from app.agent.nodes.kb_search import _candidate_from_row
+
+    card = _candidate_from_row(
+        {
+            "chunk_id": "c1",
+            "kb_doc_id": "d1",
+            "content": "caption 文本",
+            "score": 0.9,
+            "heading_path": ["示例文档", "第一章"],
+            "node_id": "loc:blk:1",
+            "channel": "bm25",
+            "kind": "image",
+        },
+        query_index=0,
+        rank=1,
+    )
+    assert card["kind"] == "image"
+
+    plain = _candidate_from_row(
+        {
+            "chunk_id": "c2",
+            "kb_doc_id": "d1",
+            "content": "普通文本",
+            "score": 0.8,
+            "heading_path": ["示例文档", "第一章"],
+            "node_id": "loc:blk:2",
+            "channel": "bm25",
+        },
+        query_index=0,
+        rank=2,
+    )
+    assert "kind" not in plain and "image_id" not in plain  # 无标记不伪造（G3）
+
+    with_image = _candidate_from_row(
+        {
+            "chunk_id": "c3",
+            "kb_doc_id": "d1",
+            "content": "caption 文本",
+            "score": 0.7,
+            "heading_path": ["示例文档", "第一章"],
+            "node_id": "loc:blk:3",
+            "channel": "vector",
+            "image_id": "aaaaaaaa-1111-4222-8222-000000000009",
+        },
+        query_index=0,
+        rank=3,
+    )
+    assert with_image["image_id"] == "aaaaaaaa-1111-4222-8222-000000000009"

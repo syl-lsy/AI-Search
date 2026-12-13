@@ -57,12 +57,15 @@ class _FakeRetriever:
         per_query_bm25: list[list[dict[str, Any]]] | None = None,
         per_query_vec: list[list[dict[str, Any]]] | None = None,
         widen_bm25: list[list[dict[str, Any]]] | None = None,
+        literal_present: bool = True,
     ) -> None:
         self.per_query_bm25 = per_query_bm25 or []
         self.per_query_vec = per_query_vec or []
         self.widen_bm25 = widen_bm25
+        self.literal_present = literal_present
         self.bm25_calls = 0
         self.vec_calls = 0
+        self.literal_calls = 0
 
     async def bm25_search(self, query: str, *, user_id: Any, k: int) -> list[dict[str, Any]]:
         idx = self.bm25_calls
@@ -79,6 +82,13 @@ class _FakeRetriever:
         if self.widen_bm25 is not None and idx >= len(self.per_query_vec):
             return []
         return list(self.per_query_vec[idx]) if idx < len(self.per_query_vec) else []
+
+    async def literal_exists_batch(
+        self, terms_per_query: Any, *, user_id: Any = None
+    ) -> list[bool]:
+        """专名字面验证假体（REQ-071 A 段；P2-2 加宽轮 boost 面依赖 vet=present）。"""
+        self.literal_calls += 1
+        return [self.literal_present] * len(list(terms_per_query))
 
 
 class _FakeRerank:
@@ -426,16 +436,17 @@ async def test_zones_enforce_low_band_bypasses_ladder_direct_popup(
 async def test_zones_enforce_gray_step1_literal_hit_upgrades_pure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """灰带（0.85）+ step1 片段级字面命中（专名出现在 rerank 后 preview 条目）→ 升 pure。"""
+    """灰带（0.85）+ step1 片段级字面命中 + **向量腿确认（0.75 ≥ 0.70）** → 升 pure
+    （REQ-074 修复轮 P2-3：step1 升格加向量前提后，「现状保持」臂）。"""
     retriever = _FakeRetriever(
         per_query_bm25=[
             [_row("x", channel="bm25", score=10.0, content="DeepSeek-R1 是推理模型")]
         ],
         per_query_vec=[
-            [_row("x", channel="vector", score=0.6, content="DeepSeek-R1 是推理模型")]
+            [_row("x", channel="vector", score=0.75, content="DeepSeek-R1 是推理模型")]
         ],
     )
-    # 仅首轮一次 rerank（step1 命中即升格，无 step2 调用）
+    # 仅首轮一次 rerank（step1 命中且向量确认即升格，无 step2 调用）
     monkeypatch.setattr(kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85]]))
     monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
     monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
@@ -448,6 +459,40 @@ async def test_zones_enforce_gray_step1_literal_hit_upgrades_pure(
     assert audit["zones"]["zone"] == "pure"
     assert audit["zones"]["ladder"] == {"step1": "hit", "step2": "skipped"}
     assert audit["subqueries"][0]["zone_src"] == "literal"
+
+
+async def test_zones_enforce_gray_step1_literal_hit_vector_blocked_falls_to_step2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3 节点级：灰带（0.85）+ 字面命中但向量腿 0.60 < 0.70 → **不升格**，
+    审计 step1=`vector_blocked`、走 step2 扩档（扩档零向量 → rerank 0.96 仍 gray
+    → stayed → 弹窗）。Q067 类活体标本（KB 无答案被字面误升 pure 直答）的锁面。"""
+    retriever = _FakeRetriever(
+        per_query_bm25=[
+            [_row("x", channel="bm25", score=10.0, content="DeepSeek-R1 是推理模型")]
+        ],
+        per_query_vec=[
+            [_row("x", channel="vector", score=0.60, content="DeepSeek-R1 是推理模型")]
+        ],
+        widen_bm25=[[_row("y", channel="bm25", score=9.0, content="扩档命中")]],
+    )
+    # 首轮 0.85（gray），step2 扩档 0.96（rerank 达 pure 线但扩档零向量 → gray）
+    monkeypatch.setattr(
+        kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85], [0.96]])
+    )
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await kb_gate(
+        _state(_spec(zones=_zones()), ["DeepSeek-R1 是什么"]), _config(retriever)
+    )
+    assert update["kb_gate_action"] == "await"  # 不直答（向量前提挡下）
+    assert retriever.bm25_calls == 2  # step2 真跑
+    audit = update["kb_gate_audit"]
+    assert audit["zones"]["ladder"]["step1"] == "vector_blocked"
+    assert audit["zones"]["ladder"]["step2"] == "stayed"
+    assert audit["zones"]["zone"] == "gray"
+    assert audit["subqueries"][0]["zone_src"] == "widen"
 
 
 async def test_zones_step1_matches_preview_subset_only(
@@ -834,6 +879,164 @@ async def test_zones_enforce_popup_excludes_downgraded_candidates(
     preview_ids = {p["chunk_id"] for p in update["kb_gate_previews"]}
     assert payload_ids and not payload_ids & {"x", "x2"}
     assert preview_ids and not preview_ids & {"x", "x2"}
+
+
+# ---- P2-2 加宽轮 literal_boost 生效（fast 门；deep 同构共源）+ P3-7 排序口径一致 ----
+#
+# 现态缺陷：两处 _widen_pass 传 literal_vet=None → retrieve_top_k_single_query 的
+# boost 前置判 outcome=None 不生效——W3 只在首轮生效，加宽结果在 upgraded/stayed
+# 时整体替换子问题候选，首轮判过的专名卡无标记回流。修法=把共享 literal task 的
+# 该子问题 index outcome 传入加宽轮（await 幂等）。
+
+
+def _boost_spec(*, action: str = "demote", zones: dict[str, Any] | None = None) -> dict[str, Any]:
+    spec = _spec(zones=zones)
+    spec["kb"]["literal_boost"] = {"enabled": True, "action": action}
+    spec["hitl"]["literal_vet"] = {"enabled": True, "stoplist": []}
+    return spec
+
+
+def _boost_retriever() -> _FakeRetriever:
+    """首轮单卡灰带（x）；加宽轮两卡 n（miss，RRF rank1）/ a（A200 命中，rank2）——
+    demote 后序反转为 [a, n]（可证加宽轮 boost 生效）；加宽向量 0.85 双轴确认。"""
+    return _FakeRetriever(
+        # 首轮卡 x 含专名（drop 档下保底不空——否则基轮判空不进阶梯）
+        per_query_bm25=[[_row("x", channel="bm25", score=10.0, content="A200 概要介绍")]],
+        per_query_vec=[
+            [_row("x", channel="vector", score=0.60, content="无关正文")],
+            # 加宽向量腿独立 chunk z（RRF 序 [n, a, z]：type_weights 0.7/0.3 下
+            # a 的 bm25 腿分高于 z 的向量腿——a 不在首位，demote 可证）
+            [_row("z", channel="vector", score=0.85, content="无关正文")],
+        ],
+        widen_bm25=[
+            [
+                _row("n", channel="bm25", score=12.0, content="完全无关的正文", title="其他"),
+                _row("a", channel="bm25", score=9.0, content="A200 机身采用银灰色金属", title="A200"),
+            ]
+        ],
+    )
+
+
+async def test_widen_pass_literal_boost_demote_applies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-2：加宽轮 miss 卡带 boost 标记参与 demote——扩档预览序从 RRF 序
+    [n, a, z] 反转为 [a, n, z]（命中卡前置），不再出现「首轮判过、加宽轮回流
+    无标记」。"""
+    retriever = _boost_retriever()
+    monkeypatch.setattr(
+        kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85], [0.96, 0.96, 0.96]])
+    )
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await kb_gate(
+        _state(_boost_spec(action="demote", zones=_zones()), ["A200 是什么样的？"]), _config(retriever)
+    )
+    assert update["kb_gate_action"] == "pure_kb"  # 扩档双轴升格（加宽轮跑了两趟检索）
+    assert retriever.bm25_calls == 2
+    assert [p["chunk_id"] for p in update["kb_gate_previews"]] == ["a", "n", "z"]
+
+
+async def test_widen_pass_literal_boost_drop_applies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-2 drop 档同面：加宽轮 miss 卡被剔除（候选只剩 a），不占来源。"""
+    retriever = _boost_retriever()
+    monkeypatch.setattr(
+        kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85], [0.96]])
+    )
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await kb_gate(
+        _state(_boost_spec(action="drop", zones=_zones()), ["A200 是什么样的？"]), _config(retriever)
+    )
+    assert update["kb_gate_action"] == "pure_kb"
+    assert [c["chunk_id"] for c in update["candidates"]] == ["a"]
+
+
+async def test_widen_pass_boost_disabled_g3_no_reorder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G3 缺省锁死：literal_boost.enabled=false（缺省）→ 加宽轮零重排（RRF 原序
+    [n, a, z] 保持）——P2-2 修复不引入缺省态行为变化。"""
+    spec = _spec(zones=_zones())
+    spec["kb"]["literal_boost"] = {"enabled": False, "action": "demote"}
+    spec["hitl"]["literal_vet"] = {"enabled": True, "stoplist": []}
+    retriever = _boost_retriever()
+    monkeypatch.setattr(
+        kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85], [0.96, 0.96, 0.96]])
+    )
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await kb_gate(
+        _state(spec, ["A200 是什么样的？"]), _config(retriever)
+    )
+    assert [p["chunk_id"] for p in update["kb_gate_previews"]] == ["n", "a", "z"]
+
+
+# ---- P3-8：demote 内部标记键在 gate payload 装配出口剥离（持久化载荷净化）----
+
+
+async def test_gate_payload_strips_internal_literal_boost_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3-8：demote 打的 `literal_boost:"demote"` 内部诊断键不得随幸存卡进
+    gate_payload.kb_candidates（落库载荷净化）；门内行为面不变（await 判定链照常，
+    剥离只在装配出口——preview/step1 消费面零影响）。"""
+    spec = _spec(zones=None)
+    spec["kb"]["literal_boost"] = {"enabled": True, "action": "demote"}
+    spec["hitl"]["literal_vet"] = {"enabled": True, "stoplist": []}
+    retriever = _FakeRetriever(
+        per_query_bm25=[
+            [
+                _row("n", channel="bm25", score=12.0, content="完全无关的正文"),
+                _row("a", channel="bm25", score=9.0, content="A200 机身采用银灰色金属"),
+            ]
+        ],
+        per_query_vec=[[]],
+    )
+    monkeypatch.setattr(kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.9, 0.9]]))
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await kb_gate(
+        _state(spec, ["A200 是什么样的？"]), _config(retriever)
+    )
+    assert update["kb_gate_action"] == "await"  # 行为面不变
+    candidates = update["kb_gate_payload"]["kb_candidates"]
+    assert [c["chunk_id"] for c in candidates] == ["n", "a"]  # 载荷序=融合分序
+    assert all("literal_boost" not in c for c in candidates)  # 内部键已剥离
+
+
+async def test_g3_p2_3_zones_off_with_literal_hit_zero_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3 G3 锁死：zones 缺节 与 enabled=false 在「字面命中预览 + 向量不足」形态
+    下仍逐字节等价（gate_ms 除外）——step1 向量前提只作用于 zones.enabled 路径，
+    阶梯不进入、审计无 zones 键、action 仍为二值 await。"""
+
+    def _fresh() -> _FakeRetriever:
+        return _FakeRetriever(
+            per_query_bm25=[
+                [_row("x", channel="bm25", score=10.0, content="DeepSeek-R1 是推理模型")]
+            ],
+            per_query_vec=[
+                [_row("x", channel="vector", score=0.6, content="DeepSeek-R1 是推理模型")]
+            ],
+        )
+
+    monkeypatch.setattr(kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85]]))
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    absent = await kb_gate(
+        _state(_spec(zones=None), ["DeepSeek-R1 是什么"]), _config(_fresh())
+    )
+    monkeypatch.setattr(kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85]]))
+    disabled = await kb_gate(
+        _state(_spec(zones=_zones(enabled=False)), ["DeepSeek-R1 是什么"]),
+        _config(_fresh()),
+    )
+    assert absent["kb_gate_action"] == "await"
+    assert _strip_ms(absent) == _strip_ms(disabled)
+    assert "zones" not in absent["kb_gate_audit"]
 
 
 # ---- G3：zones 缺节 vs enabled=false 逐字节等价（gate_ms 除外） ----

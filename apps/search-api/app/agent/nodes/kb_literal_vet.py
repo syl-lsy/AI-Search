@@ -32,13 +32,20 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 __all__ = [
     "LITERAL_VET_TIMEOUT_S",
     "LiteralVetOutcome",
+    "STEP1_ASCII_MIN_LEN",
+    "STEP1_ASCII_RE",
+    "ascii_form_pattern",
+    "entry_haystack",
     "extract_proper_terms",
+    "is_ascii_term",
+    "literal_entry_hits",
     "literal_match_forms",
     "literal_vet_outcome",
 ]
@@ -315,3 +322,92 @@ def literal_vet_outcome(*, term_count: int, present: bool | None) -> LiteralVetO
     if term_count <= 0 or present is None:
         return LiteralVetOutcome("unknown", max(term_count, 0))
     return LiteralVetOutcome("present" if present else "absent", term_count)
+
+
+# ---------------------------------------------------------------------------
+# 片段级字面命中共享积木（REQ-074 W3 从 kb_gate.py 迁入——kb_gate 与 merge_dedupe
+# 两消费面共用单一事实源；本模块为叶子模块，反向 import 会成环）
+# 原位与语义零变更（评审 P1-1 硬化口径原样搬移，见下方各 docstring）。
+# ---------------------------------------------------------------------------
+
+#: step1 片段级字面命中的 ASCII term 最短长度（≤3 字符 ASCII term 不参与——
+#: 评审 P1-1：「AI」类短缩写对 said/main 等无关文本的假阳性面过大）
+STEP1_ASCII_MIN_LEN = 4
+#: 纯 ASCII 字母数字 term 判据（含常见复合分隔符；命中走整词边界）
+STEP1_ASCII_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\- ]*\Z")
+
+
+def entry_haystack(entry: Any) -> str:
+    """条目匹配文本（content + title + heading_path 联结）——供 step1 字面命中与
+    W3 literal_boost 融合段逐条目判定（单一事实源）。"""
+    parts = [str(entry.get("content") or ""), str(entry.get("title") or "")]
+    heading = entry.get("heading_path")
+    if isinstance(heading, (list, tuple)):
+        parts.append(" > ".join(str(seg) for seg in heading))
+    return " ".join(parts)
+
+
+def is_ascii_term(term: str) -> bool:
+    """纯 ASCII 字母数字形态 term（走整词边界 + 最短长度门槛）。"""
+    return bool(STEP1_ASCII_RE.match(term))
+
+
+def ascii_form_pattern(form: str) -> "re.Pattern[str]":
+    """ASCII 匹配形的整词边界正则（边界=ASCII 字母数字；`said`/`main` 内 `ai`
+    不命中）。"""
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])")
+
+
+def literal_entry_hits(
+    terms: Sequence[str], entries: Sequence[Any]
+) -> list[bool]:
+    """逐条目片段级字面命中（REQ-074 W3 重构——原「拼接后单 bool」改逐条目 bool；
+    命中面口径不变：词边界 + 最短 4 字符 ASCII 门槛 + NFKC+casefold + 匹配形派生）。
+
+    返回与 `entries` 等长的 bool 列表（第 i 项=第 i 条目的命中态）；消费侧按
+    任一条目命中接线（gate zones step1 = any()；W3 融合段 = 逐条目消费做
+    demote/drop）。零 term / 零条目 → 全 False（miss 语义与单 bool 形一致）。
+    纯函数零 LLM 零 IO（REQ-071「判定零 LLM」纪律同族）。
+    """
+    hits = [False] * len(entries)
+    if not terms or not entries:
+        return hits
+    # P3-3（修复轮）：匹配形与整词边界正则**每 term 每形只编译/派生一次**复用——
+    # 原实现把 ascii_form_pattern(form) 放在「逐条目×逐形」双层循环内重复 compile。
+    prepared_patterns: list[tuple["re.Pattern[str]", ...]] = []
+    prepared_substrings: list[tuple[str, ...]] = []
+    for term in terms:
+        stripped = str(term).strip()
+        if not stripped:
+            continue
+        ascii_term = is_ascii_term(stripped)
+        if ascii_term and len(stripped) < STEP1_ASCII_MIN_LEN:
+            continue  # 短 ASCII term 不参与（假阳性面过大）
+        forms = tuple(form for form in literal_match_forms(stripped) if form)
+        if not forms:
+            continue
+        if ascii_term:
+            prepared_patterns.append(tuple(ascii_form_pattern(form) for form in forms))
+        else:
+            prepared_substrings.append(forms)
+    if not prepared_patterns and not prepared_substrings:
+        return hits
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            continue
+        haystack = unicodedata.normalize("NFKC", entry_haystack(entry)).casefold()
+        if not haystack.strip():
+            continue
+        # 命中=任一 term 的任一匹配形命中（词边界 ASCII / 子串中文）——或运算形态，
+        # 与逐 term×逐形循环的短路语义等价（行为零变化）
+        hit = any(
+            pattern.search(haystack)
+            for patterns in prepared_patterns
+            for pattern in patterns
+        )
+        if not hit:
+            hit = any(
+                form in haystack for forms in prepared_substrings for form in forms
+            )
+        hits[index] = hit
+    return hits

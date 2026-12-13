@@ -432,6 +432,16 @@ SPEC_CONFIG = {
         # 缩放；本键是 reranker 相关性分，不可互相折算）；min 数值「评测数据标定后
         # 调」（批 4 标定报告给建议值带后用户热更）。与 defaults.py 逐字一致。
         "supply_floor": {"enabled": False, "min_rerank_score": 0.0, "action": "flag"},
+        # §3 v1.68（REQ-074 KB 检索质量优化键组）——七键缺省全=现状逐字节 G3、键控
+        # 灰度（翻键=批次 2 shadow 重标定后用户动作；W10 翻键次序硬门在契约 §3）。
+        # 逐键语义见 defaults.py 同段注释（两源逐字一致——TestNacosInitScriptParity
+        # 与 test_kb_retrieval_quality_keys.py 双锁面）。
+        "rerank_input": "title",
+        "rerank_content_max_chars": 400,
+        "merge_group_keep": 1,
+        "merge_image_exempt": False,
+        "sibling_attach_max": 0,
+        "literal_boost": {"enabled": False, "action": "demote"},
     },
     # B22 HITL 审批门（nacos-config.md §3 v1.50 逐字，与 defaults.py SPEC_CONFIG
     # 三源 parity 锁死——TestNacosInitScriptParity）

@@ -383,6 +383,11 @@ def _sources_block(fused: list[dict[str, Any]]) -> str:
     （content 侧）与 url（属性侧）均经 html.escape(quote=True) 转义——搜索内容含
     `</external_content>`/引号/尖括号时被实体化为惰性文本，隔离边界不可被内容击穿
     （提前闭合包裹→指令文本抬升为提示词正文）。声明行（软防线）在提示词内。
+
+    **REQ-074 W2 兄弟挂接消费面（§3 v1.68）**：KB 卡 `sibling_attachments` 附件
+    （rrf_fuse_kb 挂接——不新增 sources 卡、不占 ref_no、SSE 零新事件）并入**同一
+    external_content 块**（闭合标记数=卡数不变）；附件 title/content 与 snippet 同一
+    html.escape 转义硬边界（击穿面同口径）。
     """
     blocks: list[str] = []
     for index, item in enumerate(fused, start=1):
@@ -395,9 +400,29 @@ def _sources_block(fused: list[dict[str, Any]]) -> str:
         source_attr = (
             f"kb:{item.get('kb_doc_id')}" if is_kb else str(item.get("url") or "")
         )
+        # REQ-074 修复轮 P2-1：两基件（标题行 + snippet）**无条件拼接**——空 snippet
+        # 仍保留尾换行（`[n] title\n`），与 REQ-074 前形态逐字节一致（PRD A60② GWT
+        # 「七键全缺省 sources 逐字节一致」）；附件段（W2 新面，无 GWT 约束）维持
+        # 条件追加——非空时以单换行接在基件之后、仍是同一 external_content 块。
+        body = f"[{index}] {title}\n{snippet}"
+        if is_kb:
+            attachments = item.get("sibling_attachments")
+            if isinstance(attachments, list):
+                att_parts: list[str] = []
+                for attachment in attachments:
+                    if not isinstance(attachment, Mapping):
+                        continue
+                    att_title = html.escape(str(attachment.get("title") or ""), quote=True)
+                    att_content = html.escape(str(attachment.get("content") or ""), quote=True)
+                    # 修复轮 2（评审 P3）：按 title/content 双空判空——空附件不占一行
+                    # （原 `if text:` 恒真：f-string 至少含分隔换行）
+                    if att_title or att_content:
+                        att_parts.append(f"{att_title}\n{att_content}")
+                if att_parts:
+                    body = body + "\n" + "\n".join(att_parts)
         blocks.append(
             external_content(
-                f"[{index}] {title}\n{snippet}",
+                body,
                 source=source_attr,
                 kind="kb" if is_kb else "web",
             )

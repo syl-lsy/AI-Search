@@ -426,6 +426,33 @@ SPEC_CONFIG: dict[str, Any] = {
         # 缩放；本键是 reranker 相关性分，不可互相折算）；min 数值「评测数据标定后
         # 调」（批 4 标定报告给建议值带后用户热更）。
         "supply_floor": {"enabled": False, "min_rerank_score": 0.0, "action": "flag"},
+        # §3 v1.68（REQ-074 KB 检索质量优化键组，契约先行批 2026-12-12）——**七键缺省
+        # 全=现状逐字节 G3、键控灰度**（运行态翻键=批次 2 shadow 重标定分位表落档后
+        # 用户动作；W10 翻键次序硬门：三键族阈值全部定义在 rerank 分上，翻键前必须
+        # 重出 noise_floor/zones/supply_floor 分位表）：
+        # - rerank_input（枚举 title|title_content，缺省 title=现状 rerank documents
+        #   「title or url」逐字节；title_content=KB 卡改「标题链+正文前 N 字符」，
+        #   web 卡维持 title——RQ-074-OQ-03；两消费点 fuse_rerank+kb_gate 同批改）；
+        # - rerank_content_max_chars（100~4000 缺省 400——800 字符 chunk 半窗；仅
+        #   title_content 态消费、title 态存在但不生效）；
+        # - merge_group_keep（1~5 缺省 1=同章节归并每组仅留最高分 1 张现状；
+        #   N=2~3 待 W0 评测定值）；
+        # - merge_image_exempt（严格布尔缺省 false=caption chunk 参与同父互斥现状；
+        #   true=kind/image_id 标记的 caption 不参与互斥）；
+        # - sibling_attach_max（0~10 缺省 0=不挂接现状；>0 幸存卡挂同节兄弟块作附件，
+        #   附件不新增 sources 卡、不占 ref_no、SSE 零新事件；单附件字符上限=代码
+        #   常量 SIBLING_ATTACH_MAX_CHARS）；
+        # - literal_boost.enabled（严格布尔缺省 false=融合段零新增行为——字面腿只在
+        #   gate zones 阶梯 step1 既有面）/ literal_boost.action（枚举 demote|drop
+        #   缺省 demote——先降权标定后热切 drop，沿 B15 flag→drop 两档先例；安全侧：
+        #   零 term / term 未检查 / literal_vet.state != present → 不生效）。
+        # 与 scripts/nacos_init.py / validator KbSpec 三源逐字一致（parity 锁死）。
+        "rerank_input": "title",
+        "rerank_content_max_chars": 400,
+        "merge_group_keep": 1,
+        "merge_image_exempt": False,
+        "sibling_attach_max": 0,
+        "literal_boost": {"enabled": False, "action": "demote"},
     },
     # B22 HITL 审批门（nacos-config.md §3 v1.50 逐字；REQ-069/A54，ADR-019）——
     # 判定器纯确定性零 LLM（本节无判定模型键、无判定提示词键）。缺省全灰度安全：

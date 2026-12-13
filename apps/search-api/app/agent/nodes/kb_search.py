@@ -83,6 +83,9 @@ def _candidate_from_row(
     批 3（REQ-072）：图片 caption chunk 附带内部 `image` 描述符（路径①），父节点
     文本 chunk 附带其下图片 `child_images`（路径②）。描述符键可省——普通文本
     chunk 不写键、不置 null（`answer_enabled=false` 时零键=逐字节现状）。
+    **REQ-074 W2 增补**：行投影 `kind`/`image_id` caption 识别标记键可省透传
+    （merge_image_exempt 豁免与兄弟挂接优先级的识别事实源；普通行零键=候选逐字节
+    现状）。
     """
     content = str(row.get("content") or "")
     path = [str(seg) for seg in (row.get("heading_path") or []) if seg]
@@ -100,6 +103,12 @@ def _candidate_from_row(
         "search_query_index": query_index,
         "channel_rank": rank,
     }
+    kind = row.get("kind")
+    if isinstance(kind, str) and kind:
+        card["kind"] = kind  # 键可省（普通文本 chunk 零键）
+    image_id = row.get("image_id")
+    if isinstance(image_id, str) and image_id:
+        card["image_id"] = image_id  # 键可省（普通文本 chunk 零键）
     if image:
         card["image"] = dict(image)
     if child_images:

@@ -143,6 +143,52 @@ async def test_bm25_search_zero_hits():
 
 
 # ---------------------------------------------------------------------------
+# REQ-074 W2：行投影补 caption chunk 识别标记（kind / image_id——键可省不伪造；
+# merge_image_exempt 豁免与 sibling_attach 优先 caption 的识别事实源）
+# ---------------------------------------------------------------------------
+
+
+async def test_bm25_row_projects_kind_when_present():
+    """ES _source.kind="image"（node_kinds 派生）→ 行投影补 `kind` 键；普通文本行
+    （kind 缺失/None）零新键=现状逐字节。"""
+    hit = _es_hit(0, 12.3)
+    hit["_source"]["kind"] = "image"
+    client = _FakeEsClient([hit, _es_hit(1, 8.1)])
+    retriever = KbRetriever(es_client_factory=lambda: client, session_factory=None, embed_fn=None)
+    rows = await retriever.bm25_search("混合检索", user_id=_USER_ID, k=30)
+    assert rows[0]["kind"] == "image"
+    assert "kind" not in rows[1]  # 无 kind 不伪造（键可省口径）
+
+
+async def test_vector_row_projects_image_id_when_meta_has_it():
+    """pg meta.image_id（caption chunk 第八键）→ 行投影补 `image_id` 键；普通文本行
+    零新键=现状逐字节。"""
+
+    class _CaptionRow(_Row):
+        def __init__(self) -> None:
+            super().__init__()
+            self.meta = {
+                "heading_path": ["示例文档", "第二章"],
+                "node_id": "loc:blk:9",
+                "image_id": "aaaaaaaa-1111-4222-8222-000000000009",
+            }
+
+    session = _FakeSession([_CaptionRow(), _Row()])
+
+    async def fake_embed(texts, *, mapping=None):
+        return [[0.1, 0.2, 0.3]]
+
+    retriever = KbRetriever(
+        es_client_factory=None,
+        session_factory=_FakeSessionFactory(session),
+        embed_fn=fake_embed,
+    )
+    rows = await retriever.vector_search("pgvector 混合检索", user_id=_USER_ID, k=30)
+    assert rows[0]["image_id"] == "aaaaaaaa-1111-4222-8222-000000000009"
+    assert "image_id" not in rows[1]  # 无 image_id 不伪造（键可省口径）
+
+
+# ---------------------------------------------------------------------------
 # corpus_chunk_count：语料探针 user 过滤（SA-4——当前用户语料空 + 消除跨用户聚合暴露）
 # ---------------------------------------------------------------------------
 

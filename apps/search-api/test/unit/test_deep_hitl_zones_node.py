@@ -93,6 +93,12 @@ class _FakeRetriever:
             return []
         return list(self.per_query_vec[idx]) if idx < len(self.per_query_vec) else []
 
+    async def literal_exists_batch(
+        self, terms_per_query: Any, *, user_id: Any = None
+    ) -> list[bool]:
+        """专名字面验证假体（P2-2 deep 加宽轮 boost 面依赖 vet=present）。"""
+        return [True] * len(list(terms_per_query))
+
 
 class _FakeRerank:
     def __init__(self, scores_by_call: list[list[float]] | None = None) -> None:
@@ -441,12 +447,14 @@ async def test_deep_zones_enforce_low_band_bypasses_ladder_direct_popup(
 async def test_deep_zones_enforce_gray_step1_literal_hit_upgrades_pure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """deep 同构（REQ-074 修复轮 P2-3）：step1 升格加向量前提——字面命中 +
+    向量 0.75 ≥ 0.70 确认 → 升 pure（「现状保持」臂）。"""
     retriever = _FakeRetriever(
         per_query_bm25=[
             [_row("x", channel="bm25", score=10.0, content="DeepSeek-R1 是推理模型")]
         ],
         per_query_vec=[
-            [_row("x", channel="vector", score=0.6, content="DeepSeek-R1 是推理模型")]
+            [_row("x", channel="vector", score=0.75, content="DeepSeek-R1 是推理模型")]
         ],
     )
     monkeypatch.setattr(kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85]]))
@@ -498,6 +506,49 @@ async def test_deep_zones_enforce_gray_step2_widen_upgrades_pure(
     # deep 探针加宽同形：per_query_top_k 30 × 2 = 60（两腿各一次扩档调用）
     assert retriever.bm25_ks == [30, 60]
     assert retriever.vec_ks == [30, 60]
+
+
+# ---- P2-2 deep 侧同修：加宽轮 literal_boost 生效 ----
+
+
+def _boost_spec() -> dict[str, Any]:
+    spec = _spec(zones=_zones())
+    spec["kb"]["literal_boost"] = {"enabled": True, "action": "demote"}
+    spec["hitl"]["literal_vet"] = {"enabled": True, "stoplist": []}
+    return spec
+
+
+async def test_deep_widen_pass_literal_boost_demote_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-2 deep 同修：加宽轮共享 literal task outcome → demote 生效，扩档预览序从
+    RRF 序 [n, a, z] 反转为 [a, n, z]（deep 与 fast 同一 boost 口径）。"""
+    retriever = _FakeRetriever(
+        per_query_bm25=[[_row("x", channel="bm25", score=10.0, content="A200 概要")]],
+        per_query_vec=[
+            [_row("x", channel="vector", score=0.60, content="A200 概要")],
+            [_row("z", channel="vector", score=0.85, content="无关")],
+        ],
+        widen_bm25=[
+            [
+                _row("n", channel="bm25", score=12.0, content="完全无关的正文", title="其他"),
+                _row("a", channel="bm25", score=9.0, content="A200 机身采用银灰色金属", title="A200"),
+            ]
+        ],
+    )
+    monkeypatch.setattr(
+        kb_gate_module, "rerank_via_gateway", _FakeRerank([[0.85], [0.96, 0.96, 0.96]])
+    )
+    monkeypatch.setattr(kb_gate_module, "attach_image_descriptors", _noop_attach)
+    monkeypatch.setattr(kb_gate_module, "emit_stage", lambda *a, **kw: None)
+
+    update = await deep_kb_gate(
+        _state(_boost_spec(), ["A200 是什么样的？"]), _config(retriever)
+    )
+    assert update["kb_gate_action"] == "pure_kb"
+    assert update["approval_choice"] == "kb_only"
+    assert retriever.bm25_calls == 2
+    assert [p["chunk_id"] for p in update["kb_gate_previews"]] == ["a", "n", "z"]
 
 
 # ---- enforce：gray + step2 降格拆分（2026-12-09 用户裁决，deep 同构）----
