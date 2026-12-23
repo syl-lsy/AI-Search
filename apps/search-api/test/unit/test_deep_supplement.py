@@ -663,6 +663,40 @@ async def test_refno_strictly_increasing_no_reuse_across_rounds(
     assert refnos == [1, 2, 3, 4]  # 全为重复 → 零新发射（ref_no 账本不变，无复用）
 
 
+async def test_supplement_preserves_prior_kb_candidates_with_ledger_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """修复 2 关联点：supplement 回写走 _merge_candidates 共享键域——prior 的 KB 候选
+    （url=None）不再在补搜轮被丢弃；已发射账本（registered）按 recorder 键域含
+    kb:{chunk_id}，KB 账本条目参与去重账本。"""
+    registry = _FakeRegistry(
+        {("Milvus 部署架构 集群", "tavily"): [_cand("https://a.com/1")]}
+    )
+    _install(monkeypatch, registry)
+    kb_prior = {
+        "chunk_id": "c1",
+        "kb_doc_id": "44444444-4444-4444-8444-000000000001",
+        "title": "KB 切片",
+        "snippet": "KB 片段",
+        "score": 0.9,
+        "origin": "kb",
+        "ref_no": 1,
+    }
+
+    update = await supplement(
+        _state_with(
+            gaps=[{"gap": "缺口", "query": "Milvus 部署架构 集群", "origin": "web"}],
+            collected_sources=[kb_prior],
+        ),
+        _config(),
+    )
+
+    refnos = sorted(item["ref_no"] for item in update["collected_sources"])
+    assert refnos == [1, 2]  # KB 账本保留 + 新 web 卡续编 2
+    kb_kept = next(item for item in update["collected_sources"] if item["ref_no"] == 1)
+    assert kb_kept["origin"] == "kb" and kb_kept["chunk_id"] == "c1"
+
+
 async def test_usable_gaps_capped_per_round_with_errors_trace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

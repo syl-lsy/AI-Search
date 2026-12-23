@@ -484,6 +484,41 @@ async function onReselectSubmitted(data: StartTurnData): Promise<void> {
 const followingUp = ref(false)
 /** 附图压缩 data URL（M4 批次 3 REQ-025：SearchCard v-model:images——父页面持有状态） */
 const followImages = ref<string[]>([])
+
+/* ---------- HITL 弹层开启期间追问卡隐藏（frontend-api.md §5 ApprovalSheet 行 v1.55 / §3 生命周期
+ * 15：弹出期间 SearchCard 不渲染、弹层占据输入区，关闭后恢复——恢复原始设计原型形态）：
+ * 可见性由 awaitingTurn/reselectTurnId 状态派生（live 审批与 reselect 重选两挂载形态复用同一
+ * 派生面），弹层关闭后 v-if 恢复渲染。host 占位 = 弹层开启前实测高度（watch pre-flush 在 DOM
+ * 更新前量取卡片在位时的宿主高度）——HitlSheet measureAnchor 以 .follow-bar top 为 sheet 顶沿
+ * （open 置位/窗口 resize/anchorEl 替换三时机重测），宿主塌陷会让 sheet 变矮、原输入区露出
+ * 下层内容且重测漂移，故以 min-height 锁几何。fab-above-input 同步隐藏（锚宿主顶，占位期间
+ * 语义错位）；sse-note 保留（弹层覆盖整个 follow-bar，note 恒在其之下）。
+ * 【占位时序前置条件（写实注）】watch 非 immediate——占位高度依赖「卡片先渲染、awaiting 状态
+ * 经 2.5 对账/SSE 晚于 setup 置位」的既有时序（两入口当前均成立：SSE approval_requested 在
+ * 流内晚到；刷新恢复 loadThread 在 onMounted/watch(threadId) 异步完成）。若日后 awaiting 在
+ * 本组件 setup 时即已成立，watch 不触发 → 占位为 null、follow-bar 塌到 sse-note 高度（弹层
+ * 开启时按塌陷几何量测锚点，无漂移但弹层变矮）——改造 awaiting 初始化时序时须同步补
+ * immediate 或挂载后补偿量测。 ---------- */
+const approvalSheetOpen = computed(() => awaitingTurn.value !== null || reselectTurnId.value !== null)
+const followHostEl = ref<HTMLElement | null>(null)
+const hostHoldHeight = ref<number | null>(null)
+watch(approvalSheetOpen, async (open) => {
+  if (open) {
+    const rect = followHostEl.value?.getBoundingClientRect()
+    // jsdom 无布局（rect 恒零）与宿主未挂载兜底：量不到高度不设占位（弹层开启即量锚点，无漂移窗）
+    hostHoldHeight.value = rect !== undefined && rect.height > 0 ? Math.round(rect.height) : null
+    return
+  }
+  hostHoldHeight.value = null
+  // 关闭相位焦点返还（v1.55 修复轮 P2-1）：HitlSheet previouslyFocused 指向随 v-if 卸载的旧
+  // textarea 时 focus 落空掉到 body——nextTick 后（壳卸载钩子已跑完）仅在他处未接管焦点时把
+  // 焦点还给新追问卡 textarea；用户关闭前焦点在仍存活元素（如正文/锚点）时不抢占。
+  await nextTick()
+  if (document.activeElement === document.body) followCardEl.value?.focus()
+})
+const hostHoldStyle = computed<Record<string, string> | undefined>(() =>
+  hostHoldHeight.value !== null ? { minHeight: `${hostHoldHeight.value}px` } : undefined,
+)
 async function onFollowSubmit(): Promise<void> {
   const tid = threadId.value
   const q = followQuery.value.trim()
@@ -683,17 +718,21 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 底部固定追问框（常驻模式切换 REQ-007；运行中提交钮=停止 §2） -->
+        <!-- 底部固定追问框（常驻模式切换 REQ-007；运行中提交钮=停止 §2；HITL 弹层开启期间
+             SearchCard/fab 不渲染、host 以实测高度 min-height 占位——见 approvalSheetOpen 注） -->
         <div ref="followBarEl" class="follow-bar">
           <!-- 卡片宿主（相对定位包含块）：fab 与卡片同参照系——宿主顶边=卡片顶边，
               .fab-above-input 的 bottom=宿主 100%+--space-2 即「卡片顶上方 8px」（e2e
-              A28 几何断言以卡片（follow-bar testid 元素）顶边为基准，gap 恒=--space-2） -->
-          <div class="follow-card-host">
-            <!-- 向下箭头（REQ-045）：悬停于输入框上方中央 -->
-            <div class="fab-above-input">
+              A28 几何断言以卡片（follow-bar testid 元素）顶边为基准，gap 恒=--space-2）；
+              hostHoldStyle=弹层开启期间 min-height 占位（锚点几何稳定） -->
+          <div ref="followHostEl" class="follow-card-host" :style="hostHoldStyle">
+            <!-- 向下箭头（REQ-045）：悬停于输入框上方中央；弹层开启期间与卡片同步隐藏 -->
+            <div v-if="!approvalSheetOpen" class="fab-above-input">
               <ScrollToBottomFab :visible="showFab" @click="controller?.resumeViaFab()" />
             </div>
+            <!-- 弹层开启期间不渲染（v-if 移除——弹层直接占据输入区位置，frontend-api v1.55） -->
             <SearchCard
+              v-if="!approvalSheetOpen"
               ref="followCardEl"
               v-model="followQuery"
               v-model:mode="mode"
@@ -732,10 +771,12 @@ onUnmounted(() => {
         @close="kbChunkOpen = false"
       />
 
-      <!-- B22 HITL 审批弹层（v1.40 批次 3 第三段装配，§1 AnswerView 行/§3 生命周期 15）：
+      <!-- B22 HITL 审批弹层（v1.40 批次 3 第三段装配，§1 AnswerView 行/§3 生命周期 15；
+           frontend-api v1.55 措辞：弹出期间 follow-bar 内 SearchCard 不渲染、弹层占据输入区，
+           关闭后恢复——不再是不改布局的覆盖层；anchorEl=.follow-bar 宿主，开启期间 host 以
+           实测高度 min-height 占位保锚点几何稳定，e2e A28 几何以 follow-bar 为基准不破坏）：
            awaiting 轮挂起即弹层（SSE approval_requested 或刷新恢复 2.5 对账双入口，状态派生）；
-           anchorEl=.follow-bar 宿主（底部 sheet 覆盖层遮住 SearchCard、不改其布局——e2e A28
-           几何以 follow-bar 为基准不破坏）；rewrittenQueries=2.5 顶层权威源（「命中的子问题」行） -->
+           rewrittenQueries=2.5 顶层权威源（「命中的子问题」行） -->
       <ApprovalSheet
         v-if="awaitingTurn !== null"
         :turn-id="awaitingTurn.turnId"
@@ -744,8 +785,9 @@ onUnmounted(() => {
       />
 
       <!-- HITL 手动重选复用弹层（v1.46 增：ApprovalRecall 重选入口 → mode=reselect 挂载即开；
-           提交走 store.reselectWithScope 同 query 追问端点携带 override，成功 submitted 收口 +
-           新轮骨架追加；close=非破坏性 dismiss——源轮已裁决不受影响） -->
+           弹层占据输入区同上——开启期间追问卡不渲染；提交走 store.reselectWithScope 同 query
+           追问端点携带 override，成功 submitted 收口 + 新轮骨架追加；close=非破坏性 dismiss
+           ——源轮已裁决不受影响） -->
       <ApprovalSheet
         v-if="reselectTurnId !== null"
         mode="reselect"

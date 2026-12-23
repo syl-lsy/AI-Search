@@ -117,6 +117,45 @@ async def test_out_of_range_citations_removed_with_warning_extra(
     assert frames == [("write", "done", {"extra": {"sections": 2, "citation_dropped": 2}})]
 
 
+async def test_kb_ledger_out_of_range_citations_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """修复 1 第三面：KB 账本（url=None、origin="kb"、chunk_id/kb_doc_id 在场）的
+    [n] 越界剔除按 ref_no 集合判——[1]/[2] 合法保留、[3] 越界剔除 + warning 三通道；
+    ledger→编号核验不受 url=None 影响（duplicate_url=0）。"""
+    frames = _install(monkeypatch)
+    kb_ledger = [
+        {
+            "ref_no": 1,
+            "url": None,
+            "origin": "kb",
+            "chunk_id": "c1",
+            "kb_doc_id": "44444444-4444-4444-8444-000000000001",
+            "title": "切片一",
+            "snippet": "s1",
+        },
+        {
+            "ref_no": 2,
+            "url": None,
+            "origin": "kb",
+            "chunk_id": "c2",
+            "kb_doc_id": "44444444-4444-4444-8444-000000000001",
+            "title": "切片二",
+            "snippet": "s2",
+        },
+    ]
+
+    update = await finalize(
+        _state_with(collected_sources=kb_ledger, answer_md="甲[1]乙[2]丙[3]。"), _config()
+    )
+
+    assert update["answer_md"] == "甲[1]乙[2]丙。"
+    assert update["errors"] == [
+        {"stage": "finalize", "reason": "citation_out_of_range", "dropped": 1}
+    ]
+    assert frames == [("write", "done", {"extra": {"sections": 2, "citation_dropped": 1}})]
+
+
 async def test_valid_citations_untouched_no_warning_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

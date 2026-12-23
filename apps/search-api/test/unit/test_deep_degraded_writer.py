@@ -68,6 +68,7 @@ def _sources(count: int) -> list[dict[str, Any]]:
 
 _STATE: dict[str, Any] = {
     "query": "pgvector 和 Milvus 怎么选？",
+    "mode": "deep",
     "query_lang": "zh",
     "spec": {"deep": {"fuse_top_n": 10}},
     "chat_model_key": "qwen",
@@ -91,10 +92,12 @@ class _FakeInvokeModel:
     def __init__(self, script: list[Any]) -> None:
         self.script = list(script)
         self.prompts: list[Any] = []
+        self.configs: list[Any] = []
         self.kwargs: list[dict[str, Any]] = []
 
     async def ainvoke(self, prompt: Any, config: Any = None, **kw: Any) -> Any:
         self.prompts.append(prompt)
+        self.configs.append(config)
         self.kwargs.append(dict(kw))
         if not self.script:
             raise AssertionError("FakeInvokeModel 脚本耗尽：ainvoke 调用次数超出预期")
@@ -539,3 +542,57 @@ async def test_turnrunner_degraded_done_via_real_graph(
     assert "阶段性发现" in turn.answer_md
     stages = [e.data.get("stage_key") for e in published if e.event_type == "stage"]
     assert "plan" in stages and "write" in stages
+
+
+# ==== 线上评估 metadata 发射面（契约 §2.1/§2.3：降级轮也要有分）====
+
+
+async def test_degraded_writer_emits_eval_answer_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """降级轮生成 span metadata：同 writer 口径（eval_answer/eval_mode/user_query +
+    sources_compact top_n 切片 + sources_ledger_size 账本全长）；不写 search_strategy。"""
+    model, _, _ = _install(monkeypatch, ["阶段性发现：pgvector 轻量可用。"])
+    state = _state_with(collected_sources=_sources(12))
+    config = {**_config(), "metadata": {"langgraph_node": "degraded_writer", "turn_id": "t-1"}}
+
+    await degraded_writer(state, config)
+
+    passed = model.configs[0]
+    assert passed is not config
+    metadata = passed.get("metadata") or {}
+    assert metadata["eval_answer"] is True
+    assert metadata["eval_mode"] == "deep"
+    assert metadata["user_query"] == state["query"]
+    assert metadata["sources_ledger_size"] == 12
+    compact = metadata["sources_compact"]
+    assert len(compact) == 10  # 同 _sources_block 的 top_n 切片（fuse_top_n 缺省 10）
+    assert [item["ref_no"] for item in compact] == list(range(1, 11))
+    assert compact[0] == {
+        "ref_no": 1,
+        "url": "https://s.example/1",
+        "title": "来源1",
+        "snippet": "片段1",
+    }
+    # 既有 metadata 键保留（Langfuse / 门控依赖）
+    assert metadata["langgraph_node"] == "degraded_writer"
+    assert metadata["turn_id"] == "t-1"
+    assert passed["configurable"] is config["configurable"]
+    assert "search_strategy" not in metadata
+    assert "eval_plan" not in metadata
+
+
+async def test_degraded_writer_eval_metadata_emitted_on_fallback_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM 失败机械兜底路径：config 装配不抛异常且 metadata 已随调用带出；空供给键可省。"""
+    model, _, _ = _install(monkeypatch, [RuntimeError("网关断连")])
+
+    update = await degraded_writer(_state_with(collected_sources=[]), _config())
+
+    assert update["errors"] == [{"stage": "write", "reason": "degraded_writer_fallback"}]
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert metadata["eval_answer"] is True
+    assert metadata["eval_mode"] == "deep"
+    assert "sources_compact" not in metadata
+    assert metadata["sources_ledger_size"] == 0

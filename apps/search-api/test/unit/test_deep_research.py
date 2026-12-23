@@ -1550,3 +1550,107 @@ async def test_deep_kb_search_unwired_guidance() -> None:
     deps_off = _kb_deps(spec={"kb": {"es_enabled": False, "embedding_enabled": False}})
     result2 = await _kb_tool(deps_off).ainvoke({"query": "q"})
     assert "知识库检索通道未启用" in result2
+
+
+# ==== 修复 1（B19 回归根因）：_merge_candidates 键域统一 recorder 账本键 ====
+
+
+def _kb_cand(chunk_id: str, *, ref_no: int = 1, title: str = "切片") -> dict[str, Any]:
+    return {
+        "chunk_id": chunk_id,
+        "kb_doc_id": "44444444-4444-4444-8444-000000000001",
+        "title": title,
+        "snippet": "KB 片段",
+        "score": 0.9,
+        "origin": "kb",
+        "ref_no": ref_no,
+    }
+
+
+def _web_cand(url: str, *, ref_no: int = 1, title: str = "网页") -> dict[str, Any]:
+    return {"url": url, "title": title, "snippet": "网页片段", "score": 0.8, "origin": "tavily", "ref_no": ref_no}
+
+
+def test_merge_candidates_kb_and_web_ledger_keys() -> None:
+    """键域统一 recorder 账本键：KB 候选 kb:{chunk_id}（无 url 不再被丢）、web 候选 url；
+    首现保留语义不变（重复键保留先出现条目）；混合并集不丢不串。"""
+    kb1 = _kb_cand("c1", ref_no=1, title="KB 首次")
+    kb2 = _kb_cand("c1", ref_no=1, title="KB 重复")
+    web1 = _web_cand("https://a/1", ref_no=2)
+    web_dup = _web_cand("https://a/1", ref_no=2, title="网页重复")
+    kb3 = _kb_cand("c3", ref_no=3)
+
+    merged = deep_research._merge_candidates([], [kb1, kb2, web1, web_dup, kb3])
+
+    # KB 候选不再因缺 url 被丢弃；web 键与条目逐字节不变；首现条目保留
+    assert len(merged) == 3
+    by_ref = {item["ref_no"]: item for item in merged}
+    assert set(by_ref) == {1, 2, 3}
+    assert by_ref[1]["title"] == "KB 首次" and by_ref[1]["chunk_id"] == "c1"
+    assert by_ref[2]["url"] == "https://a/1" and by_ref[2]["title"] == "网页"
+    assert by_ref[3]["chunk_id"] == "c3"
+
+    # prior + recorded 并集：prior 的 KB 卡也保留（同键 recorded 覆盖跳过——首现语义）
+    merged2 = deep_research._merge_candidates([kb1, web1], [kb2, web_dup, kb3])
+    assert {item["ref_no"] for item in merged2} == {1, 2, 3}
+    prior_kept = {item["ref_no"]: item for item in merged2}
+    assert prior_kept[1]["title"] == "KB 首次"
+    assert prior_kept[3]["chunk_id"] == "c3"
+
+    # 缺关键值的畸形条目防御跳过（KB 无 chunk_id / web 空 url）
+    malformed = [
+        {"origin": "kb", "title": "无 chunk"},
+        {"url": "", "title": "空 url", "origin": "tavily"},
+        {"title": "无 url", "origin": "tavily"},
+    ]
+    assert deep_research._merge_candidates([], malformed) == []
+
+
+async def test_research_kb_round_collected_sources_matches_emitted_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """修复 1 不变量锁：research() 走 KB 命中轮——返回 collected_sources 长度 ==
+    发射批次条目数且 ref_no 一致（「事件数=账本数」不变量，B19 回归漏掉的断言）；
+    KB 候选原地保留 origin="kb"/chunk_id/kb_doc_id。"""
+    emitters = _Emitters().install(monkeypatch)
+    kb_rows = [_kb_row("c1", content="一"), _kb_row("c2", content="二")]
+    retriever = _FakeKbRetriever(bm=kb_rows)
+    sub_model = _ScriptedModel(
+        messages=iter(
+            [
+                _tool_call("kb_search", {"query": "混合检索"}, "c-kb"),
+                _structured_call("课题A", "KB 摘要", url="kb:c1"),
+            ]
+        )
+    )
+    main = _main_model(["research-0"])
+    _install_models(monkeypatch, main, {"research-0": sub_model})
+
+    spec = {
+        **_spec(),
+        "kb": {
+            "es_enabled": True,
+            "embedding_enabled": False,
+            "dual_channel_timeout_s": 3,
+            "per_query_top_k": 30,
+        },
+    }
+    config = _config()
+    config["configurable"]["kb_retriever"] = retriever
+
+    update = await research(_state(subtopics=["课题A"], spec=spec), config)
+
+    batches = emitters.all_batches()
+    assert batches, "KB 命中应发射 sources 批次"
+    assert len(batches) == 2
+    collected = update["collected_sources"]
+    assert len(collected) == len(batches)  # 事件数=账本数不变量（回归面）
+    assert [item["ref_no"] for item in collected] == [item["ref_no"] for item in batches]
+    assert [item["ref_no"] for item in collected] == [1, 2]
+    for item in collected:
+        assert item["origin"] == "kb"
+        assert item["chunk_id"] in {"c1", "c2"}
+        assert item["kb_doc_id"] == "44444444-4444-4444-8444-000000000001"
+    for card in batches:
+        assert card["source_type"] == "kb" and card["url"] is None
+        assert card["kb_chunk_id"] in {"c1", "c2"}

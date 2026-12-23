@@ -361,6 +361,26 @@ class _Deps:
     tool_scope: str | None = None
 
 
+def _is_kb_candidate(item: Mapping[str, Any]) -> bool:
+    """KB 候选判定（origin=="kb" 或 origin 列表含 "kb"——B19 既有口径）。"""
+    origin = item.get("origin")
+    return origin == "kb" or (isinstance(origin, list) and "kb" in origin)
+
+
+def _candidate_ledger_key(item: Mapping[str, Any]) -> str | None:
+    """候选账本键（单一事实源）：KB 候选 `kb:{chunk_id}`、web 候选 `url`。
+
+    `_Recorder.add_candidates` 入册键与 `_merge_candidates` 合并键同源——两处键域
+    必须一致（B19 回归根因：合并侧曾仅用 url 键，KB 候选在 state 回写处全丢）。
+    缺关键值（KB 无 chunk_id / web 空 url）返回 None（调用方防御跳过）。
+    """
+    if _is_kb_candidate(item):
+        chunk_id = item.get("chunk_id")
+        return f"kb:{chunk_id}" if chunk_id else None
+    url = item.get("url")
+    return url if isinstance(url, str) and url else None
+
+
 class _Recorder:
     """research 段记录器：ref_no 首现冻结 / 去重集 / 子任务状态 / 报告与错误汇拢。
 
@@ -413,21 +433,16 @@ class _Recorder:
         静默丢——入册键 = `kb:{chunk_id}`（ref_by_url 统一账本键域扩展），batch 条目
         source_type="kb" + kb_doc_id/kb_chunk_id 恒带（api.md §7.2 v1.30「KB 来源
         恒携带」）+ url=None（§2.5 示例形态）。web 卡形态零变化。
+        账本键单一事实源=`_candidate_ledger_key`（`_merge_candidates` 同源——防两处
+        键域漂移导致 state 账本丢候选，B19 回归根因）。
         """
         batch: list[dict[str, Any]] = []
         for candidate in candidates:
             url = candidate.get("url")
-            is_kb = candidate.get("origin") == "kb" or (
-                isinstance(candidate.get("origin"), list) and "kb" in (candidate.get("origin") or [])
-            )
-            if is_kb:
-                ledger_key = f"kb:{candidate.get('chunk_id')}"
-                if not candidate.get("chunk_id") or ledger_key in self.ref_by_url:
-                    continue
-            else:
-                ledger_key = url if isinstance(url, str) and url else None
-                if not ledger_key or ledger_key in self.ref_by_url:
-                    continue
+            is_kb = _is_kb_candidate(candidate)
+            ledger_key = _candidate_ledger_key(candidate)
+            if ledger_key is None or ledger_key in self.ref_by_url:
+                continue
             self.ref_by_url[ledger_key] = len(self.ref_by_url) + 1
             # M2 批次 3 增量：state 侧候选附 ref_no（增量键）——ref_no 冻结账本入 state，
             # supplement（deep_supplement._next_ref_no）与 finalize（批次 4）跨节点续编
@@ -1260,15 +1275,28 @@ def _merge_snapshots(prior: Any, recorded: dict[str, dict[str, Any]]) -> list[di
 
 
 def _merge_candidates(prior: Any, recorded: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """候选账本并集（键域统一 `_candidate_ledger_key`：KB 候选 `kb:{chunk_id}`、
+    web 候选 `url`——首现保留语义不变）。
+
+    B19 回归根因修复：旧实现仅按 `item.get("url")` 字符串建键，KB 候选（kb_search
+    产物无 url 键）在 state 回写时全部被丢弃（recorder.candidates/发射事件有、state
+    账本为空→writer 无来源块、finalize 空账本）。web 路径键与结果逐字节不变（纯 web
+    轮零行为变化）；缺关键值（KB 无 chunk_id / web 空 url）的畸形条目防御跳过。
+    """
     merged: dict[str, dict[str, Any]] = {}
     if isinstance(prior, list):
         for item in prior:
-            if isinstance(item, Mapping) and isinstance(item.get("url"), str):
-                merged.setdefault(item["url"], dict(item))
+            if not isinstance(item, Mapping):
+                continue
+            key = _candidate_ledger_key(item)
+            if key is not None:
+                merged.setdefault(key, dict(item))
     for item in recorded:
-        url = item.get("url")
-        if isinstance(url, str):
-            merged.setdefault(url, item)
+        if not isinstance(item, Mapping):
+            continue
+        key = _candidate_ledger_key(item)
+        if key is not None:
+            merged.setdefault(key, item)
     return list(merged.values())
 
 

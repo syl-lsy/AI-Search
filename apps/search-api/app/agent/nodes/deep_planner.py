@@ -72,6 +72,7 @@ from app.agent.guards import (
 )
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.memory.explicit_directive import DIRECTIVE_OVERFLOW_NOTE, has_directive_overflow
+from app.agent.observability import with_eval_metadata
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.safety import generate_rejection_reply, load_safety_config
 from app.agent.structured_reasoning import unwrap_structured
@@ -248,15 +249,30 @@ def _extract(raw: Any) -> PlannerOutput:
     return parsed
 
 
-async def _invoke(chain: Any, prompt: str, *, timeout_s: float, config: Any = None) -> Any:
+async def _invoke(
+    chain: Any,
+    prompt: str,
+    *,
+    timeout_s: float,
+    config: Any = None,
+    state: Mapping[str, Any] | None = None,
+) -> Any:
     """单次结构化调用（LLM 单调用分级超时包络，§6.2）。
 
     config 显式透传（langgraph 注入的 RunnableConfig：callbacks/metadata/langfuse_*
     契约键随 LLM run 到 Langfuse——trace root 层级与 session=thread_id 依赖此传递；
     usage 方案 A 的 UsageCollector 挂 on_llm_end 亦经此消费流式聚合帧）。
+
+    评估声明键（契约 deep-travel-eval-coverage-plan §2.1/§2.3）：本函数统一经
+    `with_eval_metadata(target="plan")` 浅拷贝 config 合并 eval_plan + eval_mode +
+    user_query——主调用与修复回喂调用共用本函数，自动覆盖（不写 eval_answer /
+    search_strategy）。
     """
+    eval_config = with_eval_metadata(
+        config, state if isinstance(state, Mapping) else {}, target="plan"
+    )
     async with asyncio.timeout(timeout_s):
-        return await chain.ainvoke(prompt, config=config)
+        return await chain.ainvoke(prompt, config=eval_config)
 
 
 def _success_update(parsed: PlannerOutput, max_subagents: int) -> dict[str, Any]:
@@ -375,7 +391,9 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
     reasoning_text = ""
     try:
         raw, reasoning_text = unwrap_structured(
-            await _invoke(chain, prompt_text, timeout_s=llm_timeout, config=config)
+            await _invoke(
+                chain, prompt_text, timeout_s=llm_timeout, config=config, state=state
+            )
         )
         parsed = _extract(raw)
         accepted = parsed
@@ -402,7 +420,13 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
             repaired_reasoning = ""
             try:
                 repaired_raw, repaired_reasoning = unwrap_structured(
-                    await _invoke(chain, repair_prompt, timeout_s=repair_timeout, config=config)
+                    await _invoke(
+                        chain,
+                        repair_prompt,
+                        timeout_s=repair_timeout,
+                        config=config,
+                        state=state,
+                    )
                 )
                 repaired = _extract(repaired_raw)
             except Exception as repair_exc:

@@ -13,6 +13,7 @@ import { nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import SourcePanel, { type SourcePanelGroup } from '@/components/answer/SourcePanel.vue'
+import rawSourcePanel from '@/components/answer/SourcePanel.vue?raw'
 import { i18n } from '@/i18n'
 import type { Source } from '@/types/api'
 
@@ -488,6 +489,80 @@ describe('SourcePanel KB 来源卡溯源钮（v1.33 增，REQ-053；frontend-api
       group({ turnId: TURN_1, sources: [kbSource({ source_id: 'kb-1', ref_no: 1, kb_chunk_id: '5c2e0001-0000-4000-8000-000000000001' })] }),
     ])
     expect(w.find('[data-testid="source-kb-drill"]').attributes('aria-label')).toBe('溯源')
+  })
+})
+
+describe('SourcePanel 横向溢出治理（min-content blowout 修复——2026-12-22 活体实测回归）', () => {
+  /**
+   * 活体证据（1710px 视口）：.src-frame scrollWidth=528 > clientWidth=318 → 面板内横向滚动。
+   * 根因链 = .src-body `1fr`（=minmax(auto,1fr)）的轨道最小尺寸被网格项 min-content 撑爆：
+   * .src-group-text（nowrap 组标题）与 .src-domain（nowrap 域名）→ .src-group/.src-card 全部
+   * 被拉到溢出宽度，标题/摘要 clamp 失效。修复面 = 轨道 minmax(0,1fr) + 网格项 min-width:0/
+   * max-width:100% + nowrap 文本 ellipsis + .src-frame overflow-x:hidden 兜底。
+   *
+   * jsdom 无布局引擎（scrollWidth/clientWidth 恒 0）——「scrollWidth ≤ clientWidth+1 无横向
+   * 溢出」不变式在 jsdom 结构性恒真、无法作红绿判别（恒真断言不落用例，仅作浏览器活体复测
+   * 口径）；本用例红绿判别走注入组件样式后的 computed style 断言（vitest 缺省不把 SFC 样式
+   * 注入 jsdom 文档，经 ?raw 抽取 <style> 块注入后 getComputedStyle 才能解析级联——注入仅限
+   * 本 describe、afterEach 清理）。
+   */
+  const LONG_CJK_QUESTION = '这个问题标题完全由连续汉字构成且长到足以撑爆网格轨道的最小内容宽度'.repeat(2)
+  /** 长 token 主机名（不可断字符串——.src-domain nowrap 撑爆面） */
+  const LONG_TOKEN_URL = `https://${'k'.repeat(64)}.example.com/path`
+
+  let styleEl: HTMLStyleElement | null = null
+
+  function mountWithStyles(groups: SourcePanelGroup[]): ReturnType<typeof mountPanel> {
+    const css = /<style[^>]*>([\s\S]*?)<\/style>/.exec(rawSourcePanel)?.[1]
+    expect(css).toBeDefined()
+    styleEl = document.createElement('style')
+    styleEl.setAttribute('data-testid', 'source-panel-style-probe')
+    styleEl.textContent = css ?? ''
+    document.head.appendChild(styleEl)
+    return mount(SourcePanel, {
+      attachTo: document.body,
+      props: { groups },
+      global: { plugins: [i18n] },
+    })
+  }
+
+  afterEach(() => {
+    styleEl?.remove()
+    styleEl = null
+  })
+
+  it('判别断言（jsdom 红绿判别面）：网格项可收缩 + 帧横溢兜底 hidden + nowrap 文本 ellipsis + 双形态轨道零 blowout', () => {
+    const w = mountWithStyles([
+      group({
+        turnId: TURN_1,
+        question: LONG_CJK_QUESTION,
+        sources: [makeSource({ source_id: 'web-long', ref_no: 1, url: LONG_TOKEN_URL })],
+      }),
+    ])
+    try {
+      const computedOf = (selector: string): CSSStyleDeclaration =>
+        getComputedStyle(w.find(selector).element as HTMLElement)
+      // 帧横溢兜底（修复前仅声明 overflow-y:auto——CSS 规范另一轴 visible 与 auto 并存时
+      // 计算为 auto=出现横向滚动条；本断言修复后计算值 hidden。浏览器层不变式
+      // 「scrollWidth ≤ clientWidth+1 无横向滚动」按活体复测口径验收）
+      expect(computedOf('.src-frame').overflowX).toBe('hidden')
+      // 网格项可收缩到轨道宽（修复前 automatic minimum = min-content → 'auto'；两形态共用基线声明）
+      expect(computedOf('.src-group').minWidth).toBe('0px')
+      expect(computedOf('.src-group').maxWidth).toBe('100%')
+      expect(computedOf('.src-card').minWidth).toBe('0px')
+      expect(computedOf('.src-card').maxWidth).toBe('100%')
+      // nowrap 文本 ellipsis 钳制（既有声明随容器修复真正生效——回归护栏）
+      expect(computedOf('.src-group-text').textOverflow).toBe('ellipsis')
+      expect(computedOf('.src-domain').textOverflow).toBe('ellipsis')
+      // 双形态轨道（jsdom 无条件命中 @media——窄屏规则在 computed 里覆盖基线同属性，故轨道
+      // 断言走注入文本：基线 minmax(0,1fr) 修 min-content blowout；窄屏 auto-fill 轨道下限
+      // min(280px,100%) 防超窄容器反向溢出）
+      const css = styleEl?.textContent ?? ''
+      expect(css).toMatch(/\.src-body\s*\{[^}]*grid-template-columns:\s*minmax\(0(?:px)?,\s*1fr\)/)
+      expect(css).toMatch(/grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(280px,\s*100%\),\s*1fr\)\)/)
+    } finally {
+      w.unmount()
+    }
   })
 })
 

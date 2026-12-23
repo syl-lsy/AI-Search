@@ -46,6 +46,7 @@ _SPEC: dict[str, Any] = {
 
 _STATE: dict[str, Any] = {
     "query": "pgvector 和 Milvus 个人知识库场景怎么选？",
+    "mode": "deep",
     "query_lang": "zh",
     "messages": [
         HumanMessage("什么是向量数据库", id="m-h1"),
@@ -72,14 +73,16 @@ _OK_OUTPUT: dict[str, Any] = {
 
 
 class _FakeChain:
-    """结构化输出链假体：ainvoke 按脚本逐次弹出 dict/异常；记录收到的 prompt。"""
+    """结构化输出链假体：ainvoke 按脚本逐次弹出 dict/异常；记录收到的 prompt/config。"""
 
     def __init__(self, script: list[Any]) -> None:
         self.script = list(script)
         self.prompts: list[str] = []
+        self.configs: list[Any] = []
 
     async def ainvoke(self, prompt: Any, config: Any = None) -> Any:
         self.prompts.append(str(prompt))
+        self.configs.append(config)
         if not self.script:  # 脚本耗尽即失败（防被测代码静默多调）
             raise AssertionError("FakeChain 脚本耗尽：被测代码调用次数超出预期")
         item = self.script.pop(0)
@@ -1067,3 +1070,48 @@ async def test_planner_safety_rejection_skips_thinking(
 
     assert not any(item[0] == "thinking" for item in order)
     assert order == [("stage", "plan", "failed")]
+
+
+# ---- 线上评估 metadata 发射面（契约 §2.1/§2.3：plan 面过滤键 eval_plan）----
+
+
+async def test_planner_emits_eval_plan_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """planner 生成 span metadata：eval_plan + eval_mode + user_query 精确键集合；
+    无 eval_answer、无 search_strategy（deep 不产出该值）、无来源面键。"""
+    chain = _FakeChain([dict(_OK_OUTPUT)])
+    _install(monkeypatch, chain)
+    config = {**_config(), "metadata": {"langgraph_node": "planner", "turn_id": "t-1"}}
+
+    await planner({**_STATE}, config)
+
+    passed = chain.configs[0]
+    assert passed is not config
+    assert passed["configurable"] is config["configurable"]
+    assert passed["metadata"] == {
+        "langgraph_node": "planner",
+        "turn_id": "t-1",
+        "user_query": _STATE["query"],
+        "eval_mode": "deep",
+        "eval_plan": True,
+    }
+
+
+async def test_planner_repair_invocation_also_emits_eval_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """修复回喂调用同函数自动覆盖：主调用与回喂两次 ainvoke 的 config 均带 eval_plan。"""
+    bad = {**_OK_OUTPUT, "subtopics": []}
+    fixed = {**_OK_OUTPUT, "subtopics": ["修复后的子课题一"]}
+    chain = _FakeChain([bad, fixed])
+    _install(monkeypatch, chain)
+
+    await planner({**_STATE}, _config())
+
+    assert len(chain.configs) == 2
+    for cfg in chain.configs:
+        metadata = (cfg or {}).get("metadata") or {}
+        assert metadata["eval_plan"] is True
+        assert metadata["eval_mode"] == "deep"
+        assert metadata["user_query"] == _STATE["query"]
+        assert "eval_answer" not in metadata
+        assert "search_strategy" not in metadata

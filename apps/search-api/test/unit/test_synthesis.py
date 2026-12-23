@@ -700,21 +700,25 @@ async def test_synthesis_metadata_carries_user_query_and_sources_compact(
     assert "query_type" not in metadata  # state 未声明时不伪造（既有口径）
 
 
-async def test_synthesis_metadata_sources_compact_snippet_truncated_to_200(
+async def test_synthesis_metadata_sources_compact_aligns_with_prompt_slice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """sources_compact.snippet 截断 ≤200 字符（紧凑元数据——超长正文只留头部）。"""
+    """sources_compact.snippet 与 prompt 切片同源（对齐原则：不再截 200；
+    上游 fuse_rerank 出口 500 截断面原样透传）。"""
+    snippet = "字" * 500
     model, _, _ = _install(monkeypatch, [_text_chunks("答案")])
 
     await synthesis(
-        _state(fused=[{"url": "https://a/1", "title": "t", "snippet": "字" * 500}]),
+        _state(fused=[{"url": "https://a/1", "title": "t", "snippet": snippet}]),
         _config(),
     )
 
     metadata = (model.configs[0] or {}).get("metadata") or {}
     sources = metadata.get("sources_compact")
     assert sources is not None
-    assert len(sources[0]["snippet"]) == 200
+    assert sources[0]["snippet"] == snippet
+    assert len(sources[0]["snippet"]) == 500
+    assert snippet in model.prompts[0][0].content
 
 
 async def test_synthesis_metadata_user_query_truncated_to_200(
@@ -743,6 +747,90 @@ async def test_synthesis_metadata_empty_fused_omits_sources_compact(
     assert "sources_compact" not in metadata
     assert metadata.get("user_query") == "pgvector 和 Milvus 怎么选？"
     assert metadata.get("search_strategy") == "direct"
+
+
+# ---- 评估 metadata 搬家锁（契约 §2.4 / §8.3：fast 产出逐字节不变 + 不写 eval_* 键）----
+
+
+async def test_synthesis_metadata_byte_level_lock_and_no_eval_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """形态快照锁：固定 state 的 metadata dict 精等 + fast 零 eval_* 键
+    （规则不串线的根基——deep 评估键族只在共享 helper 的 eval 路径产出）。"""
+    model, _, _ = _install(monkeypatch, [_text_chunks("答案[1]。")])
+
+    await synthesis(_state(strategy="web", query_type="comparison"), _config())
+
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert metadata == {
+        "search_strategy": "web",
+        "user_query": "pgvector 和 Milvus 怎么选？",
+        "sources_compact": [
+            {"ref_no": 1, "url": "https://a/1", "title": "t:https://a/1", "snippet": "正文片段"},
+            {"ref_no": 2, "url": "https://b/2", "title": "t:https://b/2", "snippet": "正文片段"},
+        ],
+        "query_type": "comparison",
+    }
+    assert [key for key in metadata if key.startswith("eval_")] == []
+
+
+async def test_synthesis_metadata_normal_round_omits_truncated_flag_and_scopes_attachments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """负例（CR-2 P3 补强）：正常轮（总闸未触发）**不出现** `snippet_truncated` 增量键；
+    `attachments` 仅随带附件的 KB 条出现（web 条无该键）；长 snippet 原样透传不裁。"""
+    model, _, _ = _install(monkeypatch, [_text_chunks("答案[1]。")])
+    long_snippet = "长" * 500
+    state = _state()
+    state["fused"] = [
+        {
+            "url": "https://a/1",
+            "title": "web 卡",
+            "snippet": long_snippet,
+            "origin": "tavily",
+        },
+        {
+            "chunk_id": "c1",
+            "kb_doc_id": "d1",
+            "title": "KB 卡",
+            "snippet": "KB 摘要",
+            "origin": "kb",
+            "sibling_attachments": [
+                {"chunk_id": "a1", "title": "附件图", "content": "附件正文"}
+            ],
+        },
+    ]
+
+    await synthesis(state, _config())
+
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    compact = metadata["sources_compact"]
+    assert all("snippet_truncated" not in entry for entry in compact)
+    assert compact[0]["snippet"] == long_snippet
+    assert set(compact[0]) == {"ref_no", "url", "title", "snippet"}
+    assert compact[1]["snippet"] == "KB 摘要"
+    assert compact[1]["attachments"] == [{"title": "附件图", "content": "附件正文"}]
+    assert set(compact[1]) == {"ref_no", "url", "title", "snippet", "attachments"}
+
+
+def test_synthesis_metadata_aliases_preserved_and_delegate_to_shared_module() -> None:
+    """薄别名语义：三个私有符号名与签名不变（turn_service docstring / 既有单测引用面），
+    其中 `_sources_compact` 委托共享模块 `observability.sources_compact`（单一截断常量）。"""
+    from app.agent import observability
+
+    fused = [_cand("https://a/1"), _cand("https://b/2")]
+    assert synthesis_module._sources_compact(fused) == observability.sources_compact(fused)
+    assert synthesis_module._METADATA_VALUE_MAX_CHARS == observability.METADATA_VALUE_MAX_CHARS == 200
+
+    config = {"configurable": {"thread_id": "th-1"}, "metadata": {"langgraph_node": "synthesis"}}
+    out = synthesis_module._with_strategy_metadata(
+        config, _state(strategy="web", query_type="other"), fused_for_prompt=fused
+    )
+    assert out["configurable"] is config["configurable"]
+    assert out["metadata"]["langgraph_node"] == "synthesis"
+    assert out["metadata"]["search_strategy"] == "web"
+    assert out["metadata"]["query_type"] == "other"
+    assert "eval_answer" not in out["metadata"] and "eval_plan" not in out["metadata"]
 
 
 # ---- B11 P1a：连接类长窗重试（nacos-config §3 v1.24 / 决策 4）----

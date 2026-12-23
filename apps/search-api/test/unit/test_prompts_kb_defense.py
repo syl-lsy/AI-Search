@@ -236,13 +236,25 @@ def test_report_writer_placeholder_set_invariant_vs_baseline() -> None:
 
 # ==== 只增不改（基线渲染行全保留——增量不触碰既有规则文本）====
 
+#: 忠实度提分批（2026-12-23 PE-1）显式替代登记：OQ-07 裁决改写「最小检索路径」行的
+#: 无条件零引用禁令（verify 轮源外内容过度归因的直接压力源）——基线渲染行因该批
+#: 审定的内容替换而不再逐字在场，按行内特征标记豁免「只增不改」比对；替代行的
+#: 新形态由 test_prompts_grounding.py::test_oq07_knowledge_first_line_rewrite 锁。
+#: 未登记的行仍受全量「只增不改」锁。
+_SUPERSEDED_BASELINE_LINE_MARKERS: dict[str, tuple[str, ...]] = {
+    "fast.synthesis": ("全部事实句仍须逐句带 [n]",),
+    "deep.report_writer": (),
+}
+
 
 def test_additive_only_baseline_rendered_lines_preserved() -> None:
     """改动前基线渲染产物的每一非空行都仍在改后渲染产物中（逐键断言）——
-    防御段必须是纯插入，不得改写/删除既有规则行。"""
+    防御段必须是纯插入，不得改写/删除既有规则行；_SUPERSEDED_BASELINE_LINE_MARKERS
+    登记的替代行除外（替代本身须有批次审定与对应新形态锁，见常量注释）。"""
     baseline = _baseline()
     for key in KEYS:
         baseline_rendered = baseline[key]["rendered"]
+        superseded_markers = _SUPERSEDED_BASELINE_LINE_MARKERS.get(key, ())
         current = render_prompt(
             PROMPTS_CONFIG["prompts"][key], VARS_BY_KEY[key]
         )
@@ -250,6 +262,8 @@ def test_additive_only_baseline_rendered_lines_preserved() -> None:
         missing = [
             line
             for line in baseline_rendered.splitlines()
-            if line.strip() and line not in current_lines
+            if line.strip()
+            and line not in current_lines
+            and not any(marker in line for marker in superseded_markers)
         ]
         assert not missing, f"{key} 改动前渲染行丢失（须只增不改）：{missing[:3]}"

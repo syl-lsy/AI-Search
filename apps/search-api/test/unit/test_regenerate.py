@@ -176,6 +176,25 @@ def _source(ref_no: int, url: str) -> Any:
         url=url,
         snippet="片段",
         score=None,
+        kb_doc_id=None,
+        kb_chunk_ids=None,
+    )
+
+
+def _kb_source(ref_no: int, *, kb_doc_id: str, chunk_id: str) -> Any:
+    """KB sources 行假体（source_type="kb"、url=None、回链两列在场）。"""
+    import types
+
+    return types.SimpleNamespace(
+        id=uuid.uuid4(),
+        ref_no=ref_no,
+        source_type="kb",
+        title=f"KB 切片 {ref_no}",
+        url=None,
+        snippet="KB 片段",
+        score=None,
+        kb_doc_id=uuid.UUID(kb_doc_id),
+        kb_chunk_ids=[chunk_id],
     )
 
 
@@ -933,6 +952,43 @@ async def test_build_regenerate_context_deep_mode_carries_collected_sources() ->
     # 消费面「fast 不引用」由 test_execute_regenerate_success 的 fused 断言锁死
     assert [item["ref_no"] for item in fast_ctx.collected_sources] == [1, 2]
     assert len(fast_ctx.fused) == 2
+
+
+async def test_build_regenerate_context_kb_rows_carry_origin_and_kb_fields() -> None:
+    """修复 2（同根因第二断点）：regenerate 账本重建对 KB 行补带 origin="kb"/
+    kb_doc_id/chunk_id——writer 来源块按 origin 判 KB 卡（否则渲染成空 source 的
+    web 卡）；web 行条目形态逐字节不变（零新键）。"""
+    turn = _turn(mode="deep")
+    kb_doc_id = "44444444-4444-4444-8444-000000000001"
+    session = _RegenSession(
+        turn=turn,
+        sources=[
+            _kb_source(1, kb_doc_id=kb_doc_id, chunk_id="chunk-1"),
+            _kb_source(2, kb_doc_id=kb_doc_id, chunk_id="chunk-2"),
+            _source(3, "https://a/1"),
+        ],
+        events=[],
+    )
+    scheduler = _scheduler(session)
+
+    ctx = await scheduler._build_regenerate_context(turn)
+
+    by_ref = {item["ref_no"]: item for item in ctx.collected_sources}
+    kb_item = by_ref[1]
+    assert kb_item["origin"] == "kb"
+    assert kb_item["kb_doc_id"] == kb_doc_id
+    assert kb_item["chunk_id"] == "chunk-1"
+    assert kb_item["url"] is None
+    assert by_ref[2]["chunk_id"] == "chunk-2"
+    web_item = by_ref[3]
+    assert web_item == {
+        "ref_no": 3,
+        "url": "https://a/1",
+        "title": "来源 3",
+        "snippet": "片段",
+        "source_type": "web",
+        "score": 0.0,
+    }
 
 
 # ---- 双评审修复：线程行锁 / 加载段收口 ----

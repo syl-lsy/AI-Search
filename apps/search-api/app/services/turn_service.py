@@ -1370,6 +1370,35 @@ def _clamp_source_item(item: Mapping[str, Any], *, face: str) -> dict[str, Any]:
     return out
 
 
+def _rebuild_collected_source(index: int, row: Any) -> dict[str, Any]:
+    """regenerate 账本条目重建（deep 分支 collected_sources）：sources 行 → 候选 dict。
+
+    修复 2（B19 回归同根因第二断点）：KB 行（source_type="kb"、url=None，写入侧已落
+    kb_doc_id/kb_chunk_ids 两列）补带 `origin="kb"`/`kb_doc_id`/`chunk_id`
+    （chunk_id=kb_chunk_ids[0]）——否则 writer 来源块会把 KB 卡渲染成 source="" 的
+    web 卡（`_sources_block` 按 origin 判 KB）。web 行条目形态逐字节不变（纯 web
+    regenerate 输入零变化）。
+    """
+    source_type = str(row.source_type or "web")
+    item: dict[str, Any] = {
+        "ref_no": int(row.ref_no) if row.ref_no is not None else index,
+        "url": row.url,
+        "title": row.title,
+        "snippet": row.snippet or "",
+        "source_type": source_type,
+        "score": float(row.score) if row.score is not None else 0.0,
+    }
+    if source_type == "kb":
+        chunk_ids = getattr(row, "kb_chunk_ids", None)
+        kb_doc_id = getattr(row, "kb_doc_id", None)
+        item["origin"] = "kb"
+        item["kb_doc_id"] = str(kb_doc_id) if kb_doc_id else None
+        item["chunk_id"] = (
+            str(chunk_ids[0]) if isinstance(chunk_ids, list) and chunk_ids else None
+        )
+    return item
+
+
 # ---- turns.query_type 落库值域（0015 迁移 / data-model §1.3 v1.24）----
 #: 八值枚举唯一事实源=app.agent.state.QueryType（与节点 fast_rewrite.QueryType
 #: 双源锁死）；本集合只做落库前比对，不从字面重复枚举。
@@ -3149,14 +3178,7 @@ class ThreadScheduler:
         # 来源块 [n]=ref_no、finalize 引用核对账本——行 ref_no 原值直取不重编号）；
         # fast 分支零消费（fused 即综合上下文，零回退）
         ctx.collected_sources = [
-            {
-                "ref_no": int(row.ref_no) if row.ref_no is not None else index,
-                "url": row.url,
-                "title": row.title,
-                "snippet": row.snippet or "",
-                "source_type": str(row.source_type or "web"),
-                "score": float(row.score) if row.score is not None else 0.0,
-            }
+            _rebuild_collected_source(index, row)
             for index, row in enumerate(source_rows, start=1)
         ]
         ctx.search_strategy = strategy

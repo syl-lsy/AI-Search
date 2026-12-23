@@ -85,6 +85,7 @@ from app.agent.graphs.signals import emit_sources, emit_stage
 from app.agent.guards import ensure_not_canceled
 from app.agent.nodes.deep_research import (
     _STUB_SUPPLEMENT_NOTE_KB_ONLY,
+    _candidate_ledger_key,
     _merge_candidates,
     _merge_urls,
     resolve_tool_scope,
@@ -218,13 +219,15 @@ async def supplement(state: Any, config: RunnableConfig | None = None) -> dict[s
         raise SearchChainUnavailable("搜索链未注入（registry 未启动）——无法执行 supplement")
 
     visited = set(prior_visited)  # 已读 URL 账本（「已读」语义——research record_visited 仅 read/snapshot 登记）
-    # 评审修复 1：registered 账本 = state.collected_sources url 集（research/supplement
-    # 两段**已发射** URL 的单一事实源，ref_no 冻结语义天然承载——已发射未读 URL 重现时
-    # 跳过：不 emit、不占 ref_no、不入册，防同 URL 双 ref_no 违反 api.md §7.2:739）
+    # 评审修复 1：registered 账本 = state.collected_sources 已发射账本键全集
+    # （research/supplement 两段**已发射**候选的单一事实源，ref_no 冻结语义天然
+    # 承载——已发射未读候选重现时跳过：不 emit、不占 ref_no、不入册，防同键双
+    # ref_no 违反 api.md §7.2:739）。键域=research `_candidate_ledger_key` 单一
+    # 事实源（KB 候选 `kb:{chunk_id}`、web 候选 `url`——旧实现纯 url 键漏 KB 账本）
     registered = {
-        item["url"]
+        key
         for item in prior_collected
-        if isinstance(item.get("url"), str) and item["url"]
+        if (key := _candidate_ledger_key(item)) is not None
     }
 
     usable, truncated = _usable_gaps(state.get("gaps") if is_mapping else None, searched)

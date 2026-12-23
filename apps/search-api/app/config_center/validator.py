@@ -114,6 +114,13 @@ SYNTHESIS_VARIANT_PREFIXES: tuple[str, ...] = (
 #: 静默丢历史注入（`render_prompt` 无该变量时不报错，历史块被无提示弃用）——拒收。
 SYNTHESIS_REQUIRED_PLACEHOLDERS: tuple[str, ...] = ("{{history_block}}",)
 
+#: fast.synthesis「引用忠实」grounding 段行锚点（忠实度提分批，2026-12-23——源外内容
+#: 引用纪律整段：有源必引 + 源外禁借号 + 明示语态/无引用陈述两个合法出口）。
+#: **在场校验（告警级，非安全护栏，CR-2 修订）**：只校验行首锚点，最终文案不进
+#: 校验；缺失经 synthesis_grounding_warnings 告警不拒收——硬拒会使旧版模板热更
+#: 回退被拒（回退门失效）且代码先行部署时静默回落 L4。
+SYNTHESIS_GROUNDING_LINE_PREFIX: str = "引用忠实（"
+
 #: common.safety_reply 段行的类别 → 前缀映射（B13 输入安全工单——行级类别段锚点；
 #: v1.31 三类别：danger/profanity/privacy）。**唯一事实源**：validator 据此做前缀
 #: 齐备硬校验（缺段拒收、键缺失不拒收回落内置默认），safety.reply 直接 import 同一
@@ -310,6 +317,30 @@ def safety_token_warnings(prompts_section: Mapping[str, Any]) -> list[str]:
     return warnings
 
 
+def synthesis_grounding_warnings(prompts_section: Mapping[str, Any]) -> list[str]:
+    """§1 忠实度提分批（CR-2 修订）：fast.synthesis「引用忠实」段**在场软校验——
+    告警不拒收，非安全护栏**。
+
+    硬拒收的两个失效面（CR-2 P1）：①回退门失效——单键热更回退到无锚点旧版被整版
+    拒收；②代码先行部署时运行态旧 prompts 触发 AssetValidationError → L1 监听端
+    保留旧版失败、静默回落 L4 内置默认（提示词漂移陷阱）。故沿 B13 safety token
+    软校验先例只告警：缺锚点 = 源外内容引用纪律整段失效（faithfulness 假阳性回升
+    风险），运维侧凭 WARNING 观测决定是否补发热更版；只校验行首锚点，最终文案
+    不进校验。
+    """
+    warnings: list[str] = []
+    value = prompts_section.get("fast.synthesis")
+    if isinstance(value, str) and not any(
+        line.startswith(SYNTHESIS_GROUNDING_LINE_PREFIX) for line in value.splitlines()
+    ):
+        warnings.append(
+            f"fast.synthesis：缺引用忠实段行锚点 {SYNTHESIS_GROUNDING_LINE_PREFIX}"
+            "（grounding 约束段缺失——源外引用纪律整段失效；软校验不拒收，"
+            "支持旧版模板回退与代码先行部署）"
+        )
+    return warnings
+
+
 class PromptsPayload(_Envelope):
     """提示词模板：键位即契约（{graph}.{node} / memory.* / home.* / common.*）。
 
@@ -331,6 +362,12 @@ class PromptsPayload(_Envelope):
     SAFETY_REPLY_LINE_PREFIXES）；② fast.rewrite / deep.planner 的 safety 字段 token
     软校验（safety_token_warnings——**告警不拒收**，防旧提示词被硬拒后生产回落 L4
     内置默认造成提示词漂移的部署陷阱）。
+
+    忠实度提分批增量（grounding 段在场校验——**告警级，非安全护栏**，CR-2 修订）：
+    `fast.synthesis` 缺「引用忠实（」行锚点（SYNTHESIS_GROUNDING_LINE_PREFIX）时经
+    synthesis_grounding_warnings 记告警不拒收——硬拒会令旧版模板热更回退被拒（回退门
+    失效）、且代码先行部署时运行态旧 prompts 静默回落 L4（提示词漂移陷阱）；沿 B13
+    safety token 软校验先例，告警接 ConfigLog WARNING 通道，最终文案不进校验。
     """
 
     model_config = ConfigDict(extra="allow")
@@ -405,6 +442,16 @@ class PromptsPayload(_Envelope):
         from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
 
         for message in safety_token_warnings(self.prompts):
+            ConfigLog(message=message, data_id="ai_search.agent.prompts.json").warning()
+        return self
+
+    @model_validator(mode="after")
+    def _warn_missing_grounding_anchor(self) -> "PromptsPayload":
+        """忠实度提分批（CR-2 修订）：fast.synthesis「引用忠实」段在场软校验
+        （synthesis_grounding_warnings——告警不拒收，非安全护栏，理由见该函数）。"""
+        from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
+
+        for message in synthesis_grounding_warnings(self.prompts):
             ConfigLog(message=message, data_id="ai_search.agent.prompts.json").warning()
         return self
 

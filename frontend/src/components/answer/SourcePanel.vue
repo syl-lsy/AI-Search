@@ -298,13 +298,16 @@ function initialOf(src: Source): string {
   box-shadow: 0 0 0 2px var(--color-accent-border);
   background: var(--color-accent-bg);
 }
-/* 圆角一体容器：max-height 限高 + 内部滚动（顶栏 sticky 保留） */
+/* 圆角一体容器：max-height 限高 + 内部滚动（顶栏 sticky 保留）；overflow-x 显式 hidden——
+   规范里另一轴 visible + 本轴 auto 会计算为 auto（出现横向滚动条），横向内容一律钳死不外溢
+   （min-content blowout 治理兜底，见 .src-body 注） */
 .src-frame {
   background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   max-height: 560px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 .src-panel-head {
   position: sticky;
@@ -331,12 +334,20 @@ function initialOf(src: Source): string {
 .src-panel-head.open .chev {
   transform: rotate(180deg);
 }
+/* 轨道 minmax(0,1fr)（min-content blowout 治理，2026-12-22 活体实测回归）：裸 `1fr` =
+   minmax(auto,1fr)，轨道 auto 最小尺寸被网格项 min-content（nowrap 组标题/域名）撑爆 →
+   组与卡片被拉宽溢出容器、出现横向滚动条。minmax(0,1fr) 使轨道不再参与 min-content 计算，
+   配合下方网格项 min-width:0（解除 automatic minimum）让条目收缩到轨道宽，
+   组标题/域名的 ellipsis 与标题/摘要 clamp 由此真正生效 */
 .src-body {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
-/* 组容器（v1.21）：组间分隔（相邻兄弟规则）；组内条目分隔由卡片承担 */
+/* 组容器（v1.21）：组间分隔（相邻兄弟规则）；组内条目分隔由卡片承担；min-width:0/max-width:100%
+   = 网格项可收缩护栏（单列与窄屏 auto-fill 两形态共用基线声明） */
 .src-group {
+  min-width: 0;
+  max-width: 100%;
   padding-bottom: var(--space-2);
 }
 .src-group.has-divider {
@@ -362,8 +373,11 @@ function initialOf(src: Source): string {
 .src-group-collecting {
   flex: none;
 }
-/* 多行卡（设计说明 v1.5）：条目间分隔线（相邻兄弟规则），非独立卡片描边 */
+/* 多行卡（设计说明 v1.5）：条目间分隔线（相邻兄弟规则），非独立卡片描边；min-width:0/
+   max-width:100% 与 .src-group 同款网格项收缩护栏（窄屏多列形态下卡片同样不撑爆轨道） */
 .src-card {
+  min-width: 0;
+  max-width: 100%;
   padding: var(--space-3) var(--space-4);
   background: transparent;
   transition: background var(--duration-fast) var(--ease-out);
@@ -539,7 +553,9 @@ function initialOf(src: Source): string {
     position: static;
   }
   .src-body {
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    /* 轨道下限 min(280px, 100%)：容器窄于 280px 时轨道不再反向撑破容器（单列基线 minmax(0,1fr)
+       同治理面；.src-group/.src-card 的 min-width:0 基线护栏两形态共用） */
+    grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
     gap: var(--space-2);
   }
   /* 多列形态下去掉行间分隔线（卡间以间距分层） */

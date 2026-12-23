@@ -51,6 +51,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
+from app.agent.evidence_slice import clip_evidence
 from app.agent.external_content import external_content
 from app.agent.guards import (
     RetryWindow,
@@ -64,6 +65,11 @@ from app.agent.guards import (
 )
 from app.agent.graphs.signals import emit_fallback_token, emit_stage, emit_thinking_reset
 from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
+from app.agent.observability import (
+    METADATA_VALUE_MAX_CHARS,
+    merge_config_metadata,
+    sources_compact,
+)
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.tools.registry import SearchChainUnavailable
 from app.agent.memory.short_memory import (
@@ -294,25 +300,24 @@ def _apply_answerable_variant(
 
 
 #: 观测 metadata 单值截断上限（ARCH §6.6 v1.43「metadata 单值 ≤200 字符」口径——
-#: trace 层钉立的值形态纪律，span 层同规；snippet 与 user_query 共用）
-_METADATA_VALUE_MAX_CHARS = 200
+#: trace 层钉立的值形态纪律，span 层同规；**保留域收窄为标量键** `user_query` 等，
+#: `sources_compact` 数组值豁免——切片归 `evidence_slice.clip_evidence` 单一事实源）
+#: （单一事实源迁入 app/agent/observability.py，此名保留为薄别名——既有引用面零改）
+_METADATA_VALUE_MAX_CHARS = METADATA_VALUE_MAX_CHARS
 
 
 def _sources_compact(fused: list[Any]) -> list[dict[str, Any]]:
-    """fused 检索列表紧凑投影（ref_no 与 [n] 引用编号对齐——_sources_block 同序）。"""
-    return [
-        {
-            "ref_no": index,
-            "url": str(item.get("url") or ""),
-            "title": str(item.get("title") or ""),
-            "snippet": str(item.get("snippet") or "")[:_METADATA_VALUE_MAX_CHARS],
-        }
-        for index, item in enumerate(fused, start=1)
-    ]
+    """fused 检索列表紧凑投影（ref_no 与 [n] 引用编号对齐——_sources_block 同序）。
+    薄别名：委托共享模块 `observability.sources_compact`（raw-item 缺省口径，
+    兼容既有直调引用面；节点主路径消费 `evidence_slices` 切片记录）。"""
+    return sources_compact(fused)
 
 
 def _strategy_metadata(
-    state: Mapping[str, Any], *, fused_for_prompt: list[Any] | None = None
+    state: Mapping[str, Any],
+    *,
+    fused_for_prompt: list[Any] | None = None,
+    evidence_slices: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """轮策略观测元数据（ARCH §6.6 v1.44：search_strategy 与 query_type 同通道）。
 
@@ -323,12 +328,15 @@ def _strategy_metadata(
 
     Option B 增补键（装配面如实口径——v1.53 评审修正）：
     - `user_query`：本轮用户原始问题（state.query，不取改写后的 rewritten_queries；
-      截断 ≤200 字符，同 v1.43 metadata 单值口径）；
-    - `sources_compact`：来源供给面非空时的紧凑投影 [{ref_no,url,title,snippet≤200}]，
-      ref_no 与 [n] 引用编号对齐；**供给面为空时键省略**（键可省口径，同 api.md images 行）。
-      v1.70 修订：**supply 口径传 `fused_for_prompt`**（含 REQ-017 父轮扩展卡——
-      parented 轮 [N+1..] 编号的卡进 metadata，M4 引用有效性分桶需要完整供给面）；
-      缺省回落 `state.fused`（非父轮轮零变化）。
+      截断 ≤200 字符，同 v1.43 metadata 单值口径——**标量键保留域**）；
+    - `sources_compact`：来源供给面非空时的紧凑投影 [{ref_no,url,title,snippet,
+      (attachments),(snippet_truncated)}]，ref_no 与 [n] 引用编号对齐；**供给面为空
+      时键省略**（键可省口径，同 api.md images 行）。**切片单一事实源（忠实度提分
+      批 P0-A）**：优先消费 `evidence_slices`（synthesis 入口一次 `clip_evidence`
+      产物——与 prompt `_sources_block` 同切片、不同编码：metadata 原文不转义，
+      snippet 不再截 200；KB 附件透出 attachments 原文；总闸被裁条带
+      snippet_truncated）。缺省回落 raw 供给面再切（`fused_for_prompt` 含 REQ-017
+      父轮扩展卡——parented 轮 [N+1..] 卡片进 metadata；再回落 `state.fused`）。
 
     **消费面限制（如实，不夸大）**：
     - **序列化形态**：本函数返回结构化值（list/dict），但 Langfuse SDK 对非 str 值经
@@ -347,9 +355,19 @@ def _strategy_metadata(
         "search_strategy": _resolve_strategy(state),
         "user_query": str(state.get("query") or "")[:_METADATA_VALUE_MAX_CHARS],
     }
-    fused = fused_for_prompt if fused_for_prompt is not None else state.get("fused") or []
-    if fused:
-        metadata["sources_compact"] = _sources_compact(fused)
+    if evidence_slices is not None:
+        slices = evidence_slices
+    else:
+        fused = (
+            fused_for_prompt if fused_for_prompt is not None else state.get("fused") or []
+        )
+        slices = clip_evidence(fused, include_attachments=True) if fused else []
+    if slices:
+        # 同切片投影：snippet_max=None（切片已在入口决定，不截 200）；attachments
+        # 随切片透出（include_attachments=True 保证切片记录再入时附件不丢）
+        metadata["sources_compact"] = sources_compact(
+            slices, snippet_max=None, include_attachments=True
+        )
     query_type = state.get("query_type")
     if isinstance(query_type, str) and query_type:
         metadata["query_type"] = query_type
@@ -361,22 +379,35 @@ def _with_strategy_metadata(
     state: Mapping[str, Any],
     *,
     fused_for_prompt: list[Any] | None = None,
+    evidence_slices: list[dict[str, Any]] | None = None,
 ) -> RunnableConfig:
     """config 浅拷贝 + metadata 合并（callbacks/configurable 原样保留）。
 
-    `fused_for_prompt` 透传 sources_compact 的供给面口径（含 REQ-017 父轮扩展卡，
-    见 `_strategy_metadata` v1.70 注）；None 回落 state.fused（非父轮轮零变化）。
+    `evidence_slices`（synthesis 入口一次 `clip_evidence` 产物）优先——与 prompt
+    `_sources_block` 同吃同一返回值（同切片、不同编码）；缺省时 `fused_for_prompt`
+    透传 supplies（含 REQ-017 父轮扩展卡，见 `_strategy_metadata` 注），None 回落
+    state.fused。浅拷贝合并委托共享模块 `observability.merge_config_metadata`
+    （fast 产出逐字节不变）。
     """
-    base: dict[str, Any] = dict(config or {})
-    metadata = dict((config or {}).get("metadata") or {})
-    metadata.update(_strategy_metadata(state, fused_for_prompt=fused_for_prompt))
-    base["metadata"] = metadata
-    return base  # type: ignore[return-value]
+    return merge_config_metadata(
+        config,
+        _strategy_metadata(
+            state,
+            fused_for_prompt=fused_for_prompt,
+            evidence_slices=evidence_slices,
+        ),
+    )
 
 
-def _sources_block(fused: list[dict[str, Any]]) -> str:
+def _sources_block(items: list[dict[str, Any]]) -> str:
     """来源块装配（§6.4.3）：逐条 <external_content source="{url}" type="web"> 包裹，
     编号 [i] 可见（[n] 对应来源列表第 n 条）。
+
+    **证据切片消费面（忠实度提分批 P0-A）**：主路径消费 `evidence_slice.clip_evidence`
+    产出的切片记录（条目/顺序/snippet 与 metadata `sources_compact` 同源——先截断
+    后转义，转义在渲染时对切片原始文本执行）；亦兼容直传原始 fused 条目（既有单测
+    直调面：缺 `ref_no`/`attachments` 时回落位置编号与 `sibling_attachments`）。
+    渲染形态（两基件无条件拼接、附件段条件追加、KB/web source 属性）逐字节保持。
 
     开闭标记/属性经共享 helper（`app/agent/external_content.py`，M2 批次 1 收敛——与
     followups_service 同源，格式漂移风险收口）；**转义硬边界（P1 修复）**：title/snippet
@@ -390,7 +421,7 @@ def _sources_block(fused: list[dict[str, Any]]) -> str:
     html.escape 转义硬边界（击穿面同口径）。
     """
     blocks: list[str] = []
-    for index, item in enumerate(fused, start=1):
+    for index, item in enumerate(items, start=1):
         title = html.escape(str(item.get("title") or ""), quote=True)
         snippet = html.escape(str(item.get("snippet") or ""), quote=True)
         origin = item.get("origin")
@@ -400,13 +431,18 @@ def _sources_block(fused: list[dict[str, Any]]) -> str:
         source_attr = (
             f"kb:{item.get('kb_doc_id')}" if is_kb else str(item.get("url") or "")
         )
+        # 编号：切片记录自带 ref_no（fast 位置 1..N，与 metadata 同源）；原始条目
+        # 直调回落 enumerate 位置编号（既有单测直调面）。
+        label = item.get("ref_no", index)
         # REQ-074 修复轮 P2-1：两基件（标题行 + snippet）**无条件拼接**——空 snippet
         # 仍保留尾换行（`[n] title\n`），与 REQ-074 前形态逐字节一致（PRD A60② GWT
         # 「七键全缺省 sources 逐字节一致」）；附件段（W2 新面，无 GWT 约束）维持
         # 条件追加——非空时以单换行接在基件之后、仍是同一 external_content 块。
-        body = f"[{index}] {title}\n{snippet}"
+        body = f"[{label}] {title}\n{snippet}"
         if is_kb:
-            attachments = item.get("sibling_attachments")
+            attachments = item.get("attachments")
+            if attachments is None:
+                attachments = item.get("sibling_attachments")
             if isinstance(attachments, list):
                 att_parts: list[str] = []
                 for attachment in attachments:
@@ -547,6 +583,12 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
     # 本轮自有 fused 卡全量落库一致；紧缩会让正文引用编号与补行 ref_no 错位）。
     parent_extension = _parent_source_extension(fused, state)
     fused_for_prompt = fused + parent_extension
+    # 证据切片单一事实源（忠实度提分批 P0-A）：入口一次 clip_evidence，prompt
+    # `_sources_block` 与 metadata `sources_compact` 同吃本返回值（同切片、不同编码：
+    # prompt 渲染侧 html.escape(quote=True)、metadata 侧原文）。fast 不新增逐条上限
+    # （透传上游 fuse_rerank 500 截断面，prompt 逐字节不变）；KB 附件入切片（OQ-02）；
+    # 全轮总闸 24000 两侧同值（OQ-03，触发时尾部条目 snippet 同步缩短且不丢条目）。
+    evidence_slices = clip_evidence(fused_for_prompt, include_attachments=True)
 
     template = _apply_answerable_variant(
         resolve_prompt("fast.synthesis"),
@@ -588,7 +630,7 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
             # （<memory_context> 半信任包裹由 pack_injection 承载；空=渲染空串，现状
             # 逐字节 G3）
             "memory_block": str(state.get("memory_block") or ""),
-            "sources_block": _sources_block(fused_for_prompt),
+            "sources_block": _sources_block(evidence_slices),
             "query": query,
         },
     )
@@ -637,7 +679,7 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
                 async for chunk in model.astream(
                     messages,
                     config=_with_strategy_metadata(
-                        config, state, fused_for_prompt=fused_for_prompt
+                        config, state, evidence_slices=evidence_slices
                     ),
                 ):
                     accumulated.append(_text_of(chunk))

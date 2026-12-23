@@ -23,6 +23,7 @@ from app.config_center.validator import (
     SYNTHESIS_VARIANT_PREFIXES,
     safety_token_warnings,
     sniff_secret_violations,
+    synthesis_grounding_warnings,
     validate_asset,
 )
 
@@ -498,6 +499,47 @@ class TestPromptsSearchStrategyRules:
         """内置默认（v1.20 文本）过新校验——校验面与契约文本同源。"""
         payload = _mutated(PROMPTS_DATA_ID, lambda p: None)
         assert validate_asset(PROMPTS_DATA_ID, payload) == payload
+
+
+class TestSynthesisGroundingSoftCheck:
+    """忠实度提分批（CR-2 修订）：fast.synthesis「引用忠实」段**在场校验——告警级，
+    非安全护栏**（缺锚点不拒收）。
+
+    硬拒收会令回退门失效：单键热更回退到无锚点旧版被整版拒收（回退不可用）；且代码
+    先于热更上线时，运行态旧 prompts 触发 AssetValidationError → L1 监听端保留旧版
+    失败、静默回落 L4 内置默认（提示词漂移陷阱，同 B13 safety token 硬拒教训）。
+    故沿 B13 safety_token_warnings / retry.connection 软校验先例只告警。
+    """
+
+    def test_defaults_have_no_grounding_warnings(self):
+        """内置默认已含 grounding 段——零告警（否则每次校验刷 WARNING 噪音）。"""
+        prompts = BUILTIN_DEFAULTS[PROMPTS_DATA_ID]["prompts"]
+        assert synthesis_grounding_warnings(prompts) == []
+
+    def test_old_synthesis_without_grounding_anchor_passes_with_warning(self):
+        """旧模板（无「引用忠实（」锚点）→ 校验**通过**且产生一条告警（不拒收）。
+        （回退门可用性：旧版可经热更回发；代码先行部署不静默回落 L4。）"""
+        payload = _mutated(
+            PROMPTS_DATA_ID,
+            lambda p: p["prompts"].update(
+                {
+                    "fast.synthesis": p["prompts"]["fast.synthesis"].replace(
+                        "引用忠实（", "引用规范（"
+                    )
+                }
+            ),
+        )
+        assert validate_asset(PROMPTS_DATA_ID, payload) == payload
+        warnings = synthesis_grounding_warnings(payload["prompts"])
+        assert len(warnings) == 1
+        assert "fast.synthesis" in warnings[0]
+        assert "引用忠实" in warnings[0]
+        assert "不拒收" in warnings[0]
+
+    def test_missing_keys_are_silent(self):
+        """键缺失不告警（回落内置默认，内置默认自带锚点，无重复计数）。"""
+        assert synthesis_grounding_warnings({}) == []
+        assert synthesis_grounding_warnings({"fast.synthesis": 123}) == []  # 非字符串形态不碰
 
 
 class TestConnectionRetryNode:

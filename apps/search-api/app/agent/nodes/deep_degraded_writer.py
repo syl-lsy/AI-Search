@@ -66,10 +66,12 @@ from app.agent.nodes.deep_guards import (
     _MIN_ENVELOPE_S,
 )
 from app.agent.nodes.deep_writer import (
+    _ledger_top,
+    _sources_block_from_ledger,
     _subagent_reports_block,
-    _sources_block,
     _sources_top_n,
 )
+from app.agent.observability import with_eval_metadata
 from app.agent.nodes.synthesis import (
     _DIGEST_SNIPPET_MAX_CHARS,
     _DIGEST_TITLE_MAX_CHARS,
@@ -140,6 +142,8 @@ async def degraded_writer(state: Any, config: RunnableConfig | None = None) -> d
     spec = state_map.get("spec")
     spec = spec if isinstance(spec, Mapping) else {}
     sources = state_map.get("collected_sources")
+    top_n = _sources_top_n(spec)
+    source_ledger = _ledger_top(sources, top_n)  # prompt 来源块与 metadata 共用同一切片
     lang = _digest_lang(state_map.get("query_lang"))
     label = _reason_label(lang, state_map.get("degraded_reason"))
 
@@ -153,7 +157,7 @@ async def degraded_writer(state: Any, config: RunnableConfig | None = None) -> d
             # （包裹链在 TurnRunner 前置完成；空=渲染空串，现状逐字节——synthesis 先例）
             "memory_block": str(state_map.get("memory_block") or ""),
             "subagent_reports_block": _subagent_reports_block(state_map.get("subagent_reports")),
-            "sources_block": _sources_block(sources, _sources_top_n(spec)),
+            "sources_block": _sources_block_from_ledger(source_ledger),
         },
     )
 
@@ -182,9 +186,19 @@ async def degraded_writer(state: Any, config: RunnableConfig | None = None) -> d
             )
         except Exception:  # noqa: BLE001 —— deadline 异常视同包络满额（guards 同款）
             envelope = DEGRADED_WRITER_ENVELOPE_S
+    # 评估声明键（契约 §2.1/§2.3：降级轮也要有分）：同 writer 口径——来源切片与
+    # _sources_block 同序同 top_n、ledger_size=账本全长；config 浅拷贝保留既有键
+    eval_config = with_eval_metadata(
+        config,
+        state_map,
+        target="answer",
+        sources=source_ledger,
+        ledger_size=len(sources) if isinstance(sources, list) else 0,
+        ref_no_key="ref_no",
+    )
     try:
         async with asyncio.timeout(envelope):
-            result = await chain.ainvoke(prompt_text, config=config)
+            result = await chain.ainvoke(prompt_text, config=eval_config)
             text = _text_of(result)
     except Exception as exc:  # noqa: BLE001 —— 单调用包络内一切失败归兜底（降级路径
         # 恒有产出；CancelledError 属 BaseException 不被吞——取消传播不受影响）

@@ -81,6 +81,7 @@ def _sources(count: int) -> list[dict[str, Any]]:
 
 _STATE: dict[str, Any] = {
     "query": "pgvector 和 Milvus 个人知识库场景怎么选？",
+    "mode": "deep",
     "query_lang": "zh",
     "spec": {"deep": {"fuse_top_n": 10, "llm_timeout_s": 5}},
     "chat_model_key": "qwen",
@@ -574,14 +575,27 @@ def test_r14_gate_passes_writer_frames_only() -> None:
 async def test_config_passthrough_to_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """config 透传（Langfuse callbacks / UsageCollector 挂载依赖 config 传递——
-    reflect._invoke 同款纪律）。"""
+    """config 浅拷贝透传：callbacks/configurable 原对象保留、既有 metadata 键保留
+    （Langfuse callbacks / UsageCollector / messages 放行门依赖 config 传递——
+    评估 metadata 合并只新建外层 dict 与 metadata dict，不替换既有对象）。"""
     model, _ = _install(monkeypatch, [[*_REPORT_PIECES]])
     config = _config(model_mapping={"chat": {"options": {"qwen": "chat-standard"}}})
+    callbacks = [object()]
+    config["callbacks"] = callbacks
+    config["metadata"] = {"langgraph_node": "writer", "turn_id": "t-1"}
 
     await writer(_state_with(), config)
 
-    assert model.configs[0] is config
+    passed = model.configs[0]
+    assert passed is not config
+    assert passed["callbacks"] is callbacks
+    assert passed["configurable"] is config["configurable"]
+    assert passed["metadata"]["langgraph_node"] == "writer"
+    assert passed["metadata"]["turn_id"] == "t-1"
+    assert passed["metadata"]["eval_answer"] is True
+    assert passed["metadata"]["eval_mode"] == "deep"
+    # 原 config metadata 不被原地污染
+    assert "eval_answer" not in config["metadata"]
 
 
 async def test_writer_forces_thinking_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -643,3 +657,77 @@ async def test_writer_appends_approval_note_as_user_role_section(
         model_g3, _ = _install(monkeypatch, [[*_REPORT_PIECES]])
         await writer(_state_with(approval_note=note), _config())
         assert model_g3.prompts[0] == base
+
+
+# ==== 线上评估 metadata 发射面（契约 deep-travel-eval-coverage-plan-20261223 §2.1/§2.3）====
+
+
+async def test_writer_emits_eval_answer_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """writer 生成 span metadata：eval_answer/eval_mode/user_query + sources_compact
+    （与 _sources_block 同序同 top_n 切片：ref_no 取条目字段）+ sources_ledger_size
+    （= collected_sources 账本全长）；不写 search_strategy / query_type / eval_plan。"""
+    model, _ = _install(monkeypatch, [[*_REPORT_PIECES]])
+    state = _state_with(collected_sources=_sources(12))
+
+    await writer(state, _config())
+
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert metadata["eval_answer"] is True
+    assert metadata["eval_mode"] == "deep"
+    assert metadata["user_query"] == state["query"]
+    assert metadata["sources_ledger_size"] == 12
+    compact = metadata["sources_compact"]
+    assert len(compact) == 10  # 同 _sources_block 的 top_n 切片（fuse_top_n 缺省 10）
+    assert [item["ref_no"] for item in compact] == list(range(1, 11))
+    assert compact[0] == {
+        "ref_no": 1,
+        "url": "https://s.example/1",
+        "title": "来源1",
+        "snippet": "片段1",
+    }
+    assert "search_strategy" not in metadata
+    assert "query_type" not in metadata
+    assert "eval_plan" not in metadata
+
+
+async def test_writer_eval_metadata_empty_sources_omits_compact_and_ledger_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空供给：sources_compact 键省略、sources_ledger_size=0；其余键照发。"""
+    model, _ = _install(monkeypatch, [[*_REPORT_PIECES]])
+
+    await writer(_state_with(collected_sources=[]), _config())
+
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert "sources_compact" not in metadata
+    assert metadata["sources_ledger_size"] == 0
+    assert metadata["eval_answer"] is True
+
+
+async def test_writer_eval_metadata_snippet_truncated_to_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sources_compact.snippet 截断 ≤200（与 fast 同口径单一常量）。"""
+    model, _ = _install(monkeypatch, [[*_REPORT_PIECES]])
+    long_source = {**_sources(1)[0], "snippet": "字" * 500}
+
+    await writer(_state_with(collected_sources=[long_source]), _config())
+
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert len(metadata["sources_compact"][0]["snippet"]) == 200
+
+
+async def test_writer_eval_metadata_emitted_on_fallback_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM 失败兜底路径：config 装配不抛异常且 metadata 已随调用带出（兜底前 astream
+    已以装配后 config 发起）。"""
+    model, _ = _install(monkeypatch, [[RuntimeError("网关断连")]])
+
+    update = await writer(_state_with(), _config())
+
+    assert update["errors"] == [{"stage": "write", "reason": "llm_call_failed"}]
+    metadata = (model.configs[0] or {}).get("metadata") or {}
+    assert metadata["eval_answer"] is True
+    assert metadata["eval_mode"] == "deep"
+    assert metadata["sources_ledger_size"] == 2

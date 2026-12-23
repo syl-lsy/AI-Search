@@ -907,11 +907,12 @@ describe('B22 HITL 审批门接线（v1.40 批次 3 第三段：刷新恢复弹�
     expect(panel!.textContent).toContain('内部设计文档-检索融合.md') // 预览数据随 2.5 恢复
     // awaiting 轮照常建立订阅（等待期事件流；此前仅 running|queued 订阅为刷新恢复缺口）
     expect(MockEventSource.instances.some((i) => i.url.includes(TURN_ID_AWAITING))).toBe(true)
-    // 占线判定面互不侵入（v1.40 第四段补）：liveTurn/canStop 仍只认 running|queued——
-    // awaiting 态停止钮不出现（停止语义由弹层「取消本轮」承接，§3 生命周期 15）、
-    // 提交钮在位（追问条非占线形态，placeholder 非 followDisabledHint）
-    expect(wrapper!.find('[data-testid="follow-bar"] [data-testid="stop-btn"]').exists()).toBe(false)
-    expect(wrapper!.find('[data-testid="follow-bar"] [data-testid="submit-btn"]').exists()).toBe(true)
+    // 占线判定面互不侵入（v1.40 第四段补；frontend-api v1.55 措辞钉正）：liveTurn/canStop 仍只认
+    // running|queued——awaiting 态停止钮不出现（停止语义由弹层「取消本轮」承接，§3 生命周期 15）；
+    // v1.55 新行为：弹层开启期间 follow-bar 内 SearchCard 不渲染（弹层占据输入区、关闭后恢复，
+    // 详见 answer-view-approval-input-visibility.test.ts）——占线形态断言由「卡不渲染 + fab 隐藏」承接
+    expect(wrapper!.find('[data-testid="follow-bar"]').exists()).toBe(false)
+    expect(wrapper!.find('.fab-above-input').exists()).toBe(false)
   })
 
   it('approved 回看轮：无弹层 + 问题下方折叠条渲染；no_hit（web 直达）轮零审批痕迹', async () => {

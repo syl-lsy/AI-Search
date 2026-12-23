@@ -41,14 +41,14 @@ model_list:
       output_cost_per_token: 1.127e-06
   - model_name: chat-standard-glm
     litellm_params:
-      model: openai/GLM-5.3                         # TODO(S0-B组-逐字核对)：智谱控制台 chat 主力 id
+      model: openai/GLM-5.4                         # 2026-12-22 换代 GLM-5.3→GLM-5.4（官方 id glm-5.4，2026-12-02 API 上线，价格与 5.3 持平）；TODO(S0-B组-逐字核对) 沿袭——以智谱控制台为准
       api_base: os.environ/ZHIPU_CODING_PLAN_BASE_URL
       api_key: os.environ/ZHIPU_CODING_PLAN_API_KEY
       allowed_fails: 3
       cooldown_time: 60
     model_info:
       mode: chat
-      input_cost_per_token: 1.127e-06       # ¥8/M 输入·¥28/M 输出 刊例 @7.1（2026-11-06 智谱定价页）
+      input_cost_per_token: 1.127e-06       # ¥8/M 输入·¥28/M 输出 刊例 @7.1（2026-11-06 智谱定价页；GLM-5.4 同价 2026-12-22 核实）
       output_cost_per_token: 3.944e-06
   - model_name: chat-standard-deepseek
     litellm_params:

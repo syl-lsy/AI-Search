@@ -65,6 +65,7 @@ from app.agent.external_content import external_content
 from app.agent.graphs.signals import emit_stage
 from app.agent.guards import TurnCanceledSignal, ensure_not_canceled, llm_timeout_s
 from app.agent.llm import build_chat_model, resolve_chat_alias
+from app.agent.observability import with_eval_metadata
 from app.agent.nodes.synthesis import (
     _DIGEST_SNIPPET_MAX_CHARS,
     _DIGEST_TITLE_MAX_CHARS,
@@ -181,20 +182,24 @@ def _subagent_reports_block(reports: Any) -> str:
     return "\n".join(blocks)
 
 
-def _sources_block(sources: Any, top_n: int) -> str:
-    """来源块装配（{{sources_block}} 变量；synthesis._sources_block 同构）。
+def _ledger_top(sources: Any, top_n: int) -> list[Mapping[str, Any]]:
+    """来源账本按 ref_no 升序排序后的前 top_n 切片。
 
-    ref_no 账本序取前 top_n 条（collected_sources 即 ref_no 首现冻结序——防御面
-    按 ref_no 升序排序后截断）；逐条 `<external_content source="{url}" type="web">`
-    包裹，[n]=ref_no（与来源卡编号对齐——引用统一编号去重归 finalize）；
-    title/snippet html.escape(quote=True)（content 侧转义硬边界，属性侧由 helper 承担）。
+    单一事实源：`_sources_block`（writer prompt 实际看到的来源切片）与评估 metadata
+    `sources_compact` 共用同序同切片——faithfulness 判的是模型真正拿到的证据（契约
+    §2.3）；引用编号合法性另由 `sources_ledger_size`（账本全长）交代。
     """
     if not isinstance(sources, list):
-        return ""
-    ledger = sorted(
+        return []
+    return sorted(
         (item for item in sources if isinstance(item, Mapping)),
         key=lambda item: int(item["ref_no"]) if isinstance(item.get("ref_no"), (int, float)) else 0,
     )[:top_n]
+
+
+def _sources_block_from_ledger(ledger: list[Mapping[str, Any]]) -> str:
+    """来源块装配（已切片的账本条目 → {{sources_block}} 文本；`_sources_block` 与
+    writer 共用——writer 先算一次 `_ledger_top` 切片分别喂 prompt 与评估 metadata）。"""
     blocks: list[str] = []
     for item in ledger:
         title = html.escape(str(item.get("title") or "")[:_DIGEST_TITLE_MAX_CHARS], quote=True)
@@ -218,6 +223,19 @@ def _sources_block(sources: Any, top_n: int) -> str:
             )
         )
     return "\n".join(blocks)
+
+
+def _sources_block(sources: Any, top_n: int) -> str:
+    """来源块装配（{{sources_block}} 变量；synthesis._sources_block 同构）。
+
+    ref_no 账本序取前 top_n 条（collected_sources 即 ref_no 首现冻结序——防御面
+    按 ref_no 升序排序后截断）；逐条 `<external_content source="{url}" type="web">`
+    包裹，[n]=ref_no（与来源卡编号对齐——引用统一编号去重归 finalize）；
+    title/snippet html.escape(quote=True)（content 侧转义硬边界，属性侧由 helper 承担）。
+    """
+    if not isinstance(sources, list):
+        return ""
+    return _sources_block_from_ledger(_ledger_top(sources, top_n))
 
 
 def _heading_titles(buffer: str) -> set[str]:
@@ -280,39 +298,44 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
     """writer 节点（deep 子图）：分节流式撰写 → answer_md；失败走兜底不终止。"""
     ensure_not_canceled(config)  # 取消非故障——穿透重抛（TurnRunner _finish_canceled 收尾）
 
-    spec = state.get("spec") if isinstance(state, dict) else None
-    spec = spec if isinstance(spec, Mapping) else {}
-    outline = _clean_outline(state.get("outline") if isinstance(state, dict) else None)
+    # 口径统一：state 一律经 state_view（Mapping 视图——与 with_eval_metadata 同一口径）
+    state_view: Mapping[str, Any] = state if isinstance(state, Mapping) else {}
+    spec_raw = state_view.get("spec")
+    spec = spec_raw if isinstance(spec_raw, Mapping) else {}
+    outline = _clean_outline(state_view.get("outline"))
     top_n = _sources_top_n(spec)
     timeout_s = llm_timeout_s(spec, "deep")  # spec.deep.llm_timeout_s，缺省 120（§6.2）
+    # 来源切片只算一次：prompt sources_block 与评估 metadata sources_compact 共用
+    # （契约 §2.3 同序同 top_n 切片）；sources_ledger_size = collected_sources 账本全长
+    collected_sources = state_view.get("collected_sources")
+    eval_sources = _ledger_top(collected_sources, top_n)
+    ledger_size = len(collected_sources) if isinstance(collected_sources, list) else 0
 
     prompt_text = _user_section(
         render_prompt(
             resolve_prompt("deep.report_writer"),
             {
                 "sections_hint": _sections_hint(outline),
-                "query_lang": str(state.get("query_lang") or "en") if isinstance(state, dict) else "en",
+                "query_lang": str(state_view.get("query_lang") or "en"),
                 "cite_rules": resolve_prompt("common.citation_rules"),
                 # M5 批次 2b（memory-api.md §2 prompt 通道）：state.memory_block=成品块
                 # （包裹链在 TurnRunner 前置完成；空=渲染空串，现状逐字节——synthesis 先例）
-                "memory_block": str(state.get("memory_block") or "") if isinstance(state, dict) else "",
+                "memory_block": str(state_view.get("memory_block") or ""),
                 "subagent_reports_block": _subagent_reports_block(
-                    state.get("subagent_reports") if isinstance(state, dict) else None
+                    state_view.get("subagent_reports")
                 ),
-                "sources_block": _sources_block(
-                    state.get("collected_sources") if isinstance(state, dict) else None, top_n
-                ),
+                "sources_block": _sources_block_from_ledger(eval_sources),
                 # M4 批次 1 段 2（REQ-023）：code_exec 结果摘要注入位——沿 approval
                 # note 消息层消费点先例（同链用户消息）；旧模板（运行态未发布新种子）
                 # 无 {{code_exec_block}} 占位符时本变量被渲染器忽略（键可多余）=G3
                 # 零行为；新种子占位符空串渲染=无代码执行轮零噪音。缺键会 fail-fast
                 # （render_prompt 缺变量即抛）——恒传键。
-                "code_exec_block": str(state.get("code_exec_summary") or "") if isinstance(state, dict) else "",
+                "code_exec_block": str(state_view.get("code_exec_summary") or ""),
             },
         ),
-        state.get("approval_note") if isinstance(state, dict) else None,
+        state_view.get("approval_note"),
         # M4 批次 3（REQ-025）：附图转写成品块尾附（F8——纯拼接，注入链已在前置步骤）
-        state.get("vision_note") if isinstance(state, dict) else None,
+        state_view.get("vision_note"),
     )
 
     alias = resolve_chat_alias(state, config)
@@ -332,8 +355,18 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
     outline_titles = [item["section"] for item in outline if item["section"]]
     llm_failed = False
     try:
+        # 评估声明键（契约 §2.1）：eval_answer + eval_mode(deep) + user_query + 来源面；
+        # config 浅拷贝保留 callbacks/configurable/langgraph_node（messages 放行门依赖）
+        eval_config = with_eval_metadata(
+            config,
+            state_view,
+            target="answer",
+            sources=eval_sources,
+            ledger_size=ledger_size,
+            ref_no_key="ref_no",
+        )
         async with asyncio.timeout(timeout_s):
-            async for chunk in chain.astream(prompt_text, config=config):
+            async for chunk in chain.astream(prompt_text, config=eval_config):
                 accumulated.append(_text_of(chunk))
                 # 分节 label 推进（REQ-014「正在撰写第 x 节」）：标题行含下一节名即
                 # 判定该节开写（仅标题行匹配——目录列表行不误触发）
@@ -359,8 +392,8 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
     text = "".join(accumulated)
     if not text or llm_failed:
         text = _fallback_answer(
-            state.get("query_lang") if isinstance(state, dict) else None,
-            state.get("collected_sources") if isinstance(state, dict) else None,
+            state_view.get("query_lang"),
+            collected_sources,
             text,
         )
         update: dict[str, Any] = {
