@@ -275,7 +275,11 @@ async def test_kill_switch_prompt_is_original_full_template(
     """kill switch 关闭态 prompt = 原五件事全量模板（v1.33 前现状逐字节——回归锁的
     prompt 面：e2e 实证瘦身 schema 串与全量工具 schema 冲突会致本地 light 校验失败
     率陡增，全职责路径 prompt schema 串必须与 RewriteOutput 工具 schema 同形）；
-    判据面 = common.type_rules（热更）。"""
+    判据面 = common.type_rules（热更）。
+
+    2026-12-25 recall 盘点硬规则工单有意变更④句判据正文（回顾整理 + 自我盘点/
+    画像类——兜底路径与 decision 路径同批覆盖，否则 kill switch 态盘点问句仍不稳
+    定）：schema 串同形关切不变，判据正文锚点随批更新为工单新句。"""
     chain = _FakeChain([
         {
             "queries": ["q1"],
@@ -294,7 +298,9 @@ async def test_kill_switch_prompt_is_original_full_template(
     assert "Q: 什么是向量数据库" in prompt  # 历史装配照旧
     # schema 串与 RewriteOutput 工具 schema 同形（七字段全量枚举串）
     assert '"search_strategy":"direct|verify|web|recall"' in prompt
-    assert "recall 仅限回顾整理请求" in prompt  # 判据正文（原模板保留）
+    # 判据正文（recall 盘点硬规则工单新句——兜底路径同步覆盖）
+    assert "recall 仅限回顾整理与自我盘点请求" in prompt
+    assert "「我是怎么样的人」" in prompt
 
 
 # ---- decision 生效 direct/recall：跳过 light ----

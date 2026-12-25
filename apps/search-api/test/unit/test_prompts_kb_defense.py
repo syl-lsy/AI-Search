@@ -249,9 +249,13 @@ def test_report_writer_placeholder_set_invariant_vs_baseline() -> None:
 #: 无条件零引用禁令（verify 轮源外内容过度归因的直接压力源）——基线渲染行因该批
 #: 审定的内容替换而不再逐字在场，按行内特征标记豁免「只增不改」比对；替代行的
 #: 新形态由 test_prompts_grounding.py::test_oq07_knowledge_first_line_rewrite 锁。
-#: 未登记的行仍受全量「只增不改」锁。
+#: recall 盘点硬规则批（2026-12-25 P1-2 修复轮）显式替代登记：recall 变体行行内修改
+#: （头部清单扩自我盘点·画像 + 答案源声明扩用户记忆盘点块 + 盘点作答分支句——功能
+#: 缺陷修复：盘点轮答案源是 memory_block 盘点块非线程历史，旧行会引导空线程盘点答
+#: 「暂无记录」）；新形态由 test_prompts.py::test_synthesis_recall_section_carries_
+#: inventory_branch 锁（既有五要点锚点就地复核）。未登记的行仍受全量「只增不改」锁。
 _SUPERSEDED_BASELINE_LINE_MARKERS: dict[str, tuple[str, ...]] = {
-    "fast.synthesis": ("全部事实句仍须逐句带 [n]",),
+    "fast.synthesis": ("全部事实句仍须逐句带 [n]", "不虚构回顾内容"),
     "deep.report_writer": (),
 }
 

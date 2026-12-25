@@ -312,7 +312,9 @@ def test_rewrite_schema_string_migration_carrier_questions_json() -> None:
         assert "other" in query_type["options"]  # 百炼官方建议兜底选项仅 query_type（v1.33 原文）
         # v1.33 原文判据锚点（占位摘要形态——全量判据回 common.type_rules）
         assert "对话回顾三类" in strategy["criteria"]["recall"]
-        assert "空历史护栏在代码侧" in strategy["criteria"]["recall"]
+        # P2-4 措辞校准（2026-12-25 修复轮）：recall 空历史护栏实际不在代码侧
+        # （web_search.py 只按 strategy 路由），护栏=提示词侧渲染条件与变体层
+        assert "空历史护栏在提示词侧" in strategy["criteria"]["recall"]
         assert "默认含拿不准" in strategy["criteria"]["web"]
 
 
@@ -411,8 +413,10 @@ def test_rewrite_body_recall_semantics_migrated_to_decision_questions() -> None:
     （全量判据，test_type_rules_recall_rules_present 锁）。
 
     判据回滚 v0（2026-11-19 用户裁决）：questions_json 判据=契约 §1 v1.33 原文占位
-    摘要形态——本用例锁 v1.33 锚点（三类概述 + 时敏硬规则占位 + 空历史护栏落代码侧），
+    摘要形态——本用例锁 v1.33 锚点（三类概述 + 时敏硬规则占位 + 空历史护栏落点声明），
     时敏硬规则/重复提问比对指引的正文锚点归 common.type_rules。
+    P2-4 措辞校准（2026-12-25 修复轮）：护栏落点声明改「提示词侧渲染条件与变体层」
+    （代码侧无 recall 空历史护栏——web_search.py 只按 strategy 路由）。
     """
     import json as _json
 
@@ -422,7 +426,7 @@ def test_rewrite_body_recall_semantics_migrated_to_decision_questions() -> None:
         recall_text = criteria["recall"]
         assert "对话回顾三类" in recall_text  # v1.33 原文占位锚点（三类概述）
         assert "时敏硬规则" in recall_text  # 时敏/事实新题硬规则占位指引
-        assert "空历史护栏在代码侧" in recall_text  # 空历史护栏（护栏落代码侧的契约声明）
+        assert "空历史护栏在提示词侧" in recall_text  # P2-4 措辞校准后的护栏落点声明
 
 
 def test_synthesis_recall_section_carries_five_guard_points() -> None:
@@ -1018,3 +1022,259 @@ def test_file_gen_discipline_sentences_in_nacos_init_seed() -> None:
         _SCRIPT_CONSERVATIVE_SCOPE_RULE,
     ):
         assert sentence in script
+
+
+# ==== recall 自我盘点/画像确定性硬规则（工单：「我是怎么样的人」跨轮不稳定——
+# trace 57eafd8a 判 recall、turn ea6b08de 判 web 的根因 = recall 判据缺「自我盘点/
+# 画像」类，light 模型对盘点问句自由裁量；盘点全量注入路径门 2 依赖该 recall 判定，
+# 漏判则盘点路径整体失效。本批三处同款：common.type_rules ②条（权威判据）+
+# fast.decision.questions_json criteria.recall（decision 路径判定面——decision_client
+# 四题并行产出 search_strategy）+ rewrite_full.txt ④浓缩句（light 全职责兜底路径，
+# 无键内置资产单源随代码发布）。fast.rewrite 瘦身版无 strategy 判定段零波及
+# （test_rewrite_prompt_slimmed_v1_33 锁死）。盘点问句族与 SPEC_CONFIG
+# memory.inventory.keywords（runtime 门 1）同族对齐——防「门 1 命中但 recall
+# 硬规则没接住」错位。三源 parity 由 test_defaults_prompts_match_builtin_files
+# 与 TestNacosInitScriptParity 全量兜；nacos_init.py 句面直读断言给可读失败定位
+# （沿 _file_gen_anti_induction_discipline_in_nacos_init_seed 先例）。====
+
+# 盘点类正例族（11 形态；与门 1 keywords 七族一一对齐见
+# test_inventory_rule_aligned_with_runtime_gate_keywords）
+_INVENTORY_POSITIVE_EXAMPLES = (
+    "我是怎么样的人",  # keyword「我是怎么样」+ 失败样本原句（trace 57eafd8a）
+    "我是什么样的人",  # 同族变体
+    "我是怎样的人",  # 同族变体
+    "我是谁",  # keyword「我是谁」
+    "我的画像",  # keyword「画像」
+    "我给你留下了什么印象",
+    "你有哪些记忆",  # keyword「记忆」
+    "你还记得什么",  # keyword「你记得」
+    "请描述全部记忆",
+    "关于我你了解什么",  # keyword「关于我」
+    "了解我",  # keyword「了解我」
+)
+_INVENTORY_CLASS_NAME = "自我盘点/画像类"
+# 反例①：以「记忆」为话题的产品咨询（含「记忆」但非盘点 → web）
+_MEMORY_TOPIC_COUNTEREXAMPLE = "记忆棉床垫"
+# 反例②：内容生成类（提及「自我」的创作请求不属盘点）
+_GENERATION_COUNTEREXAMPLE = "自我介绍"
+# 反例③：记住/确认未来事项（时敏硬排除不放松）
+_FUTURE_REMINDER_COUNTEREXAMPLE = "我下周一入职记得吗"
+# 护栏解耦锚点（盘点类不受 history 非空护栏约束——答案源是用户记忆库非线程历史）
+_INVENTORY_GUARD_EXCEPTION = "自我盘点/画像类不受该护栏约束"
+
+
+def test_type_rules_inventory_hard_rule_present() -> None:
+    """type_rules ②条盘点类硬规则在位（双源）：头部条件句扩「自我盘点/画像」清单
+    分支（无需 history）+ 清单第四类判据句（11 正例句字面在位）+ 答案源解耦句
+    （不受 history 非空护栏约束、history 为空照判 recall）。"""
+    for text in _prompt_texts("common.type_rules"):
+        assert _INVENTORY_CLASS_NAME in text
+        # 头部条件句：盘点类分支显式声明无需 history（与回顾三类的 history 非空并列）
+        assert '或「自我盘点/画像」清单任一项（无需 history）' in text
+        # 判定核心句：问句指向用户本人的画像盘点而非外部世界事实
+        assert "判定核心＝问句指向用户本人的画像盘点而非外部世界事实" in text
+        # ≥2 个盘点正例（任务硬口径）——11 形态全量锁
+        for example in _INVENTORY_POSITIVE_EXAMPLES:
+            assert f"「{example}」" in text, f"盘点正例缺失：{example}"
+        # 护栏解耦：答案源是用户记忆库而非线程历史 + history 为空照判 recall
+        assert _INVENTORY_GUARD_EXCEPTION in text
+        assert "history 为空照判 recall" in text
+
+
+def test_type_rules_inventory_counterexample_guards_present() -> None:
+    """反例保护三族在位（与正例同等重要）：①含「记忆」但非盘点的产品/概念咨询
+    （记忆棉床垫怎么选）→ web；②内容生成类（帮我写一段自我介绍）按创作请求处理
+    不算盘点；③记住/确认未来事项（我下周一入职记得吗）不是盘点、按时敏规则走 web
+    ——时敏硬排除对盘点类不放松。"""
+    for text in _prompt_texts("common.type_rules"):
+        # 反例①锚点：产品咨询 + 判例（→ web）
+        assert _MEMORY_TOPIC_COUNTEREXAMPLE in text
+        assert f"「{_MEMORY_TOPIC_COUNTEREXAMPLE}怎么选」→ web" in text
+        assert "以「记忆」为话题的产品/概念咨询不是盘点" in text
+        # 反例②锚点：创作请求 + 判例（→ direct）
+        assert _GENERATION_COUNTEREXAMPLE in text
+        assert f"「帮我写一段{_GENERATION_COUNTEREXAMPLE}」" in text
+        assert "内容生成类请求不因提及「自我」而算盘点" in text
+        # 反例③锚点（P2-3 强断言——完整片段，非恒真子串）：时敏/提醒确认类不接管
+        assert _FUTURE_REMINDER_COUNTEREXAMPLE in text
+        assert "按时敏规则判定（含时敏事实断言走 web）" in text
+
+
+def test_type_rules_inventory_judgment_examples_present() -> None:
+    """判例区盘点判例在位：「我是怎么样的人」→ recall（失败样本原句正判例）+
+    记忆棉床垫 web 判例 + 自我介绍 direct 判例；既有判例锚点零破坏
+    （回顾/时敏/重复提问三判例仍在场——test_type_rules_recall_anchors_unchanged_
+    after_tuning 逐字锁，此处不重复）。"""
+    for text in _prompt_texts("common.type_rules"):
+        assert "「我是怎么样的人」→ recall" in text
+        assert "自我盘点类" in text
+
+
+def test_type_rules_inventory_guard_sentence_backward_compatible() -> None:
+    """护栏句向后兼容：既有护栏句「history 为空时本条不适用，回顾类元问题按 ① 判
+    direct」字面保留（test_type_rules_recall_rules_present 既有锚点零破坏），盘点类
+    例外以追加分句形态存在——增量最小嵌入既有结构。"""
+    for text in _prompt_texts("common.type_rules"):
+        assert "history 为空时本条不适用，回顾类元问题按 ① 判 direct" in text
+        assert f"；{_INVENTORY_GUARD_EXCEPTION}" in text
+
+
+def test_decision_questions_recall_criteria_carries_inventory_rule() -> None:
+    """questions_json criteria.recall 盘点增量（decision 路径判定面——该 criteria 是
+    decision 模型对 recall 的唯一题面判据）：JSON 合法 + 盘点类判据/正例/反例在位 +
+    既有锚点（对话回顾三类/时敏硬规则/护栏落点声明）零破坏。P2-4 措辞校准后护栏
+    锚点为「提示词侧」；P2-2 反例补「入职记得吗」例句。"""
+    import json as _json
+
+    for text in (
+        PROMPTS_CONFIG["prompts"]["fast.decision.questions_json"],
+        load_builtin_prompt("fast.decision.questions_json"),
+    ):
+        questions = _json.loads(text)  # JSON 合法性
+        recall_text = questions["search_strategy"]["criteria"]["recall"]
+        # 既有锚点零破坏（v1.33 回滚态锚定纪律）
+        assert "对话回顾三类" in recall_text
+        assert "时敏硬规则" in recall_text
+        assert "空历史护栏在提示词侧" in recall_text  # P2-4 措辞校准
+        # 盘点增量锚点
+        assert _INVENTORY_CLASS_NAME in recall_text
+        assert "「我是怎么样的人」" in recall_text
+        assert "「你有哪些记忆」" in recall_text
+        assert "「了解我」" in recall_text
+        assert "「我是谁」" in recall_text
+        assert _MEMORY_TOPIC_COUNTEREXAMPLE in recall_text
+        assert _GENERATION_COUNTEREXAMPLE in recall_text
+        assert "不受空历史护栏约束" in recall_text
+        # P2-2 反例③例句（时敏归 web 口径）
+        assert "入职记得吗" in recall_text
+
+
+def test_rewrite_full_inventory_clause_present() -> None:
+    """rewrite_full.txt ④浓缩句盘点子句（light 全职责兜底路径，无键内置资产单源）：
+    recall 限定清单扩自我盘点类 + 正例在位 + 反例保护在位 + 既有四判据锚点
+    （回顾复述/重复提问/接续整理/历史非空）零破坏。P2-2 反例③补全。"""
+    from app.agent.nodes.fast_rewrite import _load_full_rewrite_template
+
+    text = _load_full_rewrite_template()
+    assert "自我盘点/画像类" in text
+    assert "「我是怎么样的人」" in text
+    assert "「你有哪些记忆」" in text
+    assert "不受历史非空约束" in text
+    assert _MEMORY_TOPIC_COUNTEREXAMPLE in text
+    assert _GENERATION_COUNTEREXAMPLE in text
+    # P2-2 反例③补全：要求记住/确认未来事项不属盘点
+    assert "要求记住/确认未来事项" in text
+    assert "不属盘点" in text
+    # 既有锚点零破坏
+    assert "回顾复述/重复提问/接续整理" in text
+    assert "需历史非空" in text
+
+
+def test_inventory_rule_placeholder_sets_unchanged() -> None:
+    """占位符集零变更显式断言（占位符变更=渲染面契约破坏，须显式复核）：
+    common.type_rules 零占位符（图中立公共片段）、fast.decision.questions_json
+    无 {{}} 占位符（纯 JSON 题面载体）、rewrite_full.txt 六变量集恰为原集
+    （type_rules/query_lang/memory_hints/history/query/time_block——REQ-078
+    既有占位符零变动）。"""
+    from app.agent.nodes.fast_rewrite import _load_full_rewrite_template
+
+    assert _placeholders(load_builtin_prompt("common.type_rules")) == set()
+    assert _placeholders(PROMPTS_CONFIG["prompts"]["common.type_rules"]) == set()
+    assert (
+        _placeholders(load_builtin_prompt("fast.decision.questions_json")) == set()
+    )
+    assert _placeholders(_load_full_rewrite_template()) == {
+        "type_rules",
+        "query_lang",
+        "memory_hints",
+        "history",
+        "query",
+        "time_block",
+    }
+
+
+def test_inventory_rule_aligned_with_runtime_gate_keywords() -> None:
+    """盘点问句族与 runtime 门 1 keywords 同族对齐（防「门 1 命中但 recall 硬规则
+    没接住」错位）：SPEC_CONFIG memory.inventory.keywords 十族（P2-1 增补
+    怎样的人/什么样的人/印象三窄词）逐一有同族正例形态在 type_rules 盘点判据句内。"""
+    from app.config_center.defaults import SPEC_CONFIG
+
+    keywords = SPEC_CONFIG["memory"]["inventory"]["keywords"]
+    assert keywords == [
+        "记忆", "画像", "我是谁", "我是怎么样", "了解我", "关于我", "你记得",
+        "你还记得", "怎样的人", "什么样的人", "印象",
+    ]
+    # keyword → 同族正例（正例须为 keyword 族的问句形态，非任意子串）
+    family_example = {
+        "记忆": "你有哪些记忆",
+        "画像": "我的画像",
+        "我是谁": "我是谁",
+        "我是怎么样": "我是怎么样的人",
+        "了解我": "了解我",
+        "关于我": "关于我你了解什么",
+        "你记得": "你还记得什么",
+        "你还记得": "你还记得什么",  # P2-1 修复轮增补（「你记得」非「你还记得什么」子串）
+        "怎样的人": "我是怎样的人",  # P2-1 增补窄词
+        "什么样的人": "我是什么样的人",  # P2-1 增补窄词
+        "印象": "我给你留下了什么印象",  # P2-1 增补窄词
+    }
+    text = PROMPTS_CONFIG["prompts"]["common.type_rules"]
+    inventory_pos = text.index(_INVENTORY_CLASS_NAME)
+    # 正例须位于盘点判据句内（而非全文散置）
+    inventory_text = text[inventory_pos : inventory_pos + 600]
+    for keyword in keywords:
+        example = family_example[keyword]
+        assert f"「{example}」" in inventory_text, f"keyword「{keyword}」无同族正例"
+
+
+def test_inventory_examples_hit_runtime_keywords() -> None:
+    """反向断言（P2-1——防另一向错位「recall 硬规则接住但盘点块不注入」）：每个
+    提示词盘点正例至少命中一个 runtime keyword（字面子串，NFKC+casefold 归一语义
+    由门 1 runtime 执行）——正例不在 keywords 族时 recall 命中而盘点 pack 不构造，
+    两块皆空答「没记录」。"""
+    from app.config_center.defaults import SPEC_CONFIG
+
+    keywords = SPEC_CONFIG["memory"]["inventory"]["keywords"]
+    for example in _INVENTORY_POSITIVE_EXAMPLES:
+        hit = [k for k in keywords if k in example]
+        assert hit, f"正例「{example}」不命中任何 runtime keyword（盘点块将不注入）"
+
+
+def test_synthesis_recall_section_carries_inventory_branch() -> None:
+    """synthesis recall 变体盘点分支（P1-2 功能缺陷修复——盘点轮答案源是
+    memory_block 的用户记忆盘点块而非线程历史，空线程盘点不得被引导答「暂无记录」）：
+    recall 段行内追加盘点作答句 + 无盘点块如实说明句；既有五要点锚点
+    （test_synthesis_recall_section_carries_five_guard_points）零破坏、
+    recall 变体仍恰一行（synthesis.py 行级切分按 `- ` 前缀）。"""
+    for text in _prompt_texts("fast.synthesis"):
+        lines = [line for line in text.splitlines() if line.startswith("- 回顾整理路径")]
+        assert len(lines) == 1  # recall 变体仍恰一行
+        section = lines[0]
+        # 头部清单扩盘点族 + 双答案源声明
+        assert "自我盘点·画像" in section
+        assert "对话历史或用户记忆盘点块" in section
+        # 盘点作答句（答案源=用户记忆盘点块）
+        assert "自我盘点/画像类问题按下方用户记忆盘点块作答" in section
+        # 无盘点块如实说明（不虚构）
+        assert "无用户记忆盘点块时同样如实说明" in section
+        assert "不虚构回顾或盘点内容" in section
+        # 既有五要点锚点零破坏（就地复核——全量锁在既有用例）
+        assert "不得编造 [n]" in section
+        assert "按下方「对话历史」整理回答" in section
+        assert "重新组织（不逐字复制历史答案）" in section
+        assert "{{max_answer_chars}}" in section
+
+
+def test_inventory_rule_sentences_in_nacos_init_seed() -> None:
+    """nacos_init.py 第三源盘点锚点句面在场（逐字投影 parity 由
+    TestNacosInitScriptParity 全量兜——此处句面存在性直读断言，单侧漏改时给出
+    可读失败定位）。"""
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[4] / "scripts" / "nacos_init.py"
+    ).read_text(encoding="utf-8")
+    assert _INVENTORY_CLASS_NAME in script
+    assert "「我是怎么样的人」" in script
+    assert _MEMORY_TOPIC_COUNTEREXAMPLE in script
+    assert "不受空历史护栏约束" in script  # questions_json criteria.recall 锚点
