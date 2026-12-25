@@ -1249,3 +1249,237 @@ async def test_transport_fallback_does_not_check_safety(
     assert emitted[-1][2] == {"extra": {"strategy": "web", "fallback": "degraded"}}
     assert loader_calls == []
     assert rejection_calls == []
+
+
+# ==== M7 批次 3（REQ-076）rewrite 文件生成信号——api.md §7.4 v1.63/64 / §2.5 /
+# nacos-config §1 v1.71/72（fast.rewrite 输出增 needs_file_gen/file_kind）====
+#
+# 契约口径（逐条红锁）：
+# - 双 schema（RewriteOutput/RewriteSlimOutput）缺省 False/None=旧提示词（无本字段）
+#   + 新代码 → pydantic 兜底，存量轮零行为（G3 灰度安全，needs_code_exec 先例同款）；
+# - file_kind 开放字符串提示（**非封闭枚举**，OQ-74——真实白名单校验后置收集层
+#   file_gen_collect，本层只做形状规整：strip→lower→≤32 截断、空串视同未给）；
+# - 意图落痕 stage(rewrite,done).extra.file_gen_intent={needs,kind,mode}（评测/审计
+#   判读键，前端零渲染义务）；needs=false 零键=G3 逐字节（deep_planner 同款惯例）；
+#   ★ mode 与 fast.py route_after_synthesis 的 shadow 闸门**同谓词**（section.get
+#   ("shadow") is True → "shadow"）——落痕 mode 必须如实描述路由行为；本键为纯观测
+#   留痕，路由不读它（路由生效值=state.needs_file_gen ∧ 灰度闸门，api.md §7.4
+#   「shadow 落痕零沙箱」：shadow 态零 stage(file_gen,*) 帧零沙箱零 LLM）；
+# - 两兜底路径（机制/传输）零文件生成信号（LLM 输出未成形无可靠判读面）。
+
+
+def test_rewrite_output_file_gen_signal_defaults() -> None:
+    """双 schema 缺省锁：needs_file_gen=False / file_kind=None（灰度安全——旧提示词
+    无本字段即全量 false，存量轮零行为变化）。"""
+    from app.agent.nodes.fast_rewrite import RewriteOutput, RewriteSlimOutput
+
+    full = RewriteOutput(
+        queries=["q"], query_type="factoid", answerable_from_knowledge=False
+    )
+    slim = RewriteSlimOutput(queries=["q"])
+    assert full.needs_file_gen is False
+    assert full.file_kind is None
+    assert slim.needs_file_gen is False
+    assert slim.file_kind is None
+
+
+def test_rewrite_output_file_gen_signal_accepts_open_kind() -> None:
+    """双 schema 承接 needs_file_gen=true + file_kind（开放字符串——非封闭枚举
+    OQ-74，任意串在本层合法，白名单校验后置收集层）。"""
+    from app.agent.nodes.fast_rewrite import RewriteOutput, RewriteSlimOutput
+
+    full = RewriteOutput(
+        queries=["q"],
+        query_type="other",
+        answerable_from_knowledge=False,
+        needs_file_gen=True,
+        file_kind="pdf",
+    )
+    slim = RewriteSlimOutput(queries=["q"], needs_file_gen=True, file_kind="docx")
+    assert full.needs_file_gen is True
+    assert full.file_kind == "pdf"
+    assert slim.needs_file_gen is True
+    assert slim.file_kind == "docx"
+
+
+def test_full_rewrite_template_carries_file_gen_judgment_section() -> None:
+    """全职责模板判定段锚点（kill switch 缺省路径=文件生成信号主判定面——decision
+    不承接该判定面）：判据块（正例/反例/拿不准纪律）+ schema 串同形增量（prompt
+    schema 与工具 schema 必须同形——本地 light 校验率锚定纪律）。"""
+    template = fast_rewrite._load_full_rewrite_template()
+    assert "文件生成判定标准" in template
+    assert "needs_file_gen" in template
+    assert "file_kind" in template
+    # 正例锚点（REQ-076 判定面四例）
+    assert "给我一份 PDF 版" in template
+    assert "导出成 Word" in template
+    assert "做个 Excel 对比表" in template
+    assert "生成一个 XX 文件" in template
+    # 反例锚点（咨询类五例）
+    assert "什么是 PDF" in template
+    assert "怎么把 Word 转 PDF" in template
+    assert "推荐 Excel 模板" in template
+    assert "让我分析一份已有文件" in template
+    # 已有文件操作反例族（A62② 误触发门修复判例；批次 5 教形调优扩族+判定核心句）
+    assert "已有文件操作" in template
+    assert "把这个文件打开" in template
+    assert "对既有文件的任何操作都不是生成" in template
+    assert "判定核心" in template
+    assert "产出新文件交付物" in template
+    assert "翻译这份文件" in template
+    assert "把这个文件转格式" in template
+    # 灰度安全纪律（误触发代价=用户收到非预期文件）
+    assert "拿不准一律 false" in template
+    # schema 串同形（file_kind 为串末字段，needs_file_gen 紧前）
+    assert '"needs_file_gen":false,"file_kind":null}' in template
+
+
+async def test_rewrite_full_path_file_gen_signal_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全职责路径信号承接：模型输出 needs_file_gen=true + 大写 kind → update 归一
+    （strip→lower→≤32）+ done.extra.file_gen_intent 落痕（mode=shadow 闸门现值）。"""
+    spec = {**_SPEC, "file_gen": {"fast_enabled": True, "shadow": False}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": "PDF"}])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert update["needs_file_gen"] is True
+    assert update["file_kind"] == "pdf"  # 小写归一软校验
+    assert emitted[-1][2]["extra"]["file_gen_intent"] == {
+        "needs": True,
+        "kind": "pdf",
+        "mode": "enforce",
+    }
+
+
+async def test_rewrite_file_gen_kind_truncated_to_32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """kind 超长截断到 32 字符（≤32 软校验——api.md §2.5/ARCH §4.1 v1.116 同款）。"""
+    spec = {**_SPEC, "file_gen": {"shadow": False}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": "x" * 40}])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert update["file_kind"] == "x" * 32
+    assert emitted[-1][2]["extra"]["file_gen_intent"]["kind"] == "x" * 32
+
+
+async def test_rewrite_file_gen_intent_mode_shadow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shadow 态落痕：spec.file_gen.shadow=true → mode="shadow"（落痕标定期——
+    api.md §7.4「shadow 落痕零沙箱」：路由闸门关闭，本键为纯观测留痕）。"""
+    spec = {**_SPEC, "file_gen": {"fast_enabled": True, "shadow": True}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": "xlsx"}])
+    _, emitted = _install(monkeypatch, chain)
+
+    await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert emitted[-1][2]["extra"]["file_gen_intent"] == {
+        "needs": True,
+        "kind": "xlsx",
+        "mode": "shadow",
+    }
+
+
+async def test_rewrite_file_gen_intent_mode_enforce_when_armed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """enforce 形态（api.md §2.5 mode∈{shadow,enforce}）：fast_enabled=true ∧
+    shadow 非 true（灰度全开）→ mode="enforce"（路由实际可达——落痕保真，终审
+    #12：mode 必须如实描述路由行为，评测/审计据此计「可执行沙箱轮」）。"""
+    spec = {**_SPEC, "file_gen": {"fast_enabled": True, "shadow": False}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": "xlsx"}])
+    _, emitted = _install(monkeypatch, chain)
+
+    await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert emitted[-1][2]["extra"]["file_gen_intent"] == {
+        "needs": True,
+        "kind": "xlsx",
+        "mode": "enforce",
+    }
+
+
+async def test_rewrite_file_gen_intent_mode_omitted_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由不可达形态（终审 #12 落痕保真）：fast_enabled=false → mode 键省略
+    （api.md §2.5 file_gen_intent object 可选、mode 键可省——灰度关闭时路由实际
+    被关，mode="enforce" 会让评测/审计误计「可执行沙箱轮」；落痕对象本体保留
+    ——needs/kind 判定数据仍供 A62 对照集与评测面消费）。"""
+    spec = {**_SPEC, "file_gen": {"fast_enabled": False, "shadow": False}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": "xlsx"}])
+    _, emitted = _install(monkeypatch, chain)
+
+    await rewrite({**_STATE, "spec": spec}, _config())
+
+    intent = emitted[-1][2]["extra"]["file_gen_intent"]
+    assert set(intent) == {"needs", "kind"}
+    assert intent["needs"] is True
+
+
+async def test_rewrite_file_gen_intent_mode_omitted_when_section_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由不可达形态（终审 #12）：file_gen 节缺失 → mode 键省略（节缺失=功能
+    关闭面，路由不可达——修前误报 mode="enforce"）。"""
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True}])
+    _, emitted = _install(monkeypatch, chain)
+
+    await rewrite({**_STATE}, _config())
+
+    intent = emitted[-1][2]["extra"]["file_gen_intent"]
+    assert set(intent) == {"needs", "kind"}
+    assert intent["needs"] is True
+
+
+async def test_rewrite_file_gen_kind_absent_is_none_in_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """needs=true 但模型未给类型（判断不了）→ state 零 file_kind 键、落痕 kind=None
+    （api.md §2.5「可为 null〔needs=true 但模型未给出类型〕」）。"""
+    spec = {**_SPEC, "file_gen": {"shadow": True}}
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": True, "file_kind": None}])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert "file_kind" not in update
+    assert emitted[-1][2]["extra"]["file_gen_intent"]["kind"] is None
+
+
+async def test_rewrite_file_gen_negative_zero_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """needs=false（咨询类轮——绝大多数轮次）零键 G3：update 零 needs_file_gen/
+    file_kind 键、done.extra 零 file_gen_intent 键（deep_planner 同款惯例——
+    存量轮 turn_events 逐字节不变）。"""
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": False, "file_kind": None}])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert "needs_file_gen" not in update
+    assert "file_kind" not in update
+    assert "file_gen_intent" not in emitted[-1][2]["extra"]
+
+
+async def test_rewrite_fallback_paths_zero_file_gen_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """机制兜底路径零文件生成信号：LLM 输出未成形无可靠判读面 → update 零键 +
+    extra 零 file_gen_intent（传输兜底同口径）。"""
+    bad = {**_OK_OUTPUT, "query_type": "opinion"}  # 枚举外值
+    chain = _FakeChain([bad, bad])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert "needs_file_gen" not in update
+    assert "file_gen_intent" not in emitted[-1][2]["extra"]
+    assert emitted[-1][2]["extra"]["fallback"] == "mechanism"

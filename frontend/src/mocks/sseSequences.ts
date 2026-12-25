@@ -8,6 +8,7 @@
 import type { SseWireEvent } from '@/types/api'
 import {
   approvalPreviewFixtures,
+  FILEGEN_FAILED_DETAIL,
   POLITICS_REFUSAL_MESSAGE,
   THREAD_ID_FAST,
   TURN_ID_AWAITING,
@@ -16,9 +17,12 @@ import {
   TURN_ID_FALLBACK_DIGEST,
   TURN_ID_FALLBACK_PARTIAL,
   TURN_ID_FAST,
+  TURN_ID_FILEGEN,
   TURN_ID_POLITICS,
   turnDetailFallbackDigestDegraded,
   turnDetailFallbackPartialDegraded,
+  turnDetailFileGenCompleted,
+  turnDetailFileGenFailed,
 } from './turnDetails'
 
 /**
@@ -220,4 +224,52 @@ export const approvalResumeSequence: SseWireEvent[] = [
   { id: 6, event: 'stage', data: { seq: 6, turn_id: TURN_ID_AWAITING, ts: '2026-11-01T08:13:14Z', stage_key: 'write', status: 'running', label: '综合中' } },
   { id: 7, event: 'token', data: { seq: 7, turn_id: TURN_ID_AWAITING, ts: '2026-11-01T08:13:15Z', delta: 'KB 融合检索：RRF 以倒数排名融合两路候选。' } },
   { id: 8, event: 'done', data: { seq: 8, turn_id: TURN_ID_AWAITING, ts: '2026-11-01T08:13:20Z', finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 20000, source_count: 0, usage: { total_tokens: 500, cost_usd: 0.0005 } } },
+]
+
+/* ==================== M7 文件生成序列（api.md §7.4 快速模式文件生成形态 v1.63/v1.64，REQ-077） ====================
+ * 非文件轮对照（fileGenState=idle 态）= 上方 fastSequence：零 stage(file_gen) 帧、done 无
+ * artifacts 键——对照断言面归 mocks.test.ts（抑制不外溢 A62⑤）。 */
+
+/**
+ * 文件生成成功序列（api.md §7.4 v1.63 成功形态逐字节）：常规 fast 主干
+ * → stage(rewrite,done,extra.file_gen_intent enforce) → 正文 → stage(file_gen,running,
+ * label=正在生成文件) → stage(file_gen,done,detail=已生成 1 个文件) → done(completed,
+ * artifacts=[五键 brief])。REQ-076：零 followups 事件（文件生成轮抑制）。token 单事件
+ * 整块 = 2.5 answer_md（fixture 互洽先例同 fallbackDigest）。
+ */
+export const fileGenSequence: SseWireEvent[] = [
+  { id: 1, event: 'stage', data: { seq: 1, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:00Z', stage_key: 'rewrite', status: 'running', label: '改写意图' } },
+  { id: 2, event: 'stage', data: { seq: 2, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:01Z', stage_key: 'rewrite', status: 'done', extra: { file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } } } },
+  { id: 3, event: 'stage', data: { seq: 3, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:01Z', stage_key: 'search', status: 'running', label: '并行搜索 1 个查询' } },
+  { id: 4, event: 'sources', data: { seq: 4, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', batch: turnDetailFileGenCompleted.sources, total: 1 } },
+  { id: 5, event: 'stage', data: { seq: 5, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', stage_key: 'search', status: 'done' } },
+  { id: 6, event: 'stage', data: { seq: 6, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', stage_key: 'write', status: 'running', label: '综合中' } },
+  { id: 7, event: 'token', data: { seq: 7, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:12Z', delta: turnDetailFileGenCompleted.answer_md } },
+  { id: 8, event: 'stage', data: { seq: 8, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:12Z', stage_key: 'write', status: 'done' } },
+  { id: 9, event: 'stage', data: { seq: 9, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:12Z', stage_key: 'file_gen', status: 'running', label: '正在生成文件' } },
+  { id: 10, event: 'stage', data: { seq: 10, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:26Z', stage_key: 'file_gen', status: 'done', detail: '已生成 1 个文件' } },
+  { id: 11, event: 'done', data: { seq: 11, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:26Z', finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 26000, source_count: 1, usage: { total_tokens: 7830, cost_usd: 0.0078 }, artifacts: [{ ...turnDetailFileGenCompleted.artifacts![0]! }] } },
+]
+
+/** 生成中态序列 = 成功序列前缀（止于 stage(file_gen,running)——生成中区 running 态样例，前缀互洽归 mocks.test 断言） */
+export const fileGenRunningSequence: SseWireEvent[] = fileGenSequence.slice(0, 9)
+
+/**
+ * 文件生成失败序列（api.md §7.4 失败形态逐字节）：stage(file_gen,failed,label=文件生成失败,
+ * detail=固定类别话术) → done(finish=completed, degraded=false) **无 artifacts 键**、零 error
+ * 事件；子因留痕 = done diagnostics 投影（TurnDiagnosticItem 白名单三键——kind 七值不出
+ * REST/SSE，FILEGEN_FAILED_DETAIL 与 2.5 stages[].detail 双源共用）。零 followups（失败轮
+ * 同样抑制，A62④ 判定基于意图）。
+ */
+export const fileGenFailedSequence: SseWireEvent[] = [
+  { id: 1, event: 'stage', data: { seq: 1, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:00Z', stage_key: 'rewrite', status: 'running', label: '改写意图' } },
+  { id: 2, event: 'stage', data: { seq: 2, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:01Z', stage_key: 'rewrite', status: 'done', extra: { file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } } } },
+  { id: 3, event: 'stage', data: { seq: 3, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:01Z', stage_key: 'search', status: 'running', label: '并行搜索 1 个查询' } },
+  { id: 4, event: 'sources', data: { seq: 4, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', batch: turnDetailFileGenFailed.sources, total: 1 } },
+  { id: 5, event: 'stage', data: { seq: 5, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', stage_key: 'search', status: 'done' } },
+  { id: 6, event: 'stage', data: { seq: 6, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:03Z', stage_key: 'write', status: 'running', label: '综合中' } },
+  { id: 7, event: 'token', data: { seq: 7, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:12Z', delta: turnDetailFileGenFailed.answer_md } },
+  { id: 8, event: 'stage', data: { seq: 8, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:12Z', stage_key: 'write', status: 'done' } },
+  { id: 9, event: 'stage', data: { seq: 9, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:24Z', stage_key: 'file_gen', status: 'failed', label: '文件生成失败', detail: FILEGEN_FAILED_DETAIL } },
+  { id: 10, event: 'done', data: { seq: 10, turn_id: TURN_ID_FILEGEN, ts: '2026-11-01T08:20:24Z', finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 24000, source_count: 1, usage: { total_tokens: 7830, cost_usd: 0.0078 }, diagnostics: [{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }] } },
 ]

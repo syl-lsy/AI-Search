@@ -663,10 +663,16 @@ async def register_code_artifacts(
     thread_id: str,
     turn_id: str,
     artifacts: list[Any],
+    artifact_type: str = "code_output",
 ) -> list[dict[str, str]]:
-    """code_output 产物行落 artifacts 表（data-model §1.9——零迁移：artifact_type
-    varchar 已容纳；filename 展示形态 artifacts/{basename} 沿 §5.2 冻结例前缀；
-    rel_path 按 OQ-7 threads/{tid}/artifacts/ 口径轮次子目录细化）。
+    """产物行落 artifacts 表（data-model §1.9——零迁移：artifact_type varchar(16)
+    已容纳；filename 展示形态 artifacts/{basename} 沿 §5.2 冻结例前缀；rel_path 按
+    OQ-7 threads/{tid}/artifacts/ 口径轮次子目录细化）。
+
+    ``artifact_type`` 关键字参数（M7 批次 2 单元③，REQ-075）：缺省 ``code_output``
+    ——既有调用（deep_code_exec 节点）零变更；file_gen 节点传 ``file_gen`` 落
+    轮级生成文件行（filename=最终 CJK 名裸形态、content_type=类型注册表标准值，
+    形态由调用方收集层定，本函数原样透传）。
 
     工具面持久化先例（save_snapshot）：session_factory 可注入（单测假体），缺省
     惰性生产工厂；自管 commit（短事务例外）。失败上抛由调用方（deep_code_exec
@@ -683,7 +689,7 @@ async def register_code_artifacts(
                 user_id=uuid_module.UUID(user_id),
                 thread_id=uuid_module.UUID(thread_id),
                 turn_id=uuid_module.UUID(turn_id),
-                artifact_type="code_output",
+                artifact_type=artifact_type,
                 filename=artifact.filename,
                 rel_path=artifact.rel_path,
                 size_bytes=int(artifact.size_bytes),

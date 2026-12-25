@@ -914,3 +914,146 @@ async def test_hook_passes_only_bounded_sources(
 def test_answer_cap_constant_matches_contract() -> None:
     """答案输入上限 3000 字（api.md §7.2：synthesis 最终答案 ≤3000 字上限）。"""
     assert FOLLOWUPS_ANSWER_MAX_CHARS == 3000
+
+
+# ==== M7 批次 3（REQ-076）文件生成意图抑制——意图维度（单元③-②）====
+#
+# 契约口径（api.md §2.4/§2.5 followups 行 v1.63 / §7.4）：文件生成意图轮不生成、
+# 不发射 followups、不发起 followups LLM 调用；**判定基于意图而非结果**（生成失败
+# 轮同样抑制；shadow 轮同为意图轮）；非意图轮沿 A29 回归矩阵逐条一致——既有四条件
+# 矩阵（上方 test_should_generate_followups_matrix）零改动绿 = 回归锚。
+
+
+def test_should_generate_followups_intent_dimension_over_matrix() -> None:
+    """A29 回归矩阵 × 意图维度：矩阵每行在 file_gen_intent=True 下**一律 False**
+    （意图主导抑制，与其余四条件组合无关）；file_gen_intent=False（缺省）逐行回读
+    既有期望值——既有矩阵零漂移（非意图轮逐条一致的纯函数面锁）。"""
+    rows: list[tuple[FollowupsSettings, str, str, str | None, bool]] = [
+        (_ENABLED, "fast", "completed", "答案正文", True),
+        (_DISABLED, "fast", "completed", "答案正文", False),
+        (_ENABLED, "deep", "completed", "答案正文", False),
+        (_ENABLED, "fast", "canceled", "答案正文", False),
+        (_ENABLED, "fast", "degraded", "答案正文", False),
+        (_ENABLED, "fast", "failed", "答案正文", False),
+        (_ENABLED, "fast", "completed", None, False),
+        (_ENABLED, "fast", "completed", "", False),
+    ]
+    for settings, mode, status, answer_md, expected in rows:
+        assert (
+            should_generate_followups(
+                settings=settings,
+                mode=mode,
+                status=status,
+                answer_md=answer_md,
+                file_gen_intent=False,
+            )
+            is expected
+        )
+        assert (
+            should_generate_followups(
+                settings=settings,
+                mode=mode,
+                status=status,
+                answer_md=answer_md,
+                file_gen_intent=True,
+            )
+            is False
+        )
+
+
+def _intent_chunks(*, file_gen_failed: bool) -> list[tuple[str, Any]]:
+    """脚本化 updates 帧：rewrite 意图信号 + synthesis 答案（+可选 file_gen 失败聚合
+    ——update 形态对齐 fast_rewrite `_apply_file_gen_signal` 产出/file_gen 节点返回）。"""
+    chunks: list[tuple[str, Any]] = [
+        (
+            "updates",
+            {
+                "rewrite": {
+                    "needs_file_gen": True,
+                    "file_kind": "pdf",
+                    "search_strategy": "web",
+                }
+            },
+        ),
+        ("updates", {"synthesis": {"answer_md": "答案正文"}}),
+    ]
+    if file_gen_failed:
+        # 文件生成失败轮（REQ-075：正文照常完成、轮不 failed、不置 degraded）——
+        # 判定基于意图：失败同样抑制
+        chunks.append(
+            (
+                "updates",
+                {
+                    "file_gen": {
+                        "file_gen_artifacts": [],
+                        "file_gen_error": "script_error",
+                        "errors": [
+                            {
+                                "code": "file_gen_failed",
+                                "detail": {"stage": "file_gen", "kind": "script_error"},
+                            }
+                        ],
+                    }
+                },
+            )
+        )
+    return chunks
+
+
+async def _run_with_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    chunks: list[tuple[str, Any]],
+    generator: _RecordingGenerator,
+) -> tuple[_TurnRow, _TimelineBus, _FakeSession]:
+    turn = _TurnRow(status="running")
+    session = _FakeSession(turn=turn)
+    bus = _TimelineBus(turn=turn)
+    monkeypatch.setattr("app.services.turn_service.generate_followups", generator)
+    scheduler = _scheduler(bus, session, spec=_followups_spec(), graph=_FakeGraph(chunks))
+    await scheduler._execute_turn(turn)
+    return turn, bus, session
+
+
+async def test_hook_skipped_for_file_gen_intent_success_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """成功意图轮（completed + 答案非空 + 开关开 + rewrite 产出 needs_file_gen=true）
+    → 零 followups 事件、零 generate_followups LLM 调用、零保活窗口登记（done 后
+    SSE 立即收口）、turns.followups 恒 None（api.md §2.4 v1.63）。"""
+    generator = _RecordingGenerator(["追问？"])
+    turn, bus, _ = await _run_with_chunks(
+        monkeypatch, chunks=_intent_chunks(file_gen_failed=False), generator=generator
+    )
+
+    assert generator.calls == []  # 零 LLM 调用（REQ-076「不发起 followups LLM 调用」）
+    events = await _drain_all(bus, str(turn.id))
+    types = [event.event_type for event in events]
+    assert "followups" not in types
+    assert "error" not in types
+    assert types[-1] == "done"
+    assert turn.status == "completed"
+    assert turn.followups is None
+    # 零保活窗口：done 发布时刻窗口未登记（SSE 客户端 done 后立即收口，不白等）
+    assert bus.holds["done"] is None
+
+
+async def test_hook_skipped_for_file_gen_intent_failure_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """失败意图轮（file_gen 节点失败聚合 file_gen_error 在场、轮仍 completed 且有
+    答案）→ 同样抑制：**判定基于意图而非结果**（REQ-076/api.md §2.5 followups 行
+    「判定基于意图、失败轮同样抑制」）——零 LLM 调用零事件零窗口。"""
+    generator = _RecordingGenerator(["追问？"])
+    turn, bus, _ = await _run_with_chunks(
+        monkeypatch, chunks=_intent_chunks(file_gen_failed=True), generator=generator
+    )
+
+    assert generator.calls == []
+    events = await _drain_all(bus, str(turn.id))
+    types = [event.event_type for event in events]
+    assert "followups" not in types
+    assert types[-1] == "done"
+    assert turn.status == "completed"  # 正文照常完成（REQ-075——文件失败不置 failed）
+    assert turn.followups is None
+    assert bus.holds["done"] is None

@@ -275,10 +275,16 @@ class ArtifactService(BaseService):
             raise NotFoundException(
                 "产物文件缺失", detail=f"rel_path={artifact.rel_path!r} 无对应文件"
             )
+        # §5.3 v1.63 钉注（OQ-62，评审修复轮 P1-5）：三类产物同路由同要求——响应头
+        # 强制 `X-Content-Type-Options: nosniff`（MIME 嗅探 belt；attachment 处置由
+        # FileResponse filename= 承载，nosniff 防浏览器嗅探改判直渲染——kb_images.py
+        # :59 同款先例）。code_output 面 LLM 脚本可写任意扩展名产物（guess_content_type
+        # 可给 text/html|image/svg+xml），nosniff 为零成本契约强制头。
         return FileResponse(
             target,
             media_type=artifact.content_type,
             filename=artifact.filename,
+            headers={"X-Content-Type-Options": "nosniff"},
         )
 
     # ---- GET /sources/{source_id}/snapshot（§5.1，REQ-015）----

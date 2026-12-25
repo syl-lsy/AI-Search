@@ -23,7 +23,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from app.agent.external_content import external_content
+from app.agent.external_content import external_content, neutralize_content
 from app.agent.safety.content_guard import (
     UrlRejectedError,
     scan_text_async,
@@ -128,13 +128,12 @@ def _resolve_head_tokens(spec: Mapping[str, Any] | None) -> int:
 def _neutralize_content(content: str) -> str:
     """内容侧标记中性化（§6.4.3 硬边界——包裹体标记不可被页面正文伪造）。
 
-    开/闭标记实体化为惰性文本：提前闭合包裹会把指令文本抬升为提示词正文；伪造开
-    标记会把后续内容框进「外部资料」语境。属性侧转义由共享 helper 承担（分工见
-    external_content 模块 docstring）。
+    M7 批次 2（单元⑤ 门禁甄别）：实现上移共享模块 `agent/external_content.
+    neutralize_content`——fast 图面节点按哨兵纪律物理不 import url_reader（读取链
+    属 deep 消费面），中性化语义归位包裹体铁律同源共享层；本名保留为别名，
+    deep_writer/deep_reflect 既有导入面零变更。
     """
-    return content.replace("</external_content>", "&lt;/external_content&gt;").replace(
-        "<external_content", "&lt;external_content"
-    )
+    return neutralize_content(content)
 
 
 async def firecrawl_read(

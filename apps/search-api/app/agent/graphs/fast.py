@@ -35,6 +35,9 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
+from collections.abc import Mapping
+
+from app.agent.nodes.fast_file_gen import file_gen
 from app.agent.nodes.fast_rewrite import rewrite
 from app.agent.nodes.fuse_rerank import fuse_rerank
 from app.agent.nodes.kb_gate import approval_wait, kb_gate, route_after_gate, route_by_approval
@@ -44,6 +47,7 @@ from app.agent.nodes.merge_dedupe import merge_dedupe
 from app.agent.nodes.synthesis import synthesis
 from app.agent.nodes.web_search import search_fanout, web_search
 from app.agent.state import FastState
+from app.core.config import sandbox_settings
 
 #: rewrite 条件边目标表（目标侧——recall 与 direct 共用 synthesis；B19 +`"kb_search"`
 #: 第五目标〔plan §2.2 B6 钉定：search_fanout_targets 加 kb_search〕——子图内扩展、
@@ -67,6 +71,38 @@ _ENTRY_TARGETS: list[str] = ["rewrite", "merge_dedupe", "web_search", "kb_search
 
 #: fuse_rerank 条件边目标表（B19 纠错回边——synthesis 直达｜rewrite 纠错第二趟）
 _FUSE_TARGETS: list[str] = ["synthesis", "rewrite"]
+
+#: synthesis 出条件边目标表（M7 批次 2，REQ-075/ADR-024——file_gen 正文后独立节点
+#: 「分支优先级低于纠错回边」即拓扑位：synthesis 已产正文、done 之前；G3 缺省关=
+#: route 恒 END=现状 synthesis→END 直边行为逐字节）
+_SYNTHESIS_TARGETS: list[str] = ["file_gen", END]
+
+
+def route_after_synthesis(state: Any, config: RunnableConfig | None = None) -> str:
+    """synthesis 出边（M7/REQ-075）：**四条件相与**才进 file_gen——``.env
+    SANDBOX_ENABLED``（连接总闸，api.md §7.4:1156「前置四开关相与」第一开关，终审
+    #3 补进路由——对标 deep code_exec 路由级先例 code_exec.py:244 is_code_exec_enabled
+    /deep_guards.route_guards:181；总闸关=零 stage 帧零 LLM 零沙箱，轮结构性到不了
+    file_gen）∧ Agent Spec ``file_gen.fast_enabled``（灰度键，节缺失/非 True 一律
+    关=缺省不可达）∧ ``shadow`` 非 True（OQ-66 灰度次序闸门：shadow=true=落痕标定
+    期，零 stage 帧零沙箱零 LLM——seed 缺省 true，用户先翻 fast_enabled 而 shadow
+    未翻时本闸保持零行为；落痕面=rewrite extra.file_gen_intent，批次 3 已接——
+    mode 与本闸门的 spec 灰度子谓词同源〔fast_enabled/shadow 两键镜像，键可省三
+    形态终审 #12；总闸面不进 mode 镜像——fast_rewrite `_file_gen_intent_mode`〕）∧
+    ``state.needs_file_gen is True``（rewrite 信号，M7 批次 3 起由 rewrite 产出——
+    fast_rewrite `_apply_file_gen_signal`，needs=false 零键）。任一不满足 → END
+    （现状直边行为逐字节，G3）。"""
+    if not sandbox_settings.enabled:
+        return END
+    spec_raw = state.get("spec") if isinstance(state, dict) else None
+    section = spec_raw.get("file_gen") if isinstance(spec_raw, Mapping) else None
+    if not isinstance(section, dict) or section.get("fast_enabled") is not True:
+        return END
+    if section.get("shadow") is True:
+        return END
+    if state.get("needs_file_gen") is True:
+        return "file_gen"
+    return END
 
 
 def route_after_fuse(state: Any, config: RunnableConfig | None = None) -> Send | str:
@@ -95,6 +131,9 @@ def build_fast_graph() -> Any:
     builder.add_node("merge_dedupe", merge_dedupe)
     builder.add_node("fuse_rerank", fuse_rerank)
     builder.add_node("synthesis", synthesis)  # 节点名=节点语义（§6.1 messages 过滤判定面）；stage_key=write 在节点内发射
+    # M7 批次 2（REQ-075）：正文后独立 file_gen 节点（子图内条件边扩目标第四例，
+    # ADR-012 拓扑边界；主图零改动）——G3 缺省关=分支不可达现状逐字节
+    builder.add_node("file_gen", file_gen)
     # B22 审批门两节点（plan §3.2——G3 缺省关闭=两节点不可达现状逐字节）
     builder.add_node(_GATE_TARGET, kb_gate)
     builder.add_node("approval_wait", approval_wait)
@@ -114,7 +153,9 @@ def build_fast_graph() -> Any:
     builder.add_edge("merge_dedupe", "fuse_rerank")
     # B19 纠错回边：fuse_rerank 出条件边（synthesis｜rewrite 第二趟）——零新节点
     builder.add_conditional_edges("fuse_rerank", route_after_fuse, _FUSE_TARGETS)
-    builder.add_edge("synthesis", END)
+    # M7：synthesis 出条件边（file_gen｜END——原 add_edge("synthesis", END) 直边的
+    # 条件化改写，行为缺省逐字节，route_after_synthesis G3 锁）
+    builder.add_conditional_edges("synthesis", route_after_synthesis, _SYNTHESIS_TARGETS)
     builder.add_edge("approval_wait", END)  # 空操作终结节点——图自然 END（两阶段挂起面）
     return builder.compile()
 

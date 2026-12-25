@@ -164,6 +164,31 @@ const zhCN = {
     artifactTitle: '产物',
     artifactTypeReport: '报告',
     artifactTypeCodeOutput: '代码输出',
+    // M7 轮级「生成文件」区（frontend-api §7 v1.56/v1.57 词条族 answer.fileGen*，REQ-077；
+    // 消费面 = GeneratedFileZone：四态/下载 aria/类型全称两层映射）
+    fileGen: {
+      title: '生成文件',
+      running: '正在生成文件…',
+      download: '下载',
+      unaffected: '正文不受影响，可换个说法再试一次。',
+      failedTitle: '文件生成失败',
+      failed: {
+        // v1.57 第七子因话术位（OQ-72，文案归本表，词值=契约钉定「文件已生成但登记失败」）——
+        // 服务端 stage detail 话术权威透传为主路径，本词条为 canonical 文案登记
+        register_error: '文件已生成但登记失败',
+      },
+      listLabel: '生成文件，共 {n} 个',
+      // 防御截断可见注记（评审 P2 #5 清偿；OQ-56 契约 ≤3、上限面服务端 file_gen 配置域承载
+      // ——前端 rows>3 截断为防御面，如实披露不给静默丢行错觉；消费面 = GeneratedFileZone）
+      truncatedNote: '仅显示前 3 个（上限见设置）',
+      ariaKnown: '下载 {name}，{type}，{size}',
+      ariaGeneric: '下载 {name}，{size}',
+      type: {
+        pdf: 'PDF 文档',
+        docx: 'Word 文档',
+        xlsx: 'Excel 工作簿',
+      },
+    },
   },
   threads: {
     title: '历史',
@@ -312,6 +337,8 @@ const zhCN = {
       writeDoneFast: '撰写回答',
       writeDoneDeep: '撰写报告',
       code_exec: '执行代码',
+      // M7（frontend-api §7 v1.56：stage_key 枚举 +file_gen——Timeline 静态名回落词条）
+      file_gen: '生成文件',
     },
     // 阶段折叠思考链 a11y 词条（v1.49：展开/收起思考过程——StageThinkingDisclosure 按钮 aria-label）
     thinkingExpand: '展开思考过程',
@@ -345,6 +372,15 @@ const zhCN = {
     unsupportedType: '仅支持 PNG / JPEG / WebP / GIF 图片',
     maxCount: '最多附带 3 张图片',
     reselectNoImages: '重新发送的问题不携带原附图',
+  },
+  // 代码块操作钮（答案区 markdown 代码块 chrome——renderer.ts 净化后注入 + AnswerRenderer
+  // 事件委托消费；实施新增键随批上报先例，契约登记随批 frontend-api §7）
+  codeBlock: {
+    copy: '复制代码',
+    copied: '已复制',
+    copyFailed: '复制失败',
+    download: '下载代码',
+    downloadFailed: '下载失败',
   },
   // 记忆管理面（M5/M6 批次 3，frontend-api §7 v1.51 词条族 + 实施新增键随批上报——
   // savedToast/piiRejectedToast 为 A55 GWT#1 契约文案；profileOffHint=memory-api §4.2
@@ -686,6 +722,28 @@ const enUS: typeof zhCN = {
     artifactTitle: 'Artifacts',
     artifactTypeReport: 'Report',
     artifactTypeCodeOutput: 'Code output',
+    // M7 per-turn generated-file zone (frontend-api §7 v1.56/v1.57 word family answer.fileGen*, REQ-077)
+    fileGen: {
+      title: 'Generated file',
+      running: 'Generating file…',
+      download: 'Download',
+      unaffected: 'Your answer is unaffected — try rephrasing and asking again.',
+      failedTitle: 'File generation failed',
+      failed: {
+        register_error: 'The file was generated but registration failed',
+      },
+      listLabel: 'Generated files ({n} total)',
+      // Defensive-truncation visible note (review P2 #5; OQ-56 contract ≤3, cap owned by the
+      // server-side file_gen config domain — frontend rows>3 slice is defensive, disclosed honestly)
+      truncatedNote: 'Showing the first 3 files only (see settings for the limit)',
+      ariaKnown: 'Download {name}, {type}, {size}',
+      ariaGeneric: 'Download {name}, {size}',
+      type: {
+        pdf: 'PDF document',
+        docx: 'Word document',
+        xlsx: 'Excel workbook',
+      },
+    },
   },
   threads: {
     title: 'Threads',
@@ -833,6 +891,7 @@ const enUS: typeof zhCN = {
       writeDoneFast: 'Writing',
       writeDoneDeep: 'Writing',
       code_exec: 'Running code',
+      file_gen: 'File generation',
     },
     thinkingExpand: 'Expand thinking',
     thinkingCollapse: 'Collapse thinking',
@@ -866,6 +925,15 @@ const enUS: typeof zhCN = {
     unsupportedType: 'Only PNG / JPEG / WebP / GIF images are supported',
     maxCount: 'Up to 3 images per question',
     reselectNoImages: 'Resent question does not carry the original attachments',
+  },
+  // Code-block actions (markdown code-block chrome in the answer area — injected post-sanitize
+  // by renderer.ts, delegated in AnswerRenderer; zh/en paired with the zh block above)
+  codeBlock: {
+    copy: 'Copy code',
+    copied: 'Copied',
+    copyFailed: 'Copy failed',
+    download: 'Download code',
+    downloadFailed: 'Download failed',
   },
   // Memory management (M5/M6 batch 3, frontend-api §7 v1.51 keys + implementation-registered keys
   // reported with the batch — savedToast/piiRejectedToast are the A55 GWT#1 contract copy;

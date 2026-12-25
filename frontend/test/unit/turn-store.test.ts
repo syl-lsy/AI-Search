@@ -14,7 +14,7 @@ import { closeTurnStream, peekTurnStream, subscribeTurn } from '@/sse/turnStream
 import type { SubscribeTurnOptions, TurnStreamController, TurnStreamState } from '@/sse/turnStream'
 import { usePrefsStore } from '@/stores/prefs'
 import { useTurnStore } from '@/stores/turn'
-import type { SseWireEvent, TurnDetail } from '@/types/api'
+import type { ArtifactBrief, SseWireEvent, TurnDetail } from '@/types/api'
 
 const THREAD_ID = '7d2f0a1e-1c3b-4e5a-9d8f-0a1b2c3d4e5f'
 const TURN_ID = 'c31b9d74-2a41-4f6e-b3c2-5d6e7f809a1b'
@@ -626,6 +626,253 @@ describe('reconcile()（生命周期 4/5：REST 为准源对账）', () => {
     mockedGet.mockResolvedValueOnce(makeDetail({ status: 'running', stages: [{ stage_key: 'write', status: 'running', label: '综合中', started_at: null, ended_at: null, duration_ms: null }] }))
     await store.reconcile(TURN_ID)
     expect(store.turns[TURN_ID]!.thinkingByStage['write#0']).toBe('流式增量')
+  })
+})
+
+describe('M7 文件生成区（frontend-api.md §4 v1.56 REQ-077：fileGenState/generatedFiles/fileGenActive 三字段双源）', () => {
+  async function seeded() {
+    mockedPost.mockResolvedValueOnce({ thread_id: THREAD_ID, turn_id: TURN_ID, status: 'running' })
+    const store = useTurnStore()
+    await store.ask('测试问题', 'fast')
+    return store
+  }
+
+  /** ArtifactBrief 冻结五键合法条目（api.d.ts:682；artifact_id 为 v4 版本位合法值）——显式注解收敛字面量（评审 P1：artifact_type 宽化 string 致 TS2322） */
+  const brief: ArtifactBrief = {
+    artifact_id: 'b0af0003-0000-4000-8000-000000000003',
+    artifact_type: 'file_gen',
+    filename: '环境配置指南.pdf',
+    content_type: 'application/pdf',
+    size_bytes: 1200,
+  }
+
+  it('种子缺省：fileGenState=idle / generatedFiles=[] / fileGenActive=false（非文件轮三帧均不到达=区零渲染）', async () => {
+    const store = await seeded()
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('idle')
+    expect(turn.generatedFiles).toEqual([])
+    expect(turn.fileGenActive).toBe(false)
+  })
+
+  it('stage(file_gen) 三态流转：running→running+fileGenActive、done→done、failed→failed（§3 stage 行 v1.56 四态映射）', async () => {
+    const store = await seeded()
+    // 非 file_gen 阶段不激活（主判据=存在 stage(file_gen) 帧）
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'rewrite', status: 'running' }))
+    expect(store.turns[TURN_ID]!.fileGenActive).toBe(false)
+    store.applyEvent(TURN_ID, wire(2, 'stage', { stage_key: 'file_gen', status: 'running', label: '生成文件' }))
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('running')
+    expect(store.turns[TURN_ID]!.fileGenActive).toBe(true)
+    store.applyEvent(TURN_ID, wire(3, 'stage', { stage_key: 'file_gen', status: 'done', detail: '已生成 1 个文件' }))
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('done')
+    store.applyEvent(TURN_ID, wire(4, 'stage', { stage_key: 'file_gen', status: 'failed', detail: '文件生成失败（脚本执行出错）' }))
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('failed')
+    // 帧仍在时间线——fileGenActive 互斥判读持续成立（失败区仍渲染、FollowupChips 仍互斥）
+    expect(store.turns[TURN_ID]!.fileGenActive).toBe(true)
+  })
+
+  it('fileGenActive 口径钉注（shadow 轮）：rewrite extra.file_gen_intent.needs=true 但零 stage(file_gen) 帧 → false（互斥判读不误伤 shadow 轮——REQ-076，followups 正常）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', {
+      stage_key: 'rewrite',
+      status: 'done',
+      extra: { file_gen_intent: { needs: true, kind: 'pdf', mode: 'shadow' } },
+    }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenActive).toBe(false)
+    expect(turn.fileGenState).toBe('idle')
+    expect(turn.generatedFiles).toEqual([])
+  })
+
+  it('done 有 artifacts：Array 守卫+isArtifactBrief 逐项过滤写入 generatedFiles + fileGenState=done（§3 done 行 v1.56：键存在且非空→写入）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'running' }))
+    const malformedId = { ...brief, artifact_id: 'not-a-uuid' }
+    store.applyEvent(TURN_ID, wire(9, 'done', {
+      finish: 'completed',
+      degraded: false,
+      degraded_reason: null,
+      duration_ms: 100,
+      source_count: 0,
+      artifacts: [brief, malformedId, 'junk'],
+    }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.generatedFiles).toEqual([brief])
+    expect(turn.fileGenState).toBe('done')
+  })
+
+  it('done artifacts 键缺席/空/全畸形：不改该轮既有态（失败形态 done(finish=completed) 无 artifacts 键——api.md §7.4；failed 态保持）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'failed', detail: '文件生成失败（产物登记失败）' }))
+    // 键缺席（api.md §7.4 失败形态逐字节）
+    store.applyEvent(TURN_ID, wire(9, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0 }))
+    let turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('failed')
+    expect(turn.generatedFiles).toEqual([])
+    // 键存在但空数组 / 全畸形条目（过滤后空）→ 同口径不改既有态（非法静默丢弃先例）
+    store.applyEvent(TURN_ID, wire(10, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0, artifacts: [] }))
+    store.applyEvent(TURN_ID, wire(11, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0, artifacts: ['junk'] }))
+    turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('failed')
+    expect(turn.generatedFiles).toEqual([])
+    // 非法载荷仍推进 lastSeq（游标与内容分离，丢弃不卡重放门）
+    expect(turn.lastSeq).toBe(11)
+  })
+
+  it('reconcile 双源 2.5 artifacts：终态回写 generatedFiles+fileGenState=done+fileGenActive（回看/刷新恢复通道）', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [
+        { stage_key: 'rewrite', status: 'done', started_at: null, ended_at: null, duration_ms: null },
+        { stage_key: 'write', status: 'done', label: '综合中', started_at: null, ended_at: null, duration_ms: null },
+        { stage_key: 'file_gen', status: 'done', label: '生成文件', started_at: null, ended_at: null, duration_ms: null },
+      ],
+      artifacts: [brief],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    expect(turn.generatedFiles).toEqual([brief])
+    expect(turn.fileGenState).toBe('done')
+    expect(turn.fileGenActive).toBe(true)
+  })
+
+  it('reconcile shadow 轮（2.5 无 artifacts 键、零 file_gen 帧）：idle/[]/false——intent 留痕键不激活互斥', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [
+        { stage_key: 'rewrite', status: 'done', started_at: null, ended_at: null, duration_ms: null, extra: { file_gen_intent: { needs: true, kind: 'pdf', mode: 'shadow' } } },
+        { stage_key: 'write', status: 'done', label: '综合中', started_at: null, ended_at: null, duration_ms: null },
+      ],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('idle')
+    expect(turn.generatedFiles).toEqual([])
+    expect(turn.fileGenActive).toBe(false)
+  })
+
+  it('reconcile 失败子因映射：errors[] code=file_gen_failed → fileGenState=failed（§4 v1.56：失败原因取子因枚举条目，非 stage detail 文案解析）', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [
+        { stage_key: 'rewrite', status: 'done', started_at: null, ended_at: null, duration_ms: null },
+        { stage_key: 'file_gen', status: 'failed', label: '文件生成失败', started_at: null, ended_at: null, duration_ms: null, detail: '文件生成失败（脚本执行出错）' },
+      ],
+      errors: [{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('failed')
+    expect(turn.generatedFiles).toEqual([])
+    expect(turn.fileGenActive).toBe(true)
+  })
+
+  it('reconcile 失败判据双源兜底：stage failed 帧缺席但 errors[] 含 file_gen_failed → 仍 failed（errors 权威，§2.5 errors 为准源）；errors 无 file_gen_failed（他域诊断）→ 不误置', async () => {
+    // errors 权威兜底：file_gen 帧缺席的失败投影
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [{ stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null }],
+      errors: [{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('failed')
+
+    // 他域诊断（code_exec_failed）不误置 fileGenState
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'completed',
+      stages: [{ stage_key: 'write', status: 'done', started_at: null, ended_at: null, duration_ms: null }],
+      errors: [{ code: 'code_exec_failed', stage: 'code_exec', count: 1 }],
+    }))
+    await store.reconcile(TURN_ID)
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('idle')
+    expect(turn.fileGenActive).toBe(false)
+  })
+
+  // ===== #4 清偿（P2）：取消/失败轮 spinner 卡死收口（评审 finding #4）——终态 done 无
+  // artifacts 时 running 段态残留 = 永转 spinner（区无法消失）。finish=canceled/failed 收口
+  // 'idle'；file_gen 段自身 failed 语义不变（仅收口 running 悬挂态）；成功轮不受影响。 =====
+  it('done(finish=canceled) 无 artifacts：fileGenState running→idle 收口（区消失不卡死）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'done', {
+      finish: 'canceled',
+      degraded: false,
+      degraded_reason: null,
+      duration_ms: 100,
+      source_count: 0,
+      cancel_reason: 'user',
+    }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('idle')
+    expect(turn.generatedFiles).toEqual([])
+    expect(turn.status).toBe('canceled')
+  })
+
+  it('done finish=failed（契约值域外运行时防线——api.md §7.2 done 值域无 failed，轮级失败经 reconcile 权威承载）：running→idle 收口', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'done', { finish: 'failed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0 }))
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('idle')
+  })
+
+  it('file_gen 段自身失败语义不变：stage(file_gen,failed) 后 done(finish=failed) 保持 failed（收口仅限 running 悬挂态）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'failed', detail: '文件生成失败（脚本执行出错）' }))
+    store.applyEvent(TURN_ID, wire(2, 'done', { finish: 'failed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0 }))
+    const turn = store.turns[TURN_ID]!
+    expect(turn.fileGenState).toBe('failed')
+    expect(turn.fileGenActive).toBe(true)
+  })
+
+  it('成功轮不受影响：running→done(finish=completed) 带 artifacts 仍置 done（收口不触及成功路径）', async () => {
+    const store = await seeded()
+    store.applyEvent(TURN_ID, wire(1, 'stage', { stage_key: 'file_gen', status: 'running' }))
+    store.applyEvent(TURN_ID, wire(2, 'done', { finish: 'completed', degraded: false, degraded_reason: null, duration_ms: 100, source_count: 0, artifacts: [brief] }))
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('done')
+    expect(store.turns[TURN_ID]!.generatedFiles).toEqual([brief])
+  })
+
+  it('reconcile 终态轮 running 残行：权威回落 idle（canceled 截断于 file_gen 执行中 + 真失败轮 error→关流→对账 status=failed 两路径——spinner 不得跨终态存活）', async () => {
+    // ① 取消轮：2.5 权威 status=canceled + running 残行
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'canceled',
+      stages: [{ stage_key: 'file_gen', status: 'running', label: '生成文件', started_at: null, ended_at: null, duration_ms: null }],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('idle')
+
+    // ② 轮级失败轮（SSE error 后关流，REST 权威 status=failed + running 残行）
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'failed',
+      stages: [{ stage_key: 'file_gen', status: 'running', label: '生成文件', started_at: null, ended_at: null, duration_ms: null }],
+    }))
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('idle')
+  })
+
+  it('reconcile 运行中轮 running 段行：保持 running（流式中对账不误收口——回归守卫）', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'running',
+      stages: [{ stage_key: 'file_gen', status: 'running', label: '生成文件', started_at: null, ended_at: null, duration_ms: null }],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('running')
+  })
+
+  it('reconcile 轮级 failed+file_gen 段 failed 行：保持 failed（失败语义不变——非 running 悬挂态）', async () => {
+    mockedGet.mockResolvedValueOnce(makeDetail({
+      status: 'failed',
+      stages: [{ stage_key: 'file_gen', status: 'failed', label: '文件生成失败', started_at: null, ended_at: null, duration_ms: null, detail: '文件生成失败（脚本执行出错）' }],
+    }))
+    const store = useTurnStore()
+    await store.reconcile(TURN_ID)
+    expect(store.turns[TURN_ID]!.fileGenState).toBe('failed')
   })
 })
 

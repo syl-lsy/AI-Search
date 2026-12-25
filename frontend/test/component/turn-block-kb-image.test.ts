@@ -70,6 +70,9 @@ function makeTurn(partial: Partial<TurnState>): TurnState {
     approvalPreviews: null,
     awaitingMs: null,
     rewrittenQueries: null,
+    fileGenState: 'idle',
+    generatedFiles: [],
+    fileGenActive: false,
     ...partial,
   }
 }

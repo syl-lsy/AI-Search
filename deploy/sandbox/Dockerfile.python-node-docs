@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+#
+# 用途：M7 对话内文件生成（REQ-075）文档库镜像——在基线镜像 opensandbox-python-node:1.0
+#   之上叠装三文档库（reportlab / python-docx / openpyxl，== 锁版）与中文字体
+#   （Noto Sans SC 静态实例，探针胜出形态）。探针结论见 docs/research/m7-probe-filegen-20261223.md。
+# 正式构建（2026-12-23 批次 2 正式化，上下文=deploy/sandbox）：
+#   docker build -t opensandbox-python-node-docs:1.2 -f deploy/sandbox/Dockerfile.python-node-docs deploy/sandbox/
+# 升级纪律：依赖或字体变更出新 tag（不覆盖已发布 tag，沿 1.1 先例）并复跑 make audit。
+# 探针期多阶段形态（m7-probe-libs / m7-probe-single / m7-probe 装双字体对照组）已在
+#   正式化时收敛为下方单生产形态；探针配方留档于探针报告 §4.3/§4.4 与 .zcode/tmp/m7-probe/。
+#
+# ★ 字体血缘（deploy/sandbox/fonts/NotoSansSC-Regular.ttf）：
+#   sha256 d950569132437fc461c72ee1a89e5d1018e73ab2184b8135e27b1bd521c6d1c7（10,558,960 B）。
+#   探针源=本机另一项目（maxkb-private 前端资源）的 Noto Sans SC 可变字体，经
+#   fonttools varLib.instancer 钉 wght=400 + name 表清洗（family=「Noto Sans SC」、
+#   PS 名=NotoSansSC-Regular）得出的静态实例（无 fvar，reportlab 注册/嵌入/提取全通、
+#   非细体）。★正式供给待用户从权威上游（google/fonts 仓库 variable TTF 走同款
+#   instancer 流程，或 noto-cjk release）重推导替换并重钉 sha256——替换即出新 tag。
+#   可变字体原始文件（fvar 默认 wght=100=Thin，reportlab 直读原生 glyf 渲染细体，
+#   探针报告 §字体结论）不进本镜像——生产只装探针胜出的这一个文件。
+FROM opensandbox-python-node:1.0
+# 三库 == 锁版（2026-12-23 探针时点 PyPI 最新稳定版，pip index 实查）。
+# reportlab 5.x 沿 4.x 的 TrueType 子集化嵌入路径；OTF(CFF) 仍是已知不支持面。
+# ★ 源固定官方 PyPI（--index-url https://pypi.org/simple）：不沿 1.1 的 aliyun 镜像——
+#   2026-12-23 探针实测 aliyun CDN 边缘滞后（容器侧 simple 索引只见 reportlab≤5.1.3，
+#   宿主侧同索引已见 5.2.0，pip 报 No matching distribution found），官方 PyPI 直连可达。
+RUN pip install --no-cache-dir \
+    --index-url https://pypi.org/simple \
+    reportlab==5.2.0 python-docx==1.2.0 openpyxl==3.1.5
+
+# 胜出字体（探针 §字体结论）：静态实例由文档代码按显式路径注册，fontconfig 缓存面无关。
+COPY fonts/NotoSansSC-Regular.ttf /usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf

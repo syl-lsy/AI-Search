@@ -4,7 +4,7 @@
  * 适用边界：localStorage 读值、JSON.parse、拦截器返回等 unknown 形态——
  * 一律先经本模块守卫收窄再使用；API 数据的具体形态收窄依赖 src/types/api.d.ts 镜像（§8.5）。
  */
-import type { ArtifactListItem, ChatModelKey, OnConflictStrategy } from '@/types/api'
+import type { ArtifactBrief, ArtifactListItem, ChatModelKey, OnConflictStrategy } from '@/types/api'
 import type { AppLocale } from '@/i18n'
 
 /** §8.9③ 基础守卫：对象形态 */
@@ -70,7 +70,7 @@ export function isHttpUrl(value: unknown): value is string {
 
 /* ---------- REQ-024 产物面板（api.md §5.2 v1.36 冻结八键——消费面运行时防线） ---------- */
 
-const ARTIFACT_TYPES: readonly ArtifactListItem['artifact_type'][] = ['report', 'code_output']
+const ARTIFACT_TYPES: readonly ArtifactListItem['artifact_type'][] = ['report', 'code_output', 'file_gen']
 
 /**
  * §5.2 产物列表条目守卫（artifactStore 消费面，沿 followups「非法静默丢弃」先例——§8.9⑥
@@ -99,5 +99,24 @@ export function isArtifactListData(value: unknown): value is { total: number; it
     typeof value.total === 'number' &&
     Number.isFinite(value.total) &&
     Array.isArray(value.items)
+  )
+}
+
+/**
+ * M7 轮级生成文件条目守卫（frontend-api.md v1.56 §5 GeneratedFileZone / §8.5 v1.56 登记面；
+ * api.d.ts:682 ArtifactBrief 镜像的运行时防线）：api.md §2.5/§7.2 v1.63 冻结五键——
+ * artifact_id 过 isUuid（UUID v4，api.md §0）+ artifact_type 仅 'file_gen' + filename/content_type
+ * 字符串 + size_bytes 有限数；与 §5.2 列表条目**不同构**（无 turn_id/created_at/download_path）。
+ * 沿 isArtifactListItem「非法静默丢弃」先例（§8.9⑥ 盲区口径）。
+ */
+export function isArtifactBrief(value: unknown): value is ArtifactBrief {
+  if (!isRecord(value)) return false
+  return (
+    isUuid(value.artifact_id) &&
+    value.artifact_type === 'file_gen' &&
+    typeof value.filename === 'string' &&
+    typeof value.content_type === 'string' &&
+    typeof value.size_bytes === 'number' &&
+    Number.isFinite(value.size_bytes)
   )
 }

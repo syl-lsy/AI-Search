@@ -26,6 +26,16 @@ light 判定（原全量模板 + type_rules 判据面逐字节保留——e2e �
 schema 同形）。语言判定已前置纯代码（TurnRunner 注入 `query_lang`，改写不改判
 ——PRD OQ-2）。
 
+**文件生成意图信号（M7 批次 3，REQ-076——与检索策略正交的输出形态信号）**：
+needs_file_gen/file_kind 双路径均由 light 判定（decision 四题不承接该判定面——
+kb_route 同款口径）：全职责路径随 RewriteOutput、decision 生效 verify/web 轮随
+RewriteSlimOutput 判定并经 `_decision_slim_update`/`_success_update` 归一回填
+state；`stage(rewrite,done).extra.file_gen_intent={needs,kind,mode}` 落痕
+（api.md §7.4 v1.63/64——评测/审计判读键，前端零渲染义务；needs=false 零键=G3）。
+mode 与 `route_after_synthesis` 的 shadow 闸门同谓词（shadow 态=落痕标定期，零
+沙箱零 stage(file_gen,*) 帧——「shadow 落痕零沙箱」，路由生效值=state.needs_file_gen
+∧ 灰度闸门，本落痕键纯观测）。
+
 **策略灰度安全（v1.20 硬约束，v1.51 沿用）**：字段缺失（旧提示词 v1.18）/ 值非法 / 两兜底
 路径一律 `web`——pydantic 缺省 `web` + 修复回喂失败走机制兜底（strategy=web,
 answerable=false）。对齐纪律（nacos §1「两字段必须一致」）：`verify → answerable=True`；
@@ -63,7 +73,9 @@ memory_directive 为 M5 批次 2b 显式记忆通道（memory-api.md §3.1，已
 stage(rewrite,done).extra 留痕（api.md §7.4 v1.14 direct 形态钉死
 `extra.strategy=direct`；verify/web 轮为观测增量，M4 按策略分桶）；decision 启用轮
 `extra.decision_source` 留痕（api.md v1.26：decision | light_fallback | shadow 三值，
-键可省略——kill switch 轮与存量轮不携带）。
+键可省略——kill switch 轮与存量轮不携带）；needs_file_gen=true 轮
+`extra.file_gen_intent={needs,kind,mode}` 意图留痕（M7 批次 3，REQ-076——api.md
+§7.4 v1.63/64，needs=false 零键 G3）。
 """
 
 import asyncio
@@ -96,6 +108,7 @@ from app.agent.guards import (
     retry_policy_from_spec,
 )
 from app.agent.prompts import render_prompt, resolve_prompt
+from app.agent.context.time_anchor import render_time_block
 from app.agent.safety import generate_rejection_reply, load_safety_config
 from app.agent.memory.explicit_directive import DIRECTIVE_OVERFLOW_NOTE, has_directive_overflow
 from app.agent.memory.short_memory import (
@@ -197,6 +210,14 @@ class RewriteOutput(BaseModel):
     # 缺省 None=绝大多数轮次零产出；字符串形态（旧提示词）经 coerce 兼容承接。
     # 消费面：节点写 state.memory_directive → TurnRunner 调 save_explicit（毫秒级）。
     memory_directive: MemoryDirective | None = None
+    # M7 批次 3（REQ-076，nacos-config §1 v1.71/72）：文件生成意图信号——缺省
+    # False/None=旧提示词（无本字段）→ pydantic 兜底，存量轮零行为（G3 灰度安全，
+    # needs_code_exec 先例同款）；file_kind 开放字符串提示（**非封闭枚举** OQ-74，
+    # 语义=用户请求的目标类型；≤32 小写归一软校验在消费侧归一——真实白名单校验
+    # 后置收集层 file_gen_collect）。消费面=state 键（route_after_synthesis 第三
+    # 条件）+ stage(rewrite,done).extra.file_gen_intent 落痕（api.md §7.4 v1.63/64）。
+    needs_file_gen: bool = False
+    file_kind: str | None = None
 
     @field_validator("memory_directive", mode="before")
     @classmethod
@@ -215,6 +236,9 @@ class RewriteSlimOutput(BaseModel):
     `kb_route`（B19，修订注 3 Nacos fast.rewrite 键增量）：KB 检索档位由 light 判定
     （decision 未承接该新增判定面）——schema 串与工具 schema 同形纪律（e2e 教训），
     缺省 hybrid 灰度安全。
+    `needs_file_gen`/`file_kind`（M7 批次 3，REQ-076）：文件生成意图信号同 kb_route
+    口径——判定留 light 瘦身调用（decision 四题不承接），`_decision_slim_update`
+    回填 state；缺省 False/None 灰度安全（G3）。
     """
 
     queries: list[str] = Field(min_length=1)
@@ -223,6 +247,10 @@ class RewriteSlimOutput(BaseModel):
     time_range: Literal["day", "week", "month", "year"] | None = None
     # M5 批次 2b：与 RewriteOutput.memory_directive 同构（§3.1 载体对象形态）
     memory_directive: MemoryDirective | None = None
+    # M7 批次 3（REQ-076）：与 RewriteOutput 同构（开放字符串提示非封闭枚举 OQ-74；
+    # 缺省 False/None=旧提示词兜底 G3 零行为）
+    needs_file_gen: bool = False
+    file_kind: str | None = None
 
     @field_validator("memory_directive", mode="before")
     @classmethod
@@ -340,6 +368,9 @@ def _render_prompt(state: Mapping[str, Any], query_lang: str) -> str:
             # （恒传键：code_exec_block「旧模板忽略=G3」先例 deep_writer.py:296-300；
             # 空串零字节=G3 无图轮逐字节）
             "vision_note": state.get("vision_note") or "",
+            # REQ-078 L1：实时时间锚成品块——恒传键纯拼接（旧 Nacos 模板无占位符
+            # 时被渲染器忽略=G3 零行为；单一事实源 app/agent/context/time_anchor.py）
+            "time_block": render_time_block(),
         },
     )
 
@@ -381,6 +412,8 @@ def _render_full_prompt(state: Mapping[str, Any], query_lang: str) -> str:
             "query": str(state.get("query") or ""),
             # M4 批次 3（REQ-025）：同 _render_prompt——成品块恒传键纯拼接
             "vision_note": state.get("vision_note") or "",
+            # REQ-078 L1：同 _render_prompt——实时时间锚恒传键纯拼接
+            "time_block": render_time_block(),
         },
     )
 
@@ -503,7 +536,46 @@ def _decision_slim_update(outcome: Any, slim: RewriteSlimOutput, spec: Mapping[s
         # 帧捕获后调 save_explicit（§7 来源白名单：本节点输入只有 query+线程消息）；
         # 键仅在指令在场时写入（None 轮 updates 面零键=现状逐字节 G3）。
         update["memory_directive"] = slim.memory_directive.model_dump()
+    _apply_file_gen_signal(update, slim.needs_file_gen, slim.file_kind)
     return update
+
+
+def _apply_file_gen_signal(update: dict[str, Any], needs: Any, kind: Any) -> None:
+    """文件生成信号回填（M7 批次 3，REQ-076——`_decision_slim_update` 与
+    `_success_update` 共用归一口）：needs=false 一律零键（G3 逐字节，deep_planner
+    :294 同款惯例）；needs=true 时 file_kind 归一 strip→lower→≤32 截断（开放字符串
+    提示非封闭枚举 OQ-74——形状规整而已，真实白名单校验后置收集层
+    file_gen_collect），归一后空串（模型未给类型）零键，落痕面 kind=None
+    （api.md §2.5「可为 null〔needs=true 但模型未给出类型〕」）。"""
+    if needs is not True:
+        return
+    update["needs_file_gen"] = True
+    normalized = str(kind or "").strip().lower()[:32]
+    if normalized:
+        update["file_kind"] = normalized
+
+
+def _file_gen_intent_mode(spec: Mapping[str, Any]) -> str | None:
+    """意图落痕 mode 值（api.md §2.5 file_gen_intent.mode——shadow|enforce 且**键
+    可省**；终审 #12 落痕保真三形态）。
+
+    与 `graphs/fast.py route_after_synthesis` 的 spec 灰度闸门**同源谓词**：
+    fast_enabled 非 true（含节缺失/键缺失/非布尔）→ ``None``（路由不可达=功能关闭
+    面，调用方省 mode 键——修前误报 "enforce" 会让评测/审计误计「可执行沙箱轮」；
+    落痕对象本体保留，needs/kind 判定数据仍供 A62 对照集消费）｜
+    shadow is True → ``"shadow"``（落痕标定期——OQ-66 灰度次序闸门：路由闸门关闭
+    零 stage(file_gen,*) 帧零沙箱零 LLM）｜其余 → ``"enforce"``（路由实际可达）。
+
+    判定序=路由同序（先 fast_enabled 后 shadow）；.env SANDBOX_ENABLED 总闸面
+    **不进本镜像**（取舍：mode 只镜像 spec 灰度键——spec 快照随轮持久化可审计、
+    谓词确定性；总闸为部署态非轮级快照面，残留误差如实挂终审 #12 处置线）。
+    """
+    section = spec.get("file_gen") if isinstance(spec, Mapping) else None
+    if not isinstance(section, Mapping) or section.get("fast_enabled") is not True:
+        return None
+    if section.get("shadow") is True:
+        return "shadow"
+    return "enforce"
 
 
 def _dedupe_queries(queries: list[str]) -> list[str]:
@@ -661,6 +733,7 @@ def _success_update(parsed: RewriteOutput, spec: Mapping[str, Any]) -> dict[str,
         # M5 批次 2b（§3.1）：显式指令进 state（save_explicit 消费面——同
         # _decision_slim_update 注；零指令轮零键=G3）
         update["memory_directive"] = parsed.memory_directive.model_dump()
+    _apply_file_gen_signal(update, parsed.needs_file_gen, parsed.file_kind)
     return update
 
 
@@ -874,6 +947,24 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
     # B19：kb_route 仅非缺省值携带（api.md v1.33 判定行「键可省」——hybrid 存量轮
     # 零键）；纠错趟 extra.correction=true 留痕（键可省同口径）。
     extra = {"strategy": update["search_strategy"], **extra_parts}
+    if update.get("needs_file_gen") is True:
+        # M7 批次 3（REQ-076 意图落痕，api.md §7.4 v1.63/64 / §2.5）：意图留痕键
+        # （评测/审计判读键，前端零渲染义务）——needs=false 零键=G3 逐字节存量轮
+        # turn_events 不变（deep_planner 同款惯例）。
+        # ★语义钉注（shadow 落痕零沙箱）：本键为**纯观测留痕**，路由不读本键——
+        # 路由生效值 = state.needs_file_gen（本 update 落 state，route_after_synthesis
+        # 第四条件）∧ 前置闸门（SANDBOX_ENABLED 总闸 ∧ fast_enabled ∧ shadow 非
+        # True——api.md §7.4:1156 前置四开关，终审 #3 补进路由）；shadow 态路由闸门
+        # 关闭，零 stage(file_gen,*) 帧零沙箱零 LLM，本落痕键为标定期唯一可见面。
+        # mode 三形态落痕保真（终审 #12，api.md §2.5 mode∈{shadow,enforce} 且键
+        # 可省）：灰度关（fast_enabled 非 true/节缺失）→ 省 mode 键（路由不可达，
+        # 误报 enforce 会误导评测/审计计「可执行沙箱轮」）｜shadow=true → "shadow"
+        # ｜灰度全开 → "enforce"（_file_gen_intent_mode）。
+        intent: dict[str, Any] = {"needs": True, "kind": update.get("file_kind")}
+        intent_mode = _file_gen_intent_mode(spec)
+        if intent_mode is not None:
+            intent["mode"] = intent_mode
+        extra["file_gen_intent"] = intent
     if update.get("kb_route") and update["kb_route"] != ROUTE_FALLBACK:
         extra["kb_route"] = update["kb_route"]
     if correction_pass:

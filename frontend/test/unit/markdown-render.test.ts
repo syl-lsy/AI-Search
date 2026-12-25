@@ -10,10 +10,14 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  codeLangOf,
+  extForLang,
   renderAnswerMarkdown,
   renderPlainMarkdown,
   SANITIZE_ALLOWED_TAGS,
+  sanitizeCodeLang,
 } from '@/components/markdown/renderer'
+import type { CodeBlockLabels } from '@/components/markdown/renderer'
 
 describe('renderAnswerMarkdown（answer 通道）', () => {
   it('基础 markdown → 安全 HTML（标题/段落/列表/表格）', () => {
@@ -156,5 +160,146 @@ describe('renderPlainMarkdown（thinking 通道）', () => {
     const { html } = renderPlainMarkdown('<script>alert(1)</script>思考内容')
     expect(html).not.toContain('<script')
     expect(html).toContain('思考内容')
+  })
+})
+
+describe('代码块 chrome 注入（净化后处理——复制/下载操作面，仅 answer 通道消费）', () => {
+  const LABELS = { copy: '复制代码', download: '下载代码' }
+
+  it('块级代码注入 wrapper+头条+两按钮（自产常量标记；pre 包进 .code-block，代码文本逐字保全）', () => {
+    const { html } = renderAnswerMarkdown('```ts\nconst a = 1\n```', { codeBlockLabels: LABELS })
+    const host = document.createElement('div')
+    host.innerHTML = html
+    const wrapper = host.querySelector('.code-block')
+    expect(wrapper).not.toBeNull()
+    expect(wrapper?.querySelector('.code-block-bar')).not.toBeNull()
+    expect(wrapper?.querySelector('pre > code')?.textContent).toBe('const a = 1\n')
+    const btns = Array.from(wrapper?.querySelectorAll('button[data-code-action]') ?? [])
+    expect(btns.map((b) => b.getAttribute('data-code-action'))).toEqual(['copy', 'download'])
+    // 按钮为自产内容：type=button + 内联 svg 图标，按钮内零源代码文本（零源内容插值面）
+    for (const b of btns) {
+      expect(b.getAttribute('type')).toBe('button')
+      expect(b.textContent).toBe('')
+      expect(b.querySelector('svg')).not.toBeNull()
+    }
+    // aria-label/title 来自消费面注入的词条文案（i18n 由 RenderOptions.codeBlockLabels 承载）
+    expect(btns[0]?.getAttribute('aria-label')).toBe('复制代码')
+    expect(btns[0]?.getAttribute('title')).toBe('复制代码')
+    expect(btns[1]?.getAttribute('aria-label')).toBe('下载代码')
+    expect(btns[1]?.getAttribute('title')).toBe('下载代码')
+  })
+
+  it('语言标签：合法围栏语言展示（白名单 [a-zA-Z0-9_+#-]），异常围栏串与无语言一律省略标签', () => {
+    const ok = document.createElement('div')
+    ok.innerHTML = renderAnswerMarkdown('```c++\nint x;\n```', { codeBlockLabels: LABELS }).html
+    expect(ok.querySelector('.code-block-lang')?.textContent).toBe('c++')
+
+    const badTag = document.createElement('div')
+    badTag.innerHTML = renderAnswerMarkdown('```<img>\nx\n```', { codeBlockLabels: LABELS }).html
+    expect(badTag.querySelector('.code-block-lang')).toBeNull()
+
+    const badChars = document.createElement('div')
+    badChars.innerHTML = renderAnswerMarkdown('```ev!l\nx\n```', { codeBlockLabels: LABELS }).html
+    expect(badChars.querySelector('.code-block-lang')).toBeNull()
+
+    const noLang = document.createElement('div')
+    noLang.innerHTML = renderAnswerMarkdown('```\nx\n```', { codeBlockLabels: LABELS }).html
+    expect(noLang.querySelector('.code-block-lang')).toBeNull()
+    // 无语言时按钮仍在（下载名由消费面回落 snippet.txt）
+    expect(noLang.querySelectorAll('button[data-code-action]')).toHaveLength(2)
+  })
+
+  it('sanitizeCodeLang 白名单（直接单测）：有限字符集放行、越界/超长拒收', () => {
+    expect(sanitizeCodeLang('ts')).toBe('ts')
+    expect(sanitizeCodeLang('c++')).toBe('c++')
+    expect(sanitizeCodeLang('c#')).toBe('c#')
+    expect(sanitizeCodeLang('objective-c')).toBe('objective-c')
+    expect(sanitizeCodeLang('<img>')).toBeNull()
+    expect(sanitizeCodeLang('ev!l')).toBeNull()
+    expect(sanitizeCodeLang('java script')).toBeNull()
+    expect(sanitizeCodeLang('')).toBeNull()
+    expect(sanitizeCodeLang('a'.repeat(33))).toBeNull()
+  })
+
+  it('codeLangOf：从 code 元素 language-* 类提取（白名单后返回）；无类返回 null', () => {
+    const el = document.createElement('code')
+    el.className = 'language-ts hljs'
+    expect(codeLangOf(el)).toBe('ts')
+    el.className = 'language-&lt;img&gt;'
+    expect(codeLangOf(el)).toBeNull()
+    el.className = 'hljs'
+    expect(codeLangOf(el)).toBeNull()
+  })
+
+  it('词条含引号/尖括号时属性仍安全（setAttribute→innerHTML 序列化转义链：零属性逃逸零新节点）', () => {
+    // 消费面 i18n 词条正常不携带此类字符；本用例以敌意词条锁死序列化安全链——
+    // 词条走 setAttribute（值域任意安全），序列化时引号/尖括号必转义，不产生属性逃逸或注入节点
+    const hostile: CodeBlockLabels = {
+      copy: '_he said_" <img src=x onerror=alert(1)>',
+      download: '下载</button><script>alert(1)</script>',
+    }
+    const { html } = renderAnswerMarkdown('```ts\nconst a = 1\n```', { codeBlockLabels: hostile })
+    // 序列化产物中敌意载荷必为转义文本，不出现可解析的新标签
+    expect(html).not.toContain('<img')
+    expect(html).not.toContain('<script')
+    const host = document.createElement('div')
+    host.innerHTML = html
+    const btns = Array.from(host.querySelectorAll('button[data-code-action]'))
+    expect(btns).toHaveLength(2) // 无注入产生的额外节点
+    expect(btns.map((b) => b.getAttribute('data-code-action'))).toEqual(['copy', 'download'])
+    // aria-label 逐字保真（引号/尖括号经序列化转义后 getAttribute 往返还原原文）
+    expect(btns[0]?.getAttribute('aria-label')).toBe(hostile.copy)
+    expect(btns[1]?.getAttribute('aria-label')).toBe(hostile.download)
+  })
+
+  it('extForLang 映射（下载命名）：命中/别名归一；映射表外白名单语言回落语言串本身（小写归一）；越界/空仍 null', () => {
+    expect(extForLang('py')).toBe('py')
+    expect(extForLang('python')).toBe('py')
+    expect(extForLang('bash')).toBe('sh')
+    expect(extForLang('ts')).toBe('ts')
+    expect(extForLang('c++')).toBe('cpp')
+    expect(extForLang('rust')).toBe('rs')
+    // 映射表外（P2 清偿 #2）：白名单通过的语言串本身作扩展名——[a-zA-Z0-9_+#-] 不含 . 与 /，
+    // 无路径风险；小写归一（fence 语言大小写混排归一为小写扩展名）
+    expect(extForLang('zig')).toBe('zig')
+    expect(extForLang('scala')).toBe('scala')
+    expect(extForLang('vue')).toBe('vue')
+    expect(extForLang('dart')).toBe('dart')
+    expect(extForLang('lua')).toBe('lua')
+    expect(extForLang('r')).toBe('r')
+    expect(extForLang('matlab')).toBe('matlab')
+    expect(extForLang('Zig')).toBe('zig')
+    expect(extForLang(' Zig ')).toBe('zig')
+    // 白名单越界/空：仍 null（消费面回落 snippet.txt）
+    expect(extForLang('ev!l')).toBeNull()
+    expect(extForLang('')).toBeNull()
+  })
+
+  it('行内 code 不受影响（零 chrome 注入）', () => {
+    const { html } = renderAnswerMarkdown('行内 `const a = 1` 代码。', { codeBlockLabels: LABELS })
+    expect(html).not.toContain('code-block')
+    expect(html).toContain('<code>')
+  })
+
+  it('无代码块时零改动（有无 codeBlockLabels 渲染逐字节一致）', () => {
+    const src = '# 标题\n\n段落 [1]。'
+    const withLabels = renderAnswerMarkdown(src, { headingPrefix: 't1', codeBlockLabels: LABELS })
+    const without = renderAnswerMarkdown(src, { headingPrefix: 't1' })
+    expect(withLabels.html).toBe(without.html)
+    expect(withLabels.headings).toEqual(without.headings)
+  })
+
+  it('两通道分立：answer 通道有钮 / thinking 通道不动（renderPlainMarkdown 零 chrome）', () => {
+    const src = '```ts\nconst a = 1\n```'
+    expect(renderAnswerMarkdown(src, { codeBlockLabels: LABELS }).html).toContain(
+      'data-code-action="copy"',
+    )
+    const plain = renderPlainMarkdown(src)
+    expect(plain.html).not.toContain('data-code-action')
+    expect(plain.html).not.toContain('code-block')
+    // 高亮 span 会打断连续文本——代码内容保全以 textContent 断言
+    const host = document.createElement('div')
+    host.innerHTML = plain.html
+    expect(host.querySelector('code')?.textContent).toBe('const a = 1\n')
   })
 })

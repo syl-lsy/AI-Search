@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import shutil
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol
 
-from app.core.config import minio_settings
+from app.core.config import minio_settings, sandbox_settings
 from app.core.logger import BusinessLog
 
 
@@ -36,6 +38,13 @@ class ThreadObjectPurger(Protocol):
         """M4 批次 3（REQ-025 用户裁决④）：逐轮删除附图前缀对象
         `turns/{user_id}/{turn_id}/`（bucket_snapshot 桶）——删线程级联清附图；
         实现方自兜异常（失败不向上抛，仅日志）。"""
+        ...
+
+    async def purge_sandbox_artifacts(self, *, thread_id: str) -> None:
+        """M7 批次 2（REQ-075/OQ-71）：删除线程沙箱产物目录
+        `{SANDBOX_ARTIFACTS_DIR}/threads/{thread_id}/`（本机文件系统，非 MinIO）——
+        删线程级联清物理文件（DB 行由 artifacts FK CASCADE 回收）；实现方自兜异常
+        （失败不向上抛，仅日志）。"""
         ...
 
 
@@ -55,10 +64,11 @@ def _default_client_factory() -> Any:
 
 
 class MinioThreadObjectPurger:
-    """MinIO 前缀删除实现：`snapshots/{user_id}/{thread_id}/` 下全部对象。
+    """线程关联对象清理缺省实现：MinIO 前缀删除（快照/附图）+ 沙箱产物目录删除（M7）。
 
     对象键契约见 data-model.md §1.6（`object_key` 列格式）——前缀以 user_id/thread_id
-    双段收敛，避免跨用户误删（REQ-011 前缀口径）。
+    双段收敛，避免跨用户误删（REQ-011 前缀口径）；M7 起另承担本机沙箱产物目录清理
+    （非 MinIO，见 purge_sandbox_artifacts）。
     """
 
     def __init__(self, *, client_factory: Callable[[], Any] | None = None) -> None:
@@ -125,6 +135,33 @@ class MinioThreadObjectPurger:
                 action="线程对象清理",
                 entity="thread",
                 entity_id=turn_ids[0] if turn_ids else "-",
+            ).warning()
+
+    async def purge_sandbox_artifacts(self, *, thread_id: str) -> None:
+        """沙箱产物目录整删（M7 批次 2，REQ-075/OQ-71；本机 FS 非 MinIO，经
+        asyncio.to_thread 下放不阻塞事件循环）：删除
+        `{sandbox_settings.artifacts_dir}/threads/{thread_id}/`。
+
+        best-effort 同口径（OQ-71：清理失败不阻断删除、不回滚、不置错误，仅落
+        WARN）；目录不存在=静默 no-op（无产物线程零副作用、不凭空建目录）；
+        thread_id 携带路径分隔符/`..` 段或 resolve 后越出锚定目录 → WARN 拒删
+        （DB 污染防御，artifact_service 路径锚定同款纪律）。"""
+        try:
+            base = Path(sandbox_settings.artifacts_dir)
+            if not thread_id or Path(thread_id).name != thread_id:
+                raise ValueError(f"thread_id 含路径分隔符或为空：{thread_id!r}")
+            target = (base / "threads" / thread_id).resolve()
+            if not target.is_relative_to(base.resolve()):
+                raise ValueError(f"沙箱产物目录越出锚定目录：{target}")
+            if not target.is_dir():
+                return  # 无产物线程（目录不存在）——静默 no-op
+            await asyncio.to_thread(shutil.rmtree, target)
+        except Exception as exc:  # noqa: BLE001 —— best-effort：任何失败只 WARN 不阻断
+            BusinessLog(
+                message=f"沙箱产物目录清理失败（best-effort，孤儿文件挂二期治理）：{exc}",
+                action="线程对象清理",
+                entity="thread",
+                entity_id=thread_id,
             ).warning()
 
     @staticmethod

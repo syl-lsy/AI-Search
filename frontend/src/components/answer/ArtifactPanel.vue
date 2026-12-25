@@ -31,8 +31,19 @@ import type { ArtifactListItem } from '@/types/api'
 
 const store = useArtifactStore()
 
-/** 非空壳门控（A11 第二条 GWT：has_artifacts=false 或 items 空 → 整块不渲染） */
-const visible = computed(() => store.hasArtifacts && store.items.length > 0)
+/**
+ * M7 过滤（frontend-api.md §5 ArtifactPanel 行 v1.56 / OQ-64 并存）：线程级面板只渲染
+ * `artifact_type ∈ {report, code_output}`——file_gen 条目过滤不渲染（生成文件由轮级
+ * GeneratedFileZone 承载，§5 同行）；§5.2 响应形状不变（store 收入面不过滤，过滤在投影面）。
+ */
+const PANEL_ARTIFACT_TYPES: readonly ArtifactListItem['artifact_type'][] = ['report', 'code_output']
+
+const panelItems = computed(() =>
+  store.items.filter((item) => PANEL_ARTIFACT_TYPES.some((t) => t === item.artifact_type)),
+)
+
+/** 非空壳门控（A11 第二条 GWT：has_artifacts=false 或过滤后条目空 → 整块不渲染） */
+const visible = computed(() => store.hasArtifacts && panelItems.value.length > 0)
 
 /** 行投影：download_path 形态守卫前置——非法形态行降级纯文本（锚点不渲染） */
 interface ArtifactRow {
@@ -40,7 +51,7 @@ interface ArtifactRow {
   downloadHref: string | null
 }
 const rows = computed<ArtifactRow[]>(() =>
-  store.items.map((item) => ({
+  panelItems.value.map((item) => ({
     item,
     downloadHref: isArtifactDownloadPath(item.download_path) ? item.download_path : null,
   })),
@@ -73,7 +84,7 @@ function toggleOpen(): void {
       <UiIcon name="i-chev-d" size="sm" class="chev" :class="{ flip: open }" />
       <UiIcon name="i-file" size="sm" />
       {{ $t('answer.artifactTitle') }}
-      <span class="ap-count">· {{ store.items.length }}</span>
+      <span class="ap-count">· {{ panelItems.length }}</span>
     </button>
     <div v-show="open" :id="bodyId" class="ap-body" role="list" data-testid="artifact-panel-body">
       <div

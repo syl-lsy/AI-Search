@@ -11,7 +11,12 @@ from app.core.logger.business_log import BusinessLog, service_logger
 from app.core.logger.config_log import ConfigLog
 from app.core.logger.cron_log import CronLog
 from app.core.logger.db_log import DBLog
-from app.core.logger.log_record import LogRecord, request_id_var, setup_logging
+from app.core.logger.log_record import (
+    LogRecord,
+    request_id_var,
+    sanitize_log_text,
+    setup_logging,
+)
 from app.core.logger.request_log import RequestLog
 
 __all__ = [
@@ -23,6 +28,7 @@ __all__ = [
     "LogRecord",
     "RequestLog",
     "request_id_var",
+    "sanitize_log_text",
     "service_logger",
     "setup_logging",
 ]

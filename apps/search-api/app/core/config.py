@@ -109,6 +109,9 @@ class CommonSettings(BaseSettingsWithEnv):
     ]  # 生产环境收敛为显式白名单（不接受 * 通配——每项都过 scheme 校验）
     default_user_id: str = "00000000-0000-4000-8000-000000000001"  # MVP 固定默认用户（启动幂等 seed）
     default_user_name: str = "Local"
+    # 实时时间锚时区（REQ-078；app/agent/context/time_anchor.py 消费）——IANA 时区名，
+    # 非法值回落 Asia/Shanghai 并告警（解析失败不阻断启动；改值需重启=部署绑定归 .env）
+    timezone: str = "Asia/Shanghai"
 
     @field_validator("cors_origins", mode="before")
     @classmethod

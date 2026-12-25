@@ -71,11 +71,13 @@ from app.agent.observability import (
     sources_compact,
 )
 from app.agent.prompts import render_prompt, resolve_prompt
+from app.agent.context.time_anchor import render_time_block
 from app.agent.tools.registry import SearchChainUnavailable
 from app.agent.memory.short_memory import (
     recall_block_from_messages,
     window_turns_from_spec,
 )
+from app.core.logger import AgentLog
 
 __all__ = ["SynthesisError", "SynthesisFallback", "build_chat_model", "synthesis"]
 
@@ -259,6 +261,21 @@ def _resolve_strategy(state: Mapping[str, Any]) -> str:
     其余（旧提示词/未声明）一律 web。"""
     strategy = state.get("search_strategy")
     return strategy if strategy in _SEARCH_STRATEGIES else "web"
+
+
+def resolve_memory_block(state: Mapping[str, Any]) -> str:
+    """synthesis 入口 `{{memory_block}}` 解析（memory-api.md §2 v1.13 / ARCH v1.118）。
+
+    盘点全量注入换入期判据（单点）：`search_strategy == "recall"` ∧
+    `memory_inventory_block` 非空 → 取盘点块，否则取常规 `memory_block`。
+    纯函数零 IO——首轮 / HITL 两阶段 resume / regenerate 微图均经 synthesis，
+    同一判据自然覆盖（零新节点零拓扑改动）。
+    """
+    if _resolve_strategy(state) == "recall":
+        inventory_block = state.get("memory_inventory_block")
+        if isinstance(inventory_block, str) and inventory_block:
+            return inventory_block
+    return str(state.get("memory_block") or "")
 
 
 def _apply_answerable_variant(
@@ -619,6 +636,16 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
     history_block = "\n\n".join(
         block for block in (recall_block, parent_block) if block
     )
+    memory_block_text = resolve_memory_block(state)
+    if state.get("memory_inventory_block"):
+        # 留痕纪律：只记布尔（零 query 回显）
+        AgentLog(
+            message=(
+                "盘点 block 换入判定：used="
+                f"{memory_block_text == state.get('memory_inventory_block')}"
+            ),
+            graph="synthesis",
+        ).info()
     prompt_text = render_prompt(
         template,
         {
@@ -628,10 +655,13 @@ async def synthesis(state: Any, config: RunnableConfig | None = None) -> dict[st
             "history_block": history_block,
             # M5 批次 2b（memory-api.md §2 prompt 通道）：state.memory_block=成品块
             # （<memory_context> 半信任包裹由 pack_injection 承载；空=渲染空串，现状
-            # 逐字节 G3）
-            "memory_block": str(state.get("memory_block") or ""),
+            # 逐字节 G3）；v1.13 盘点轮经 resolve_memory_block 换入盘点块
+            "memory_block": memory_block_text,
             "sources_block": _sources_block(evidence_slices),
             "query": query,
+            # REQ-078 L1：实时时间锚成品块——恒传键纯拼接（旧 Nacos 模板无占位符
+            # 时被渲染器忽略=G3 零行为）
+            "time_block": render_time_block(),
         },
     )
     messages = [

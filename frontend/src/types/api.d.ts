@@ -3,6 +3,11 @@
  * 未镜像——M5 开工前同步）字段/枚举的静态镜像（冻结）
  *
  * 镜像基准：
+ *   - api.md v1.65（批次 5 契约钉正批 2026-12-24：文档-实态对齐钉注——§5.3 魔数嗅探字节精度/
+ *     §7.4 done 例 filename 时间戳秒精度/register_error 孤儿回收实态钉注；端点/字段/事件/
+ *     错误码/DDL 零变更——本文件零类型形状变更，仅本登记行 hygiene）
+ *   - api.md v1.64（M7 确认点②钉正：StageExtra.file_gen_intent.kind 三值枚举 → string｜null（OQ-74 类型通用）；其余类型零变更）
+ *   - api.md v1.63（M7 文件生成：SseDoneEvent.artifacts? / TurnDetail.artifacts? / ArtifactBrief / ArtifactListItem.artifact_type +file_gen / StageKey +file_gen / StageExtra.file_gen_intent?）
  *   - docs/contract/api.md v1.30（M3 知识库契约增量 2026-11-22：KbDocStatus 六态扩容
  *     〔旧 parsing/embedding 作废 → normalizing/chunking/indexing〕/Source.kb_chunk_id/
  *     KbChunkDetail 溯源下钻/KbImport* 导入任务面/KbParseMeta/KbDocument 增
@@ -162,7 +167,7 @@ export type ThreadModeSummary = 'fast' | 'deep' | 'mixed'
 export type DegradedReason = 'timeout' | 'budget' | 'source_failure'
 
 /** §2.5/§7.2 stage_key 枚举 */
-export type StageKey = 'rewrite' | 'search' | 'read' | 'reflect' | 'plan' | 'write' | 'code_exec'
+export type StageKey = 'rewrite' | 'search' | 'read' | 'reflect' | 'plan' | 'write' | 'code_exec' | 'file_gen'
 
 /** §2.5 stages[].status / §7.2 stage 事件 status */
 export type StageStatus = 'running' | 'done' | 'failed'
@@ -200,6 +205,9 @@ export interface StageExtra {
   kb_funnel?: Record<string, unknown>
   /** api.md §7.2/§2.5 v1.37 B22 HITL 门留痕（REQ-069）：仅门轮（含 shadow）携带 {gate: triggered|shadow, verdict: has_hit|no_hit, subqueries: [{query_index, top_k_count, top1_score?}], gate_ms?}——载体按模式（api.md §7.2 v1.39 载体钉正）：fast=stage(rewrite,done)、deep=stage(plan,done)（类型形状零变更）（评测/审计判读键——弹窗率分子=has_hit、误弹窗率=has_hit∧web_only；非门轮零键不置 null，前端零渲染义务；宽松 Record<string, unknown> 同 kb_funnel 先例）。v1.46 gate 值域 +override（HITL 手动重选轮：{gate:'override', scope, origin:'manual_reselect', reselect_of?}——不带 verdict/subqueries/gate_ms 不伪造门数据；评测分母不含 override 轮；宽松 Record 零类型形状变更，同 strategy 宽松先例）（v1.46 修复批注释前缀对齐） */
   hitl?: Record<string, unknown>
+  /** api.md §7.2/§2.5 v1.63（M7 文件生成，REQ-076 shadow 留痕）：仅 stage(rewrite,done)〔fast〕/stage(plan,done)〔deep〕携带 { needs: boolean; kind: string | null; mode?: 'shadow' | 'enforce' }（v1.64：kind 开放字符串，见下行注；mode 键可省——终审 #12 落痕保真：灰度关闭〔fast_enabled/deep_enabled=false 或 file_gen 节缺失〕=路由不可达时省 mode 键，shadow=true→'shadow'、灰度全开→'enforce'）；前端零渲染义务（GeneratedFileZone 互斥判定的双保险读点） */
+  /** v1.64（OQ-74）：kind=用户请求的目标类型提示（开放字符串，≤32，非枚举）；null=needs 但未给出类型。不代表已过白名单——真实校验在服务端收集层。前端勿对 kind 做 switch 穷举 */
+  file_gen_intent?: { needs: boolean; kind: string | null; mode?: 'shadow' | 'enforce' }
 }
 
 /** §2.5 usage（turns.usage jsonb：与 LiteLLM 用量列风格一致） */
@@ -525,6 +533,8 @@ export interface TurnDetail {
   awaiting_ms?: number
   /** M4 批次 2 s0（D4）非终态诊断聚合——completed/degraded/failed 都可有；无诊断键整体省略不置 null；与 error（终态失败载荷，仅 failed 轮）互不派生；前端本批零消费义务（frontend-api.md 零渲染判定） */
   errors?: TurnDiagnosticItem[]
+  /** api.md §2.5 v1.63（M7，REQ-075）：轮级生成文件清单——仅文件生成轮成功时有；非文件轮/shadow 轮/失败轮键缺席（不置 null、不置空数组）；自 turn_events done 帧重建（回看恢复） */
+  artifacts?: ArtifactBrief[]
 }
 
 /* -------------------------------------------------------------
@@ -655,7 +665,7 @@ export interface Artifact {
  */
 export interface ArtifactListItem {
   artifact_id: Uuid
-  artifact_type: 'report' | 'code_output'
+  artifact_type: 'report' | 'code_output' | 'file_gen'
   filename: string
   size_bytes: number
   content_type: string
@@ -669,6 +679,15 @@ export interface ArtifactListItem {
 export interface ArtifactListData {
   total: number
   items: ArtifactListItem[]
+}
+
+/** §7.2/§2.5 v1.63（M7，REQ-075）轮级生成文件条目——仅 artifact_type=file_gen；键集冻结五键，与 §5.2 列表条目不同构（无 created_at/download_path，下载经 §5.2 或同轮列表） */
+export interface ArtifactBrief {
+  artifact_id: Uuid
+  artifact_type: 'file_gen'
+  filename: string
+  content_type: string
+  size_bytes: number
 }
 
 /* =============================================================
@@ -1205,6 +1224,8 @@ export interface SseDoneEvent extends SseBase {
   memory_pii_rejected?: boolean
   /** v1.48（M4 批次 2 D4，api.md §7.2）轮内非终态诊断聚合的 SSE 载体——形状与 §2.5 errors 同源 TurnDiagnosticItem[]（聚合计数 ≤50）；无诊断零键（不置 null，沿 v1.32 memory_pii_rejected 先例）；落 turn_events 可重放（§2.5 errors 自本载体重建）；前端零渲染义务（沿 TurnDetail.errors 同款判定） */
   diagnostics?: TurnDiagnosticItem[]
+  /** v1.63（M7，REQ-075）仅文件生成轮成功时出现；失败轮/shadow 轮/非文件轮键缺席（不置 null、不置空数组）；落 turn_events 可重放 */
+  artifacts?: ArtifactBrief[]
 }
 
 /** §7.2 followups 事件（v1.7 实验默认关闭；必然晚于 done、至多一次、仅 fast+completed+answer 非空） */

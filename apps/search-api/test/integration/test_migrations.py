@@ -2,7 +2,8 @@
 → 0010_m2_turn_feedback → 0011_m2_thread_mgmt → 0012_m2_deep → 0013_m3_kb
 → 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
 → 0017_m4_eval → 0018_m4_turn_images → 0019_m5_memory → 0020_kb_rerank_score
-→ 0021_kb_literal_trgm）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0021_kb_literal_trgm → 0022_m6_memory_p1 → 0023_kb_images → 0024_memory_job_fk_cascade
+→ 0025_m7_filegen）真库验证（requires_db；跑在 .env.test 测试库）。
 
 链路：upgrade head → 断言核心表 + alembic_version=head(0021) + vector/pg_trgm 扩展；
 downgrade base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
@@ -100,8 +101,11 @@ CORE_TABLES = (
 #: 0021 非契约面〔索引不进 data-model〕，批 1.5 ARCH §10 R49 治本迁移实测实建；
 #: 0022=m6_memory_p1 实建〔M6 线并行落盘〕；0023=契约逻辑名 0022_kb_images 的实建
 #: 〔KB 图片管线批 2，data-model v1.35 钉正〕；0024=memory_extraction_jobs.thread_id
-#: FK 补 ON DELETE CASCADE〔删线程 500 缺陷修复，memory-data-model v1.9 钉正〕）
-CHAIN_HEAD = "0024"
+#: FK 补 ON DELETE CASCADE〔删线程 500 缺陷修复，memory-data-model v1.9 钉正〕；
+#: 0025=artifacts.content_type varchar(64)→varchar(120)〔M7 file_gen OQ-70〕+
+#: artifacts.turn_id FK NO ACTION→CASCADE〔删线程先删 turns 撞 FK 预存缺陷治本，
+#: plan-m7-filegen-20261223.md 批次 2 单元①〕）
+CHAIN_HEAD = "0025"
 
 
 def _connect(info):
@@ -522,7 +526,9 @@ def test_0012_snapshots_artifacts_upgrade_downgrade_upgrade(
         assert "(thread_id)" in idx_thread
         assert _fk_delete_types(cursor, "snapshots") == [("turns", "c")]
 
-        # artifacts（§1.9 契约 SQL 原文逐列）
+        # artifacts（§1.9 契约 SQL 原文逐列；head 态含 0025 增量——content_type 120
+        # 〔OQ-70 M7 file_gen〕与 turn_id FK CASCADE〔删线程缺陷治本〕，0012 原态
+        # 64/NO ACTION 由 test_0025 段 2 的 downgrade 断言锁底）
         assert _table_columns(cursor, "artifacts") == [
             ("id", "uuid", None, "NO", None),
             ("user_id", "uuid", None, "NO", None),
@@ -532,15 +538,16 @@ def test_0012_snapshots_artifacts_upgrade_downgrade_upgrade(
             ("filename", "character varying", 256, "NO", None),
             ("rel_path", "text", None, "NO", None),
             ("size_bytes", "bigint", None, "NO", None),
-            ("content_type", "character varying", 64, "NO", None),
+            ("content_type", "character varying", 120, "NO", None),
             ("created_at", "timestamp with time zone", None, "NO", "now()"),
         ]
         idx_art = _indexdef(cursor, "idx_artifacts_thread")
         assert "(thread_id, created_at DESC)" in idx_art
-        # thread_id CASCADE（线程删除链 REQ-024）；turn_id 无动作（NO ACTION）
+        # thread_id CASCADE（线程删除链 REQ-024）；turn_id CASCADE（0025 起，
+        # 0012 原态 NO ACTION 由 test_0025 段 2 断言锁底）
         assert _fk_delete_types(cursor, "artifacts") == [
             ("threads", "c"),
-            ("turns", "a"),
+            ("turns", "c"),
         ]
 
         # sources.snapshot_id（§1.5 M2 增列）：uuid 可空、无默认、FK 无动作
@@ -1453,4 +1460,70 @@ def test_0024_memory_job_fk_cascade_upgrade_downgrade_upgrade(
     alembic(["upgrade", "head"])
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _memory_job_thread_fk_delete_type(cursor) == "c"
+    alembic(["check"])
+
+
+# ---- 0025（M7 filegen，0025_m7_filegen——data-model §1.9 v1.42 迁移判定 +
+#      plan-m7-filegen-20261223.md 批次 2 单元①）----
+
+
+def _artifacts_content_type_len(cursor) -> int | None:
+    """artifacts.content_type 列宽事实（character_maximum_length）。"""
+    cursor.execute(
+        "SELECT character_maximum_length FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = 'artifacts' "
+        "AND column_name = 'content_type'"
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def _artifacts_turn_fk_delete_type(cursor) -> str:
+    """artifacts.turn_id → turns FK 的 confdeltype（'a'=NO ACTION / 'c'=CASCADE）。
+
+    artifacts 指向 turns 的 FK 恰一个，断言唯一性防同列多约束把结果掩盖成首行巧合。
+    """
+    cursor.execute(
+        "SELECT confdeltype FROM pg_constraint "
+        "WHERE conrelid = 'artifacts'::regclass AND contype = 'f' "
+        "AND confrelid = 'turns'::regclass"
+    )
+    rows = cursor.fetchall()
+    assert len(rows) == 1, f"artifacts→turns FK 应恰一个，得到 {len(rows)}"
+    return rows[0][0]
+
+
+def test_0025_artifacts_filegen_upgrade_downgrade_upgrade(
+    alembic, test_db, db_truncate
+) -> None:
+    """0025 三段真库验证：单列宽化 + turn_id FK 级联化 → 双向可逆 → 可重复 + 零漂移。
+
+    段 1：upgrade head（0024→0025）content_type varchar(64)→varchar(120)（OQ-70——
+    xlsx/docx 标准 MIME 名 71 字符超 64，三类一律登记标准类型名不用短别名）+
+    artifacts.turn_id FK NO ACTION→ON DELETE CASCADE（治 delete_thread 先删 turns
+    撞 artifacts_turn_id_fkey 的预存缺陷——线程带产物行删除 500）；段 2：downgrade
+    0025→0024 双向可逆（64 + NO ACTION 还原 0012 原态）；段 3：再 upgrade head
+    可重复 + `alembic check` 零漂移（Artifact ORM String(120)/ondelete=CASCADE 同型
+    ——app/db/models/artifact.py）。
+    """
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [(CHAIN_HEAD,)]
+        assert _artifacts_content_type_len(cursor) == 120
+        assert _artifacts_turn_fk_delete_type(cursor) == "c"
+
+    # ── 段 2：downgrade 0025→0024 还原（64 + NO ACTION，0012 原态）──
+    alembic(["downgrade", "0024"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0024",)]
+        assert _artifacts_content_type_len(cursor) == 64
+        assert _artifacts_turn_fk_delete_type(cursor) == "a"
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert _artifacts_content_type_len(cursor) == 120
+        assert _artifacts_turn_fk_delete_type(cursor) == "c"
     alembic(["check"])

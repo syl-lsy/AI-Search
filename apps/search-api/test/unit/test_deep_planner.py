@@ -216,6 +216,130 @@ async def test_planner_stage_events_done_only_with_subtopics_count(
     assert emitted[-1][2] == {"extra": {"subtopics": 2}}
 
 
+# ==== M7 批次 3（REQ-076）deep 侧意图落痕——stage(plan,done).extra.file_gen_intent ====
+#
+# 契约口径（api.md §2.5 v1.64「仅 stage(rewrite,done)〔fast〕/stage(plan,done)〔deep〕
+# 携带」+ REQ-076「可筛出（含 shadow 轮）」）：needs=true 才携带（needs=false 零键
+# =G3 逐字节，:294 同款惯例）；kind 归一后空→落痕 kind=None（needs=true 但模型未给
+# 类型，api.md §2.5「可为 null」）；mode 三形态落痕保真（终审 #12，与
+# route_after_finalize 的 spec 灰度闸门同源）：deep_enabled 非 true/节缺失 →
+# mode 键省略（路由不可达——误报 enforce 会误导评测/审计计「可执行沙箱轮」）｜
+# shadow=true → "shadow"（落痕标定期）｜deep_enabled=true ∧ shadow 非 true →
+# "enforce"（路由实际可达；fast_rewrite._file_gen_intent_mode 对称同构——.env
+# SANDBOX_ENABLED 总闸面不进 mode 镜像，mode 只镜像 spec 灰度键，spec 快照可审计
+# 确定性优先）；★本键纯观测留痕，路由不读它——路由生效值 = state.needs_file_gen
+# ∧ SANDBOX_ENABLED ∧ deep_enabled ∧ shadow 非 True（shadow 态零沙箱零
+# stage(file_gen,*) 帧，「shadow 落痕零沙箱」）。
+
+
+def _file_gen_fixture(**overrides: Any) -> dict[str, Any]:
+    return {
+        **_OK_OUTPUT,
+        "needs_file_gen": True,
+        "file_kind": "PDF",  # 大写形态——真路径归一（strip→lower→≤32）
+        **overrides,
+    }
+
+
+async def test_planner_emits_file_gen_intent_shadow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shadow 态（spec.file_gen.shadow=true）意图落痕：done extra 携带
+    file_gen_intent={needs:true, kind 归一, mode:"shadow"}，state 两键照常产出
+    （needs=false 零键不动其余面——subtopics 计数同帧并存）。"""
+    spec = {**_SPEC, "file_gen": {"deep_enabled": True, "shadow": True}}
+    chain = _FakeChain([_file_gen_fixture()])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await planner({**_STATE, "spec": spec}, _config())
+
+    assert update["needs_file_gen"] is True
+    assert update["file_kind"] == "pdf"  # 小写归一软校验
+    assert emitted[-1][2]["extra"] == {
+        "subtopics": 2,
+        "file_gen_intent": {"needs": True, "kind": "pdf", "mode": "shadow"},
+    }
+
+
+async def test_planner_file_gen_intent_mode_enforce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shadow=false → mode="enforce"（与 route_after_finalize shadow 闸门同谓词——
+    section.get("shadow") is True 才判 shadow；validator FileGenSpec 缺省
+    shadow=True 保证生产 spec 恒有显式布尔键，本分支为旧 spec 防御形态）。"""
+    spec = {**_SPEC, "file_gen": {"deep_enabled": True, "shadow": False}}
+    chain = _FakeChain([_file_gen_fixture()])
+    _, emitted = _install(monkeypatch, chain)
+
+    await planner({**_STATE, "spec": spec}, _config())
+
+    assert emitted[-1][2]["extra"]["file_gen_intent"]["mode"] == "enforce"
+
+
+async def test_planner_file_gen_intent_mode_omitted_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由不可达形态（终审 #12 落痕保真，fast 同构）：deep_enabled=false →
+    mode 键省略（api.md §2.5 file_gen_intent object 可选、mode 键可省——灰度
+    关闭时路由实际被关，mode="enforce" 会让评测/审计误计「可执行沙箱轮」；
+    落痕对象本体保留——needs/kind 判定数据仍供评测面消费）。"""
+    spec = {**_SPEC, "file_gen": {"deep_enabled": False, "shadow": False}}
+    chain = _FakeChain([_file_gen_fixture()])
+    _, emitted = _install(monkeypatch, chain)
+
+    await planner({**_STATE, "spec": spec}, _config())
+
+    intent = emitted[-1][2]["extra"]["file_gen_intent"]
+    assert set(intent) == {"needs", "kind"}
+    assert intent["needs"] is True
+
+
+async def test_planner_file_gen_intent_mode_omitted_when_section_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """路由不可达形态（终审 #12，fast 同构）：file_gen 节缺失 → mode 键省略
+    （节缺失=功能关闭面，路由不可达——修前误报 mode="enforce"）。"""
+    chain = _FakeChain([_file_gen_fixture()])
+    _, emitted = _install(monkeypatch, chain)
+
+    await planner({**_STATE}, _config())
+
+    intent = emitted[-1][2]["extra"]["file_gen_intent"]
+    assert set(intent) == {"needs", "kind"}
+    assert intent["needs"] is True
+
+
+async def test_planner_file_gen_intent_kind_absent_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """needs=true 但模型未给类型（判断不了）→ state 零 file_kind 键、落痕 kind=None
+    （api.md §2.5「可为 null〔needs=true 但模型未给出类型〕」）。"""
+    spec = {**_SPEC, "file_gen": {"shadow": True}}
+    chain = _FakeChain([_file_gen_fixture(file_kind=None)])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await planner({**_STATE, "spec": spec}, _config())
+
+    assert "file_kind" not in update
+    assert emitted[-1][2]["extra"]["file_gen_intent"]["kind"] is None
+
+
+async def test_planner_file_gen_negative_zero_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """needs=false（咨询类轮——绝大多数轮次）零键 G3：update 零 needs_file_gen/
+    file_kind 键、done extra 零 file_gen_intent 键（既有 extra 仅契约钉键 subtopics
+    形态逐字节——:216/:235/:367/:427 既有锁不动）。"""
+    chain = _FakeChain([{**_OK_OUTPUT, "needs_file_gen": False, "file_kind": None}])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await planner({**_STATE}, _config())
+
+    assert "needs_file_gen" not in update
+    assert "file_kind" not in update
+    assert emitted[-1][2] == {"extra": {"subtopics": 2}}
+
+
 async def test_planner_memory_directive_to_state_not_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -549,7 +673,9 @@ def test_planner_output_has_no_fast_only_fields() -> None:
     answerable_from_knowledge / search_strategy 字段（B13 增 `safety` 三值字段，
     缺省 none——与 fast 零波及口径不冲突：safety 为输入安全初判，双节点对称产出；
     M4 批次 1 段 2 增 `needs_code_exec` 第七字段缺省 false——nacos §1 v1.51，deep
-    专属信号非 fast 语义，零波及口径不冲突）。"""
+    专属信号非 fast 语义，零波及口径不冲突；M7 批次 2 增 `needs_file_gen`/
+    `file_kind` 第八/九字段缺省 False/None——nacos §1 v1.71/OQ-55 并列信号不扩
+    needs_code_exec，deep 专属信号零波及口径不冲突）。"""
     fields = set(deep_planner.PlannerOutput.model_fields)
     assert "answerable_from_knowledge" not in fields
     assert "search_strategy" not in fields
@@ -561,6 +687,8 @@ def test_planner_output_has_no_fast_only_fields() -> None:
         "time_range",
         "memory_directive",
         "needs_code_exec",
+        "needs_file_gen",
+        "file_kind",
     }
 
 

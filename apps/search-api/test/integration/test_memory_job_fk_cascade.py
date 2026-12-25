@@ -36,12 +36,15 @@ pytestmark = pytest.mark.requires_db
 
 class _NoopPurger:
     """对象清理假体（同 test_thread_service._FakePurger 签名）：本用例只锁 DB 级联，
-    MinIO 面零物理调用。"""
+    MinIO/沙箱目录面零物理调用。"""
 
     async def purge_thread_objects(self, *, user_id: str, thread_id: str) -> None:
         return None
 
     async def purge_turn_images(self, *, user_id: str, turn_ids: list[str]) -> None:
+        return None
+
+    async def purge_sandbox_artifacts(self, *, thread_id: str) -> None:
         return None
 
 

@@ -1,0 +1,33 @@
+【PDF 技能指引（reportlab，镜像内实测配方——逐条严格执行，不得替换方案）】
+
+一、中文字体（本指引最重要的部分——字体错误会直接产出废件）：
+1. 镜像内唯一可用中文字体文件（绝对路径，禁止改动或另找字体）：
+   /usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf
+   （Noto Sans SC 静态实例：wght=400、TTF/glyf 轮廓、name 表已清洗。）
+2. 用显式路径注册：
+   from reportlab.pdfbase import pdfmetrics
+   from reportlab.pdfbase.ttfonts import TTFont
+   pdfmetrics.registerFont(TTFont("NotoSansSC", "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf"))
+3. 注册之后、创建画布/构建文档之前，覆写画布初始字体：
+   from reportlab import rl_config
+   rl_config.canvas_basefontname = "NotoSansSC"
+   作用：画布初始字体默认是 Helvetica（未嵌入字体），不覆写会让 PDF 资源里残留一个未嵌入的 Helvetica；覆写后产物字体资源唯一且全部嵌入。
+4. 标题、正文、表格单元格、来源行等所有样式一律用注册名 "NotoSansSC"（段落样式的 fontName、表格样式的 FONTNAME 都要设）。reportlab 内置 14 种标准字体（Helvetica、Times-Roman 等）不含任何中文字形，任何一处漏设都会在中文处变成空白方块或报错。
+5. 两个禁止（镜像内实测结论）：
+   - 禁止使用 OTF 字体：reportlab 拒绝 CFF 轮廓，报 TTFError: postscript outlines are not supported；
+   - 禁止使用可变字体（variable TTF）：其默认实例是 Thin 细体，reportlab 不做变轴插值、直接读原生轮廓，会整篇渲染成细体。镜像内只装上述一个静态实例文件，不要尝试加载其他任何字体文件。
+6. 只有 Regular 一个字重可用：不要写 "NotoSansSC-Bold" 等未注册字体名（构建时报错）。层级与强调用字号大小与颜色深浅表达（标题字号大于正文），不依赖粗体。
+
+二、结构与排版：
+- 推荐用 platypus（SimpleDocTemplate + Paragraph + Table）构建，也可直接用 canvas；无论哪种，第 2~3 步（注册字体 + canvas_basefontname）都必须在构建开始前完成。
+- 文档顺序：主标题（大字号）→ 正文各段（每段一个段落对象）→ 表格（如有）→ 文末「来源」小节（小节标题 + 每条来源一行）。
+- 表格：所有单元格一律放字符串（数字也先转 str）；表格样式 FONTNAME 设为 "NotoSansSC"，并给每列设列宽防止溢出页面。
+- Paragraph 内联标记纪律（未闭合/未转义=脚本崩溃）：Paragraph 富文本内联标记（<b>、<i>、<font> 等）必须成对闭合——任一开标记漏掉闭标记，解析在构建时即抛异常、脚本崩溃；动态文本（正文、表格单元格、来源行全部适用）进 Paragraph 前一律转义，代码配方：from xml.sax.saxutils import escape; safe = escape(str(text))——正文含裸 <（如「p<0.05」「<script>」）时无论嵌不嵌标记都会构建期崩溃，转义必须无条件；在此之上不嵌内联标记是推荐项（转义后的纯文本最稳）；表格样式一律用 TableStyle 表达（不用内联标记嵌套），强调用字号与颜色深浅表达。
+- 页数软上限：全文不超过 20 页；内容超长时优先收紧段间距与表格留白，不删减正文事实内容。
+
+三、禁用 emoji：全文（含标题、表格、来源）不得出现任何 emoji 或表情符号——所用字体不含 emoji 字形，会渲染成空白方块；需要图标语义处用文字表达。
+
+四、常见报错对照（出现即按失败退出）：
+- TTFError: Can't open file "..." → 字体路径写错；
+- TTFError: postscript outlines are not supported → 误用了 OTF 字体；
+- Paragraph/XML 解析异常（paraparser 报错、unknown tag、unclosed tag 等）→ 内联标记未闭合或动态文本未转义。

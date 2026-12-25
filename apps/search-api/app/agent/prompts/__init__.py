@@ -70,6 +70,16 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     "memory.extract": "memory/extract.txt",
     "memory.consolidate": "memory/consolidate.txt",
     "memory.profile_update": "memory/profile_update.txt",
+    # M7 批次 2（REQ-075，nacos-config §1 v1.71/72 四键）：对话内文件生成——
+    # script_writer（蒸馏脚本工程师；占位符集 {answer_md, file_kind, guide_block,
+    # out_dir} 恒传——fast_file_gen._generate_script 渲染面）+ guide_{kind} 键族
+    # （键名=file_gen.guide_<allowed_types 元素>，新类型随白名单热更增键，OQ-74；
+    # 纯指引文本零占位符——原样注入 {{guide_block}}；缺某类型键=该类型回落禁用，
+    # 节点入口预检 type_not_allowed）
+    "file_gen.script_writer": "file_gen/script_writer.txt",
+    "file_gen.guide_pdf": "file_gen/guide_pdf.txt",
+    "file_gen.guide_docx": "file_gen/guide_docx.txt",
+    "file_gen.guide_xlsx": "file_gen/guide_xlsx.txt",
 }
 
 _BUILTIN_DIR = Path(__file__).resolve().parent

@@ -33,6 +33,7 @@ import asyncio
 import html
 import math
 import re
+import unicodedata
 import uuid as uuid_module
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -67,9 +68,12 @@ from app.services.base import BaseService
 __all__ = [
     "ExplicitSaveOutcome",
     "InjectionPack",
+    "InventoryPack",
     "MemoryService",
     "compute_score_eff",
     "estimate_tokens",
+    "inventory_gate_hit",
+    "truncate_to_token_budget",
 ]
 
 # ---- namespace 规划（memory-data-model.md §3.1；REQ-011：user 隔离由第二元承载）----
@@ -103,9 +107,18 @@ _DECAY_EXEMPT_ORIGINS: frozenset[str] = frozenset({"explicit", "user_manual", "u
 _INJECT_TOP_K_DEFAULT = 5
 _INJECT_MIN_SCORE_DEFAULT = 0.35
 _MAX_INJECT_TOKENS_DEFAULT = 500
-_PROFILE_MAX_TOKENS_DEFAULT = 300
+#: v1.75 值变更（300 → 800；nacos-config.md §3 v1.75 节注；双消费面=
+#: pack_injection profile 裁剪 + memory_extraction_service 占位符渲染）
+_PROFILE_MAX_TOKENS_DEFAULT = 800
 _DECAY_HALF_LIFE_DAYS_DEFAULT = 30.0
 _DECAY_ENABLED_DEFAULT = True
+
+#: 盘点全量注入缺省（nacos-config.md §3 v1.75 memory.inventory 子节）
+_INVENTORY_ENABLED_DEFAULT = False
+_INVENTORY_MAX_TOKENS_DEFAULT = 2000
+_INVENTORY_KEYWORDS_DEFAULT: tuple[str, ...] = (
+    "记忆", "画像", "我是谁", "我是怎么样", "了解我", "关于我", "你记得",
+)
 
 #: 注入分流（memory-api.md §2 表：source/language/region → rewrite 通道查询改写；
 #: style/interest/fact → prompt 通道注入；other 无显式归属落 prompt——注入优于丢弃，
@@ -253,13 +266,70 @@ def estimate_tokens(text: str) -> int:
     """注入 token 预算估算（确定性启发式：CJK≈1 字符/token、其余≈4 字符/token）。
 
     骨架级判据（MB1）：预算裁剪的正确性依赖量级而非逐 token 精度；精确 tokenizer
-    口径归批次 2b 接线时点定稿（已接线）。纯函数。
+    口径归批次 2b 接线时点定稿（已接线）。**整串估算**（cjk 计数 + 其余 /4 后
+    统一 ceil）——裁断点不得逐字符 `estimate_tokens(ch)` 累加（逐字符 ceil 会把
+    每个 ASCII 字符算成 1 token，ASCII 文本 4 倍高估成伪影；v1.75 修复）。纯函数。
     """
     if not text:
         return 0
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     other = len(text) - cjk
     return math.ceil(cjk + other / 4)
+
+
+def truncate_to_token_budget(text: str, budget: int) -> str:
+    """按整串估算语义把 text 截到 ≤ budget token 的最长前缀（v1.75 估算器伪影修复）。
+
+    整串估算单调非减 → 前缀二分找最大合法 cut（O(log n) 次估算），返回前缀自身
+    整串估算 ≤ budget。budget≤0 或空串返回空串；无需截断时原样返回。纯函数。
+    """
+    if budget <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def inventory_gate_hit(query: str, keywords: tuple[str, ...] | list[str]) -> int | None:
+    """盘点门 1（零 LLM 关键词子串判定）：命中返回关键词下标，未命中返回 None。
+
+    归一化 = NFKC + casefold（query 与关键词各自归一）；字面子串匹配非正则——
+    空关键词（运行态防御）跳过不参与（空串会恒命中）。纯函数。
+    """
+    if not isinstance(query, str) or not query:
+        return None
+    normalized_query = unicodedata.normalize("NFKC", query).casefold()
+    for index, keyword in enumerate(keywords):
+        if not isinstance(keyword, str):
+            continue
+        normalized_keyword = unicodedata.normalize("NFKC", keyword.strip()).casefold()
+        if not normalized_keyword:
+            continue
+        if normalized_keyword in normalized_query:
+            return index
+    return None
+
+
+@dataclass
+class InventoryPack:
+    """盘点全量注入 pack（memory-api.md §2 v1.13 盘点路径；图前候选期产物）。
+
+    与 InjectionPack 常规字段分离——常规 pack / SSE memory 事件 / memory_hits
+    首写逐字节不变（G1/G11）；本对象仅经 state 侧车进图，synthesis 入口按
+    `search_strategy == "recall"` 换入。
+    """
+
+    memory_block: str = ""
+    hits: list[dict[str, Any]] = field(default_factory=list)
+    profile_used: bool = False
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -291,13 +361,19 @@ class ExplicitSaveOutcome:
 @dataclass
 class InjectionPack:
     """pack_injection 结果骨架（MB2 批次 2b 消费——TurnRunner 注入钩子接线后按
-    memory-api.md §2 消费 memory_hints/memory_block，SSE memory 事件归 MB4）。"""
+    memory-api.md §2 消费 memory_hints/memory_block，SSE memory 事件归 MB4）。
+
+    `inventory`（v1.75 盘点全量注入）：门 1 命中且 `memory.inventory.enabled=true`
+    时构造的盘点 pack（图前候选期）；None=无候选/构造失败回落/功能关（常规路径
+    逐字节不变）。
+    """
 
     memory_hints: list[str] = field(default_factory=list)
     memory_block: str = ""
     hits: list[dict[str, Any]] = field(default_factory=list)
     profile_used: bool = False
     truncated: bool = False
+    inventory: InventoryPack | None = None
 
 
 class MemoryService(BaseService):
@@ -1352,6 +1428,26 @@ class MemoryService(BaseService):
         profile_max_tokens = int(
             memory_spec.get("profile_max_tokens", _PROFILE_MAX_TOKENS_DEFAULT)
         )
+        # 盘点全量注入配置（v1.75 盘点路径；节缺失=合法回落关闭=现状逐字节 G3）
+        inventory_node = memory_spec.get("inventory")
+        inventory_enabled = (
+            inventory_node.get("enabled") is True
+            if isinstance(inventory_node, dict)
+            else _INVENTORY_ENABLED_DEFAULT
+        )
+        inventory_max_tokens = (
+            int(inventory_node.get("max_tokens", _INVENTORY_MAX_TOKENS_DEFAULT))
+            if isinstance(inventory_node, dict)
+            else _INVENTORY_MAX_TOKENS_DEFAULT
+        )
+        raw_inventory_keywords = (
+            inventory_node.get("keywords") if isinstance(inventory_node, dict) else None
+        )
+        inventory_keywords: list[str] | tuple[str, ...] = (
+            [str(k) for k in raw_inventory_keywords]
+            if isinstance(raw_inventory_keywords, list)
+            else _INVENTORY_KEYWORDS_DEFAULT
+        )
         decay_node = memory_spec.get("decay")
         decay_enabled = (
             bool(decay_node.get("enabled", _DECAY_ENABLED_DEFAULT))
@@ -1438,9 +1534,10 @@ class MemoryService(BaseService):
             )
 
         # profile 读段（§2 v1.6：profile_enabled=false 跳过——不 aget 不注入；
-        # markdown 空则不发；并入 memory_block 独立小节 ≤300 token）
+        # markdown 空则不发；并入 memory_block 独立小节 ≤ profile_max_tokens）
         profile_section = ""
         profile_used = False
+        profile_truncated = False
         if settings.profile_enabled:
             try:
                 profile = await self._store.aget(
@@ -1455,18 +1552,13 @@ class MemoryService(BaseService):
             if profile is not None:
                 markdown = str(dict(profile.value).get("markdown") or "")
                 if markdown.strip():
-                    tokens = estimate_tokens(markdown)
-                    if tokens > profile_max_tokens:
-                        # 截断到预算（P0 空文档占位；P1 生成面自带截断——此处兜底）
-                        cut = 0
-                        acc = 0
-                        for ch in markdown:
-                            acc += estimate_tokens(ch)
-                            if acc > profile_max_tokens:
-                                break
-                            cut += 1
-                        markdown = markdown[:cut]
+                    # 截断到预算（P0 空文档占位；P1 生成面自带截断——此处兜底）。
+                    # v1.75 估算器伪影修复：整串估算 + 前缀二分（逐字符 ceil 会把
+                    # 每个 ASCII 字符算成 1 token，4 倍高估）
+                    if estimate_tokens(markdown) > profile_max_tokens:
+                        markdown = truncate_to_token_budget(markdown, profile_max_tokens)
                         truncated = True
+                        profile_truncated = True
                     # P1②（同上）：画像段进包裹前同款转义（markdown 含击穿序列同面同判）
                     profile_section = (
                         f"\n\n### 用户画像\n\n{html.escape(markdown, quote=True)}"
@@ -1483,12 +1575,111 @@ class MemoryService(BaseService):
                 f"{_MEMORY_BLOCK_OPEN}\n{body}\n{_MEMORY_BLOCK_CLOSE}"
                 f"{_MEMORY_BLOCK_GUARD}"
             )
+
+        # 盘点全量注入候选期（memory-api.md §2 v1.13；两条门时点不同——门 1 零
+        # LLM 图前判定、门 2=search_strategy=recall 留图内 synthesis 入口换入）。
+        # 常规 pack/事件/首写逐字节不变；盘点 pack 走 sidecar（InjectionPack.inventory）。
+        inventory_pack: InventoryPack | None = None
+        if inventory_enabled:
+            keyword_index = inventory_gate_hit(query, inventory_keywords)
+            if keyword_index is not None:
+                # 留痕纪律：只记命中关键词下标，零 query 回显
+                AgentLog(
+                    message=f"盘点候选命中：keyword_index={keyword_index}",
+                    graph="memory",
+                ).info()
+                try:
+                    # 全量列举：asearch 无 query 形态（AsyncPostgresStore.asearch
+                    # query 可省；list_items 同款先例），忽略 store 序自行按
+                    # score_eff(relevance=1.0) 降序排
+                    inv_store_items = await self._store.asearch(
+                        self._memories_namespace(user_id),
+                        filter={"validity": "current"},
+                        limit=_LIST_FETCH_LIMIT,
+                    )
+                    inv_scored: list[tuple[MemoryItem, float]] = []
+                    for store_item in inv_store_items:
+                        value = MemoryItemValue.model_validate(dict(store_item.value))
+                        score_eff = compute_score_eff(
+                            relevance=1.0,
+                            origin=value.origin,
+                            importance=value.importance,
+                            confidence=value.confidence,
+                            last_accessed_at=value.last_accessed_at,
+                            created_at=store_item.created_at,
+                            decay_enabled=decay_enabled,
+                            half_life_days=half_life_days,
+                        )
+                        inv_scored.append(
+                            (
+                                self._item_from_store(store_item, score_eff=score_eff),
+                                score_eff,
+                            )
+                        )
+                    inv_scored.sort(key=lambda pair: (-pair[1], pair[0].memory_id))
+                    inv_lines: list[str] = []
+                    inv_hits: list[dict[str, Any]] = []
+                    inv_used = 0
+                    inv_truncated = profile_truncated
+                    for item, score_eff in inv_scored:
+                        # 计费口径与渲染行一致（含 "- " 前缀，避免略低估）
+                        full_cost = estimate_tokens(f"- {item.text}")
+                        if inv_used + full_cost <= inventory_max_tokens:
+                            inv_used += full_cost
+                            inv_lines.append(f"- {html.escape(item.text, quote=True)}")
+                        else:
+                            # 单条全文超剩余预算 → 降级 text_head(≤80) 入选并置
+                            # truncated（不整条丢弃；head 仍放不下才跳过——既有
+                            # 「按 score_eff 降序裁剪」语义并存）
+                            inv_truncated = True
+                            head_text = item.text[:_TEXT_HEAD_CHARS]
+                            head_cost = estimate_tokens(f"- {head_text}")
+                            if inv_used + head_cost > inventory_max_tokens:
+                                continue
+                            inv_used += head_cost
+                            inv_lines.append(f"- {html.escape(head_text, quote=True)}")
+                        inv_hits.append(
+                            {
+                                "memory_id": item.memory_id,
+                                "text_head": item.text[:_TEXT_HEAD_CHARS],
+                                "category": item.category,
+                                "channel": "prompt",
+                                "score": score_eff,
+                            }
+                        )
+                    inv_block = ""
+                    if inv_lines or profile_section:
+                        inv_body = ""
+                        if inv_lines:
+                            inv_body += "\n".join(inv_lines)
+                        inv_body += profile_section
+                        inv_block = (
+                            f"{_MEMORY_BLOCK_OPEN}\n{inv_body}\n{_MEMORY_BLOCK_CLOSE}"
+                            f"{_MEMORY_BLOCK_GUARD}"
+                        )
+                    inventory_pack = InventoryPack(
+                        memory_block=inv_block,
+                        hits=inv_hits,
+                        profile_used=profile_used,
+                        truncated=inv_truncated,
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035）
+                    AgentLog(
+                        message=(
+                            "盘点 pack 构造失败——本轮回落常规路径（不产生 SSE error）："
+                            f"{type(exc).__name__}"
+                        ),
+                        graph="memory",
+                    ).warning(exc)
+                    inventory_pack = None
+
         return InjectionPack(
             memory_hints=hints,
             memory_block=memory_block,
             hits=hits,
             profile_used=profile_used,
             truncated=truncated,
+            inventory=inventory_pack,
         )
 
     async def record_usage_writeback(

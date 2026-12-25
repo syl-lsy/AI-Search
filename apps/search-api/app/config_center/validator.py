@@ -1851,26 +1851,238 @@ class PiiGateSpec(BaseModel):
         return value
 
 
+class MemoryInventorySpec(BaseModel):
+    """§3 v1.75 memory.inventory 子节——盘点型全量注入（缺省关=现状逐字节 G3）。
+
+    三键：enabled 严格布尔（vision.enabled 同款）；max_tokens 域 100~4000（越界
+    拒收）；keywords 字面子串表（非正则——无 compile/ReDoS 面）：≤50 条、单条
+    strip 后非空且 ≤32 字符、源串去重；**空数组合法=永不命中**。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    max_tokens: int = Field(default=2000, ge=100, le=4000)
+    keywords: list[str] = Field(
+        default_factory=lambda: ["记忆", "画像", "我是谁", "我是怎么样", "了解我", "关于我", "你记得"],
+    )
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _check_enabled_strict(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @field_validator("keywords")
+    @classmethod
+    def _check_keywords(cls, value: list[str]) -> list[str]:
+        if len(value) > 50:
+            raise ValueError("memory.inventory.keywords 不得超过 50 条")
+        out: list[str] = []
+        for kw in value:
+            s = kw.strip()
+            if not s:
+                raise ValueError("memory.inventory.keywords 条目不得为空")
+            if len(s) > 32:
+                raise ValueError("memory.inventory.keywords 单条不得超过 32 字符")
+            out.append(s)
+        if len(set(out)) != len(out):
+            raise ValueError("memory.inventory.keywords 存在重复条目")
+        return out
+
+
 class MemorySpec(BaseModel):
     """§3 v1.1 memory 节（M5 生效）：注入/短期/抽取/TTL 参数，范围越界拒收；
-    pii_gate 子节（v1.44，REQ-068）缺失=合法回落代码种子（§7.1 部署即启用）。"""
+    pii_gate 子节（v1.44，REQ-068）缺失=合法回落代码种子（§7.1 部署即启用）；
+    inventory 子节（v1.75，记忆注入域修复包）缺失=合法回落 None（功能关闭）。"""
 
     model_config = ConfigDict(extra="allow")
     inject_top_k: int = Field(gt=0, le=20)  # §3：0 < inject_top_k ≤ 20
     inject_min_score: float = Field(gt=0, le=1)
     max_inject_tokens: int = Field(gt=0)
     profile_max_tokens: int = Field(gt=0)
+    inventory: MemoryInventorySpec | None = None  # 节缺失=None（功能关闭），运行态旧 spec 零拒收
     short_term: ShortTermSpec
     extraction: ExtractionSpec
     ttl: TtlSpec
     pii_gate: PiiGateSpec | None = None
 
 
+class FileGenSpec(BaseModel):
+    """§3 v1.72 file_gen 节（M7 批次 2，REQ-075——对话内文件生成；VisionSpec 形态先例）。
+
+    热更生效边界=轮次发起时快照（OQ-11 同源）；**节缺失=合法回落 None**（功能关闭
+    ——双灰度键 fast_enabled/deep_enabled 缺省 False + shadow=True=G3 缺省零行为
+    逐字节）。软校验条款（§3 v1.72）：布尔键严格布尔（vision.enabled 同款 strict
+    raise）；allowed_types 元素小写归一/正则 `[a-z0-9]{1,16}` 非法剔除并告警/去重/
+    全非法回落 seed/注册表未知类型保留并软告警（三源相交运行时收口——校验层不剔
+    除，ARCH §4.2 v1.116 fail-closed 面）；max_file_mb 域 1~8（**超上限回落 8 并
+    告警**——契约钉字，抬硬顶须改代码常量 MAX_ARTIFACT_FILE_BYTES 非热更面；下越
+    界回落 1）；max_files 域 1~5 / sandbox_timeout_s 域 10~300 / script_llm_timeout_s
+    域 5~120 / auto_retry ∈ {0,1} / turn_extra_timeout_s 域 0~300（**0 合法**=不
+    延长）——出域/非法一律回落内置缺省并告警（沿既有软校验惯例）。
+    键名严禁含 key/secret/token/password 字面语义（§2 密钥嗅探纪律）。
+    """
+
+    model_config = ConfigDict(extra="allow")
+    fast_enabled: bool = False  # fast 灰度键（缺省关=现状逐字节 G3）
+    deep_enabled: bool = False  # deep 独立灰度键（与 fast_enabled 互不牵动——单元⑥）
+    shadow: bool = True  # shadow 先行（rewrite/planner 求值落痕零沙箱——OQ-66）
+    allowed_types: list[str] = Field(
+        default_factory=lambda: ["pdf", "docx", "xlsx"],
+    )  # 类型通用白名单热更（一期 seed 三类非封闭清单，OQ-74）
+    max_files: int = 3  # 域 1~5（seed 3——每轮 ≤3 个，OQ-56）
+    max_file_mb: float = 8  # 域 1~8（seed 8——对齐收割硬顶 MAX_ARTIFACT_FILE_BYTES）
+    sandbox_timeout_s: int = 60  # 域 10~300（沙箱单次执行硬超时——超→子因 exec_timeout）
+    script_llm_timeout_s: int = 90  # 域 5~120（脚本生成调用包络；seed 90——v1.73 e2e 实证）
+    auto_retry: int = 1  # {0,1}（报错回喂重写次数，OQ-65；register_error 不在重试面）
+    turn_extra_timeout_s: int = 90  # 域 0~300（轮包络=正文包络+本值——OQ-61 裁决 90）
+
+    @field_validator("fast_enabled", "deep_enabled", "shadow", mode="before")
+    @classmethod
+    def _check_bools_strict(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_soft_keys(cls, data: Any) -> Any:
+        """软校验键归一+告警（allowed_types/max_files/max_file_mb/双 timeout/
+        auto_retry/turn_extra_timeout_s）——非法/出域回落内置缺省并 ConfigLog
+        WARNING（告警不拒收）；布尔键不在此列（field_validator strict raise）。"""
+        if not isinstance(data, Mapping):
+            return data
+        normalized = dict(data)
+        for message in file_gen_soft_key_warnings(normalized):
+            from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
+
+            ConfigLog(message=message, data_id="ai_search.agent.spec.json").warning()
+        return normalized
+
+
+def file_gen_soft_key_warnings(values: dict[str, Any]) -> list[str]:
+    """file_gen 软校验键归一（**就地修改 values**）+ 告警清单（纯函数可直测）。
+
+    返回告警文案清单（含键名、原值类型——不回显值内容）；归一规则：
+    - allowed_types：元素 str→strip→lower；正则 `[a-z0-9]{1,16}` 合规保留、非法
+      剔除告警；保序去重；空表（含全非法）回落 seed ["pdf","docx","xlsx"] 告警；
+      合规但对 FILE_GEN_TYPE_REGISTRY 未知的类型**保留**并软告警（有效白名单=
+      allowed_types ∩ 注册表 ∩ guide_{kind} 键——三源相交在运行时预检收口
+      type_not_allowed，校验层不越权剔除）；
+    - max_file_mb：数值 >8→8（超上限回落——契约钉字）；<1→1；非数值→缺省 8；
+    - max_files：整数域 1~5 出域/非法→缺省 3；布尔形态拒收回落（bool 是 int
+      子类——KbSupplyFloorSpec._check_min_rerank_score_not_bool 同款纪律）；
+    - sandbox_timeout_s：整数域 10~300 出域/非法→缺省 60；
+    - script_llm_timeout_s：整数域 5~120 出域/非法→缺省 90（v1.73 seed 30→90）；
+    - auto_retry：{0,1} 之外/非法→缺省 1；
+    - turn_extra_timeout_s：整数域 0~300 出域/非法→缺省 90（**0 合法**=不延长）。
+    """
+    import re
+
+    warnings: list[str] = []
+
+    def _fallback(key: str, raw: Any, default: Any, reason: str) -> None:
+        values[key] = default
+        warnings.append(
+            f"file_gen.{key}：{reason}，回落内置缺省 {default}"
+            f"（原值类型 {type(raw).__name__}，不回显值）"
+        )
+
+    raw_types = values.get("allowed_types")
+    if raw_types is not None:
+        kept: list[str] = []
+        seen: set[str] = set()
+        dropped = 0
+        unknown: list[str] = []
+        if isinstance(raw_types, list):
+            for item in raw_types:
+                if not isinstance(item, str):
+                    dropped += 1
+                    continue
+                candidate = item.strip().lower()
+                if not re.fullmatch(r"[a-z0-9]{1,16}", candidate):
+                    dropped += 1
+                    continue
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                kept.append(candidate)
+                if candidate not in _registry_kinds():
+                    unknown.append(candidate)
+        if dropped:
+            warnings.append(
+                f"file_gen.allowed_types：{dropped} 个非法元素剔除"
+                "（元素须为 ^[a-z0-9]{1,16}$ 小写串；不回显值）"
+            )
+        if unknown:
+            warnings.append(
+                "file_gen.allowed_types：类型注册表未知类型 "
+                + "、".join(unknown)
+                + "——保留放行（有效白名单=三源相交，运行时预检收口 type_not_allowed）"
+            )
+        if not kept:
+            values["allowed_types"] = ["pdf", "docx", "xlsx"]
+            warnings.append(
+                "file_gen.allowed_types：全非法/为空，回落内置缺省 "
+                "['pdf', 'docx', 'xlsx']（原值类型 "
+                f"{type(raw_types).__name__}）"
+            )
+        else:
+            values["allowed_types"] = kept
+
+    raw_mb = values.get("max_file_mb")
+    if raw_mb is not None:
+        if isinstance(raw_mb, bool):
+            _fallback("max_file_mb", raw_mb, 8, "布尔形态拒收")
+        elif isinstance(raw_mb, (int, float)):
+            if raw_mb > 8:
+                values["max_file_mb"] = 8
+                warnings.append(
+                    "file_gen.max_file_mb：超上限回落 8（域 1~8，超上限必须改代码"
+                    "常量 MAX_ARTIFACT_FILE_BYTES 非热更面）"
+                )
+            elif raw_mb < 1:
+                values["max_file_mb"] = 1
+                warnings.append("file_gen.max_file_mb：低于下限回落 1（域 1~8）")
+        else:
+            _fallback("max_file_mb", raw_mb, 8, "非法值")
+
+    def _int_domain(key: str, lo: int, hi: int, default: int) -> None:
+        raw = values.get(key)
+        if raw is None:
+            return
+        if isinstance(raw, bool):
+            _fallback(key, raw, default, "布尔形态拒收")
+            return
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            _fallback(key, raw, default, "非法值")
+            return
+        if value < lo or value > hi:
+            _fallback(key, raw, default, f"出域（{lo}~{hi}）")
+        else:
+            values[key] = value
+
+    _int_domain("max_files", 1, 3, 3)  # 终审 #5：PRD OQ-56「每轮 ≤3」——4~5 出域回落 3 并告警
+    _int_domain("sandbox_timeout_s", 10, 300, 60)
+    _int_domain("script_llm_timeout_s", 5, 120, 90)
+    _int_domain("auto_retry", 0, 1, 1)
+    _int_domain("turn_extra_timeout_s", 0, 300, 90)
+    return warnings
+
+
+def _registry_kinds() -> set[str]:
+    """类型注册表已知 kind 集（file_gen_collect 代码常量）——**局部导入**（层界：
+    config_center 为依赖方向底座，模块加载期不触 agent 链；仅软校验执行期解析）。"""
+    from app.agent.tools.file_gen_collect import FILE_GEN_TYPE_REGISTRY  # noqa: PLC0415
+
+    return set(FILE_GEN_TYPE_REGISTRY)
+
+
 class SpecPayload(_Envelope):
-    """Agent Spec：fast/deep 必带；turn/followups/safety/routing/memory/kb/hitl/vision/history 缺失时
+    """Agent Spec：fast/deep 必带；turn/followups/safety/routing/memory/kb/hitl/vision/history/file_gen 缺失时
     组装层按契约回落内置默认并告警（§3 各节注），校验层不拒收缺节（safety 节缺失=
     合法 fail-open 语义，B13；hitl 节缺失=合法回落 enabled=false 灰度安全，§3 v1.50；
-    vision 节缺失=合法回落 enabled=False 灰度安全，§3 v1.55 M4 批次 3 F19）。"""
+    vision 节缺失=合法回落 enabled=False 灰度安全，§3 v1.55 M4 批次 3 F19；
+    file_gen 节缺失=合法回落双灰度键关=功能关闭，§3 v1.72 M7 批次 2）。"""
 
     model_config = ConfigDict(extra="allow")
     fast: FastSpec
@@ -1884,6 +2096,7 @@ class SpecPayload(_Envelope):
     vision: VisionSpec | None = None  # §3 v1.55 M4 批次 3：节缺失=合法（F18 缺省 False 灰度）
     history: HistorySpec | None = None
     memory: MemorySpec | None = None
+    file_gen: FileGenSpec | None = None  # §3 v1.72 M7：节缺失=合法（双灰度键关=功能关闭）
 
 
 # ---- §4 skills ----

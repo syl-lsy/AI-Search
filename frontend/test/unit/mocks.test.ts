@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest'
 
+import { i18n } from '@/i18n'
 import { threadListFixture } from '@/mocks/threads'
 import {
+  FILEGEN_FAILED_DETAIL,
   POLITICS_REFUSAL_MESSAGE,
   TURN_ID_DEEP,
   TURN_ID_DIRECT,
   TURN_ID_FALLBACK_DIGEST,
   TURN_ID_FALLBACK_PARTIAL,
   TURN_ID_FAST,
+  TURN_ID_FILEGEN,
   TURN_ID_POLITICS,
   turnDetailDeepCompleted,
   turnDetailDirectCompleted,
@@ -17,6 +20,9 @@ import {
   turnDetailFastCompleted,
   turnDetailFastHelpful,
   turnDetailFastWithFollowups,
+  turnDetailFileGenCompleted,
+  turnDetailFileGenFailed,
+  turnDetailFileGenShadow,
   turnDetailPoliticsRefused,
   turnDetailQueued,
 } from '@/mocks/turnDetails'
@@ -28,6 +34,9 @@ import {
   fallbackDigestSequence,
   fallbackPartialSequence,
   fastSequence,
+  fileGenFailedSequence,
+  fileGenRunningSequence,
+  fileGenSequence,
   politicsRefusalSequence,
 } from '@/mocks/sseSequences'
 import { modelsFixture } from '@/mocks/models'
@@ -401,5 +410,153 @@ describe('线程列表 / 模型清单 / 建议池 fixture', () => {
       expect(item.length).toBeGreaterThan(0)
       expect(item.length).toBeLessThanOrEqual(200)
     }
+  })
+})
+
+describe('M7 文件生成 fixture（api.md §7.4 快速模式文件生成形态 v1.63/v1.64，§9 fixture 优先）', () => {
+  /** 序列基本不变量（与其他序列同构）：seq 单调、事件名合法、turn_id 一致 */
+  function assertSequenceInvariants(sequence: SseWireEvent[], expectedTurnId: string): void {
+    expect(sequence.length).toBeGreaterThan(0)
+    let prevSeq = 0
+    for (const wire of sequence) {
+      expect(SSE_EVENT_NAMES.has(wire.event)).toBe(true)
+      expect(wire.data.seq).toBe(wire.id)
+      expect(wire.data.seq).toBeGreaterThan(prevSeq)
+      expect(wire.data.turn_id).toBe(expectedTurnId)
+      prevSeq = wire.data.seq
+    }
+  }
+
+  it('成功序列主干：rewrite(done) extra.file_gen_intent(enforce) + stage(file_gen,running→done) + done(completed, artifacts[])——零 followups 事件（REQ-076 抑制）', () => {
+    assertSequenceInvariants(fileGenSequence, TURN_ID_FILEGEN)
+    // 意图留痕（§7.4 v1.64：stage(rewrite,done).extra.file_gen_intent，kind=开放字符串提示）
+    const rewriteDone = fileGenSequence.find(
+      (w): w is Extract<SseWireEvent, { event: 'stage' }> =>
+        w.event === 'stage' && w.data.stage_key === 'rewrite' && w.data.status === 'done',
+    )
+    expect(rewriteDone?.data.extra).toEqual({ file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } })
+    // stage(file_gen) 两帧：running(label=正在生成文件) → done(detail=已生成 1 个文件，api.md §7.4 逐字)
+    const fileGenFrames = fileGenSequence.filter(
+      (w): w is Extract<SseWireEvent, { event: 'stage' }> => w.event === 'stage' && w.data.stage_key === 'file_gen',
+    )
+    expect(fileGenFrames.map((f) => [f.data.status, f.data.label, f.data.detail])).toEqual([
+      ['running', '正在生成文件', undefined],
+      ['done', undefined, '已生成 1 个文件'],
+    ])
+    // done 帧：completed + artifacts 五键清单（OQ-59；键可省口径的反面=文件轮恒有）
+    const done = fileGenSequence.at(-1)
+    if (done?.event !== 'done') throw new Error('成功序列应以 done 收尾')
+    expect(done.data.finish).toBe('completed')
+    expect(done.data.degraded).toBe(false)
+    expect(Array.isArray(done.data.artifacts)).toBe(true)
+    expect(done.data.artifacts).toHaveLength(1)
+    expect(Object.keys(done.data.artifacts![0] ?? {}).sort()).toEqual([
+      'artifact_id',
+      'artifact_type',
+      'content_type',
+      'filename',
+      'size_bytes',
+    ])
+    expect(done.data.artifacts![0]).toEqual(turnDetailFileGenCompleted.artifacts![0]) // SSE↔2.5 互洽
+    // REQ-076：文件生成轮服务端不发 followups（序列无 followups 事件）
+    expect(fileGenSequence.some((w) => w.event === 'followups')).toBe(false)
+  })
+
+  it('失败序列主干：stage(file_gen,failed) detail=固定话术 + done(finish=completed, degraded=false) 无 artifacts 键 + diagnostics file_gen_failed 子因——零 error 事件', () => {
+    assertSequenceInvariants(fileGenFailedSequence, TURN_ID_FILEGEN)
+    // 失败帧：detail=固定类别话术（api.md §7.4 v1.63 逐字形态；FILEGEN_FAILED_DETAIL 与 2.5 双源共用）
+    const failed = fileGenFailedSequence.find(
+      (w): w is Extract<SseWireEvent, { event: 'stage' }> =>
+        w.event === 'stage' && w.data.stage_key === 'file_gen' && w.data.status === 'failed',
+    )
+    expect(failed?.data.label).toBe('文件生成失败')
+    expect(failed?.data.detail).toBe(FILEGEN_FAILED_DETAIL)
+    // 失败形态 done：finish=completed、degraded=false（正文照常完成不置 degraded，OQ-65a）、无 artifacts 键（键缺席不置 null/空数组）
+    const done = fileGenFailedSequence.at(-1)
+    if (done?.event !== 'done') throw new Error('失败序列应以 done 收尾')
+    expect(done.data.finish).toBe('completed')
+    expect(done.data.degraded).toBe(false)
+    expect('artifacts' in done.data).toBe(false)
+    // 子因留痕：done diagnostics 投影（TurnDiagnosticItem 白名单三键——kind 七值不出 REST/SSE）
+    expect(done.data.diagnostics).toEqual([{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }])
+    // 零 error 事件（失败形态：stage(file_gen,failed) 后零 error——api.md §7.4 失败形态逐字节）
+    expect(fileGenFailedSequence.some((w) => w.event === 'error')).toBe(false)
+    expect(fileGenFailedSequence.some((w) => w.event === 'followups')).toBe(false) // 失败轮同样抑制（A62④）
+  })
+
+  it('生成中序列=成功序列前缀（互洽：逐项全等，止于 stage(file_gen,running)）', () => {
+    assertSequenceInvariants(fileGenRunningSequence, TURN_ID_FILEGEN)
+    const last = fileGenRunningSequence.at(-1)
+    if (last?.event !== 'stage' || last.data.stage_key !== 'file_gen' || last.data.status !== 'running') {
+      throw new Error('生成中序列应止于 stage(file_gen,running)')
+    }
+    // 前缀互洽：running 序列 = 成功序列前缀（JSON 逐项全等）
+    expect(JSON.stringify(fileGenRunningSequence)).toBe(JSON.stringify(fileGenSequence.slice(0, fileGenRunningSequence.length)))
+  })
+
+  it('非文件轮对照（idle 态）：fastSequence 零 stage(file_gen) 帧、done 无 artifacts 键（抑制不外溢对照面）', () => {
+    const hasFileGenFrame = fastSequence.some(
+      (w) => w.event === 'stage' && (w.data as { stage_key?: string }).stage_key === 'file_gen',
+    )
+    expect(hasFileGenFrame).toBe(false)
+    const done = fastSequence.find((w) => w.event === 'done')
+    if (done?.event !== 'done') throw new Error('fast 序列应含 done')
+    expect('artifacts' in done.data).toBe(false)
+  })
+
+  it('2.5 回看互洽：artifacts/intent/file_gen 帧行三面与 SSE 同源同值；失败回看 errors 子因 + detail 同话术', () => {
+    // 成功回看：artifacts 与 SSE done 逐值相等（上方已断言 SSE 侧）；stages 重建面三行+file_gen done detail
+    expect(turnDetailFileGenCompleted.status).toBe('completed')
+    expect(turnDetailFileGenCompleted.degraded).toBe(false)
+    expect(turnDetailFileGenCompleted.stages[0]?.extra).toEqual({ file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } })
+    const fileGenRow = turnDetailFileGenCompleted.stages.find((s) => s.stage_key === 'file_gen')
+    expect(fileGenRow?.status).toBe('done')
+    expect(fileGenRow?.detail).toBe('已生成 1 个文件')
+    expect(turnDetailFileGenCompleted.followups).toBeNull() // 文件轮 2.5 亦无 followups（REQ-076）
+    // 失败回看：errors[] 子因条目 + file_gen failed 行 detail 与 SSE 同话术（FILEGEN_FAILED_DETAIL 双源共用）
+    expect(turnDetailFileGenFailed.status).toBe('completed') // 正文照常完成、轮不 failed（REQ-075/OQ-65a）
+    expect(turnDetailFileGenFailed.errors).toEqual([{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }])
+    expect(turnDetailFileGenFailed.stages.find((s) => s.stage_key === 'file_gen')?.detail).toBe(FILEGEN_FAILED_DETAIL)
+    expect('artifacts' in turnDetailFileGenFailed).toBe(false) // 失败轮 2.5 无 artifacts 键
+    // shadow 对照回看：intent 留痕在、零 file_gen 帧行、无 artifacts 键（fileGenState=idle/false 口径）
+    expect(turnDetailFileGenShadow.status).toBe('completed')
+    expect(turnDetailFileGenShadow.stages[0]?.extra).toEqual({ file_gen_intent: { needs: true, kind: 'pdf', mode: 'shadow' } })
+    expect(turnDetailFileGenShadow.stages.some((s) => s.stage_key === 'file_gen')).toBe(false)
+    expect('artifacts' in turnDetailFileGenShadow).toBe(false)
+  })
+})
+
+describe('i18n 词条齐备（frontend-api §7 v1.56/v1.57 answer.fileGen* + timeline.stage.file_gen）', () => {
+  /** 递归收集消息树键集（叶子路径；仅比对键结构不比对值） */
+  function keyPaths(node: unknown, prefix = ''): Set<string> {
+    const keys = new Set<string>()
+    if (node !== null && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        const path = prefix === '' ? k : `${prefix}.${k}`
+        if (v !== null && typeof v === 'object') {
+          for (const child of keyPaths(v, path)) keys.add(child)
+        } else {
+          keys.add(path)
+        }
+      }
+    }
+    return keys
+  }
+
+  it('zh/en 全量键集逐路径相等（enUS typeof zhCN 编译层保证之外的运行时兜底——跑通即证）', () => {
+    const messages = i18n.global.messages.value as Record<string, unknown>
+    const zh = keyPaths(messages['zh-CN'])
+    const en = keyPaths(messages['en-US'])
+    expect(en).toEqual(zh)
+    expect([...zh].filter((k) => k.startsWith('answer.fileGen')).length).toBeGreaterThanOrEqual(5)
+  })
+
+  it('register_error 词位钉正（§7 v1.57 OQ-72）：zh=「文件已生成但登记失败」话术位、en 侧同位在盘', () => {
+    const messages = i18n.global.messages.value as Record<string, unknown>
+    const zh = messages['zh-CN'] as { answer: { fileGen: { failed: { register_error: string } } } }
+    const en = messages['en-US'] as { answer: { fileGen: { failed: { register_error: string } } } }
+    expect(zh.answer.fileGen.failed.register_error).toBe('文件已生成但登记失败')
+    expect(typeof en.answer.fileGen.failed.register_error).toBe('string')
+    expect(en.answer.fileGen.failed.register_error.length).toBeGreaterThan(0)
   })
 })

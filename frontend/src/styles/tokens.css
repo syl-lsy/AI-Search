@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AI Search — Design Tokens v1.4
+   AI Search — Design Tokens v1.5
    提取来源：Perplexity 线上桌面版暗色主题截图（2026-11-01，1440×900，中文界面）
    v1.1（2026-11-03）增补：滚动交互三件套（REQ-043~045 / A26~A28）——
    新增 --color-surface-translucent（右侧锚点收起胶囊 80% 半透明底，见 §1）；
@@ -7,6 +7,10 @@
    v1.4（2026-11-15）增补：UiTooltip 深色气泡主题不变量（frontend-api.md v1.23 交互对齐小批）——
    新增 --color-tooltip-bg / --color-tooltip-text（两主题恒近黑底浅字，对标 Perplexity tooltip 恒暗；
    浅色组无需覆写，取值见色板段内注）。
+   v1.5（2026-12-24）增补：M7 文件生成区类型语义色（REQ-077 / docs/design/07-file-gen.html D3 提案收编）——
+   新增 --color-file-{pdf,docx,xlsx} 及 -bg 六 token（暗色 :root 按设计稿提案值；浅色组沿浅色主题
+   加深纪律补覆盖——pdf/xlsx 与浅色 danger/success 同值独立 token、docx 取 Word 品牌蓝基值）；
+   未知类型兜底卡走既有中性 token 零新增类型色（D3 v1.1 增补注）。
    v1.3（2026-11-14）增补：界面主题三选（REQ-054 / A38）——
    新增 :root[data-theme='light'] 浅色变量组（覆盖全部 --color-* 色板与阴影系）+ 
    --color-bg-primary-translucent（渐隐遮罩用主背景透明变体）；暗色保持 :root 缺省不变；
@@ -66,6 +70,19 @@
   --color-kb-bg: rgba(143, 127, 240, 0.14);
   --color-feishu: #3370ff;           /* 飞书品牌蓝——2026-11-26 用户裁决合入（OQ-2 清偿）；品牌色两主题恒定不随主题覆写 */
   --color-feishu-bg: rgba(51, 112, 255, 0.14);
+
+  /* M7 文件类型语义色（v1.5；07-file-gen.html D3 提案值收编 2026-12-24，REQ-077）——
+     GeneratedFileZone 已知类型（seed pdf/docx/xlsx）专属色；未知类型通用兜底卡走中性 token
+     不占此处（--color-surface-active 底 / --color-border-strong 描边 / --color-text-secondary，
+     D3 v1.1 增补注）。pdf 与 --color-danger 同值、xlsx 与 --color-success 同值：
+     独立 token 防语义耦合；docx=#5c9dff 为 Word 品牌蓝 #185abd 暗色提亮变体（D3 注）。
+     浅色覆盖见 :root[data-theme='light'] 组。 */
+  --color-file-pdf: #e5484d;
+  --color-file-pdf-bg: rgba(229, 72, 77, 0.14);
+  --color-file-docx: #5c9dff;
+  --color-file-docx-bg: rgba(92, 157, 255, 0.14);
+  --color-file-xlsx: #3fb950;
+  --color-file-xlsx-bg: rgba(63, 185, 80, 0.14);
 
   /* v1.4（v1.23 UiTooltip）：tooltip 深色气泡主题不变量——对标 Perplexity tooltip 恒暗
      （两主题都近黑底浅字；浅色组无需覆写，--color-text-inverse 在浅色主题是白色不适用） */
@@ -196,6 +213,18 @@
   --color-danger-bg: rgba(207, 34, 46, 0.10);
   --color-kb: #6c5ce7;
   --color-kb-bg: rgba(108, 92, 231, 0.12);
+
+  /* M7 文件类型语义色浅色覆盖（v1.5；设计稿 D3 仅出暗色提案、本组沿浅色主题加深纪律补值
+     ——对标 --color-success/--color-danger「亮色下加深保徽标对比」同手法）：
+     pdf/xlsx 与浅色 --color-danger/--color-success 同值独立 token（镜像暗色组配对防语义耦合）、
+     docx 取 Word 品牌蓝基值 #185abd（暗色 #5c9dff=其提亮变体，对白底 ≈6.5:1 AA）；
+     淡底 α 沿浅色组 0.10 档。 */
+  --color-file-pdf: #cf222e;
+  --color-file-pdf-bg: rgba(207, 34, 46, 0.10);
+  --color-file-docx: #185abd;
+  --color-file-docx-bg: rgba(24, 90, 189, 0.10);
+  --color-file-xlsx: #1a7f37;
+  --color-file-xlsx-bg: rgba(26, 127, 55, 0.10);
 
   --color-bg-primary-translucent: rgba(255, 255, 255, 0);
 

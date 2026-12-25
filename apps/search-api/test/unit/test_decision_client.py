@@ -25,6 +25,7 @@ nacos-config.md §1 v1.33 `fast.decision.*` / §5 `model.mapping.decision`）。
 单测全 mock 零网络：httpx 调用经 `_post_systemone` 注入面打桩。
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -173,6 +174,43 @@ def test_state_text_ignores_malformed_history() -> None:
     """history 结构非法（非 list / 条目非 Mapping）→ 零贡献不抛（装配防御）。"""
     text = build_state_text("q", "not-a-list")  # type: ignore[arg-type]
     assert "q" in text
+
+
+def test_state_text_prepends_time_anchor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-078 实时时间锚：语境文本最前置一行时间锚（decision 判纯日历推算题需知道
+    今天几号）——复用 time_anchor 单一事实源（注入固定时钟确定性断言）。"""
+    from datetime import datetime
+
+    from app.agent.context import time_anchor
+
+    fixed = datetime(2026, 12, 24, 21, 30)
+
+    def _fixed_render(now=None):  # noqa: ANN001, ANN202
+        return time_anchor.render_time_block(lambda: fixed)
+
+    monkeypatch.setattr(decision_client, "render_time_block", _fixed_render)
+    monkeypatch.setattr(
+        time_anchor, "common_settings", SimpleNamespace(timezone="Asia/Shanghai")
+    )
+
+    text = build_state_text("今天是几号", [])
+    lines = text.splitlines()
+    assert lines[0] == (
+        "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——"
+        '"今天/现在/最近/最新/下周一"等相对时间表达一律以该时间为基准推算，'
+        "不要凭训练记忆猜测当前日期。"
+    )
+    assert lines[-1] == "今天是几号"
+
+
+def test_state_text_time_anchor_precedes_history_block() -> None:
+    """时间锚在语境最前置（先于 query 与历史摘编块）。"""
+    text = build_state_text(
+        "鸡心倒吊是什么", [{"q": "什么是向量数据库", "a_head": "向量数据库是…"}]
+    )
+    assert text.startswith("【系统注入·当前时间】")
+    assert text.index("【系统注入·当前时间】") < text.index("鸡心倒吊是什么")
+    assert text.index("鸡心倒吊是什么") < text.index("Q: 什么是向量数据库")
 
 
 # ---- 响应解析（answers → 四字段 + 阈值闸）----

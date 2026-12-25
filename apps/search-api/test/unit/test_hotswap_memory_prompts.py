@@ -117,7 +117,7 @@ def test_third_key_drift_aborts_without_publish(
             return out
 
     monkeypatch.setattr(hotswap, "copy", _BuggyCopy)
-    assert hotswap.main() == 1
+    assert hotswap.main([]) == 1  # 空 argv = 缺省键（memory 两键），不吃 pytest 命令行
     assert publish_calls == []
     assert "自检异常" in capsys.readouterr().err
 
@@ -130,7 +130,7 @@ def test_idempotent_exit_when_already_equal(
 ) -> None:
     # 运行态两键已等于 defaults 目标值（= 本批发布后的稳态）
     replace_fetch, publish_calls = runtime_env
-    assert hotswap.main() == 0
+    assert hotswap.main([]) == 0  # 空 argv = 缺省键
     assert publish_calls == []
     assert "已一致，跳过发布" in capsys.readouterr().out
 
@@ -169,7 +169,7 @@ def test_readback_backoff_retries_until_consistent(
     monkeypatch.setattr(hotswap.ni, "publish", fake_publish)
     monkeypatch.setattr(hotswap.time, "sleep", sleeps.append)
 
-    assert hotswap.main() == 0
+    assert hotswap.main([]) == 0
     assert len(publish_calls) == 1
     assert sleeps == [1.5, 2.0, 4.0]  # 第三次回读一致，8.0s 档未用
     out = capsys.readouterr().out

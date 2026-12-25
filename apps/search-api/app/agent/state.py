@@ -173,6 +173,11 @@ class MainState(TypedDict, total=False):
     # TurnRunner initial_state（MainState 跨轮持久通道——防前轮记忆块泄漏进后轮）。
     memory_hints: list[str]
     memory_block: str
+    # M5 盘点全量注入 sidecar（memory-api.md §2 v1.13 / ARCH v1.118；图前候选期
+    # TurnRunner 写入、synthesis 入口按 search_strategy=recall 换入；R14② 三态同名
+    # 投影 + 逐轮重置防 checkpointer 残留）。空=无候选/功能关（现状逐字节）
+    memory_inventory_block: str
+    memory_inventory_hits: list[dict[str, Any]]
     # M5 批次 2b（memory-api.md §3.1 显式「记住…」通道——rewrite/planner 产出，
     # TurnRunner 消费调 save_explicit）：节点仅 LLM 成功路径且模型产出指令时写键
     # （None=常态零产出）；TurnRunner 每 initial_state 重置 None（防跨轮残留）。
@@ -214,6 +219,13 @@ class MainState(TypedDict, total=False):
     needs_code_exec: bool
     code_exec_summary: str
     code_exec_artifacts: list[dict[str, Any]]
+    # M7 批次 2（REQ-075 file_gen——rewrite 信号与 file_gen 节点产出，与 FastState
+    # 同名投影；批次 3 起 rewrite 产出 needs_file_gen/file_kind——fast_rewrite
+    # `_apply_file_gen_signal`，needs=false 零键）：
+    needs_file_gen: bool
+    file_kind: str  # 开放字符串提示（≤32 软校验；真实校验后置收集层，OQ-74）
+    file_gen_artifacts: list[dict[str, Any]]  # 登记行字典（register 返回形态）
+    file_gen_error: str  # 七值子因 slug（成功=""；done 无 artifacts 的判定源）
     subagent_reports: list[dict[str, Any]]
     visited_urls: list[str]
     searched_queries: list[str]
@@ -273,6 +285,8 @@ class FastState(TypedDict, total=False):
     # M5 批次 2b：与 MainState 同名投影（R14②——语义见 MainState 注）
     memory_hints: list[str]
     memory_block: str
+    memory_inventory_block: str  # 盘点全量注入 sidecar（v1.118；语义见 MainState 注）
+    memory_inventory_hits: list[dict[str, Any]]
     memory_directive: dict[str, Any] | None  # rewrite 产出（save_explicit 消费面）
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
@@ -302,6 +316,13 @@ class FastState(TypedDict, total=False):
     candidates: Annotated[list[Candidate], add]
     images_raw: list[dict[str, Any]]  # A6：候选图片投影（merge_dedupe 填充——候选附带 img_src 保归并序在前、query_images 池殿后；fuse_rerank 选图消费，ARCH §4.1 images_raw 行）
     fused: list[Candidate]
+    # M7 批次 2（REQ-075 file_gen——rewrite 信号与 file_gen 节点产出；批次 3 起
+    # rewrite 产出 needs_file_gen/file_kind——fast_rewrite `_apply_file_gen_signal`，
+    # needs=false 零键 G3）
+    needs_file_gen: bool
+    file_kind: str  # 开放字符串提示（≤32 软校验；真实校验后置收集层，OQ-74）
+    file_gen_artifacts: list[dict[str, Any]]  # 登记行字典（register 返回形态）
+    file_gen_error: str  # 七值子因 slug（成功=""；done 无 artifacts 的判定源）
     # 综合产出
     answer_md: str
     # 横切（reducer 承接 Send 扇出并行副本：errors 追加、degraded 逻辑或）
@@ -339,6 +360,8 @@ class DeepState(TypedDict, total=False):
     # M5 批次 2b：与 MainState 同名投影（R14②——语义见 MainState 注）
     memory_hints: list[str]
     memory_block: str
+    memory_inventory_block: str  # 盘点全量注入 sidecar（v1.118；语义见 MainState 注）
+    memory_inventory_hits: list[dict[str, Any]]
     memory_directive: dict[str, Any] | None  # planner 产出（save_explicit 消费面）
     spec: dict[str, Any]
     query_lang: Literal["zh", "en"]
@@ -351,6 +374,12 @@ class DeepState(TypedDict, total=False):
     needs_code_exec: bool  # planner 第七字段信号（双开关门条件边消费——api.md §7.4 v1.42）
     code_exec_summary: str  # 执行结果摘要块（writer {{code_exec_block}} 注入位；失败/未执行恒空串）
     code_exec_artifacts: list[dict[str, Any]]  # 产物登记清单 [{artifact_id, filename, rel_path, ...}]
+    # M7 批次 2（REQ-075 file_gen——planner 并列信号与 file_gen 节点产出，OQ-55；
+    # 与 FastState/MainState 同名投影，语义见 MainState 注）：
+    needs_file_gen: bool  # planner 并列信号（deep_enabled ∧ 本字段 → finalize 条件边消费）
+    file_kind: str  # 开放字符串提示（≤32 小写归一软校验；真实校验后置收集层，OQ-74）
+    file_gen_artifacts: list[dict[str, Any]]  # 登记行字典（register 返回形态）
+    file_gen_error: str  # 七值子因 slug（成功=""；done 无 artifacts 的判定源）
     # B22 批次 4（deep 门独立灰度——与 MainState/FastState 同名投影，R14①）：
     approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：kb_only|web_only|both|custom
     approval_note: str  # 阶段 2 输入（评审 F1/F4）：审批补充指令（R35 sanitize 后）

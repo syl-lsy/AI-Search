@@ -190,6 +190,22 @@ async def test_download_path_from_list_item_works(async_client, migrated_db) -> 
     assert resp.content == b"PNGDATA-BYTES"
 
 
+async def test_download_response_carries_nosniff_header(async_client, migrated_db) -> None:
+    """§5.3 v1.63 钉注（OQ-62，评审修复轮 P1-5）：三类产物同路由强制
+    `X-Content-Type-Options: nosniff`（MIME 嗅探 belt——attachment 处置降低直渲染
+    风险，nosniff 防浏览器嗅探改判；code_output 面 LLM 脚本可产任意扩展名产物，
+    guess_content_type 可给 text/html|image/svg+xml——零成本契约强制头）。"""
+    thread_id = await _seed_thread()
+    turn_id = await _seed_turn(thread_id)
+    rel = f"threads/{thread_id}/artifacts/turn{turn_id[:8]}/chart.png"
+    await _seed_code_output(thread_id, turn_id, rel_path=rel, filename="artifacts/chart.png")
+
+    data = (await async_client.get(f"/api/v1/threads/{thread_id}/artifacts")).json()["data"]
+    resp = await async_client.get(data["items"][0]["download_path"])
+    assert resp.status_code == 200
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+
 @pytest.mark.asyncio
 async def test_has_artifacts_projection_with_code_output_only(async_client, migrated_db) -> None:
     """has_artifacts 仅 code_output 投影：零 report 行、仅 code_output 行 → thread

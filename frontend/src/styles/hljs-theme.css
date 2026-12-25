@@ -1,0 +1,121 @@
+/* ==========================================================================
+   AI Search — highlight.js 配色表（代码块语法高亮，2026-12-24）
+   背景：渲染管线（renderer.ts）已产出 hljs-* token span，但全局从未引入任何
+   highlight.js 主题 CSS——语法高亮「有 JS 无 CSS」不显色，本文件即治本补色。
+
+   纪律（frontend-api.md §6「样式严格用 tokens」）：
+   - 全部色值引用既有 --color-* token（tokens.css 暗色 :root 缺省 + 浅色
+     :root[data-theme='light'] 覆盖组——var 引用随主题自动跟随，本文件不写第二套
+     主题色值、零魔法数字色值）；
+   - 不引入 highlight.js/styles/* 官方主题（均为固定色值文件，与「tokens + 主题三档」
+     纪律冲突），故自建轻量映射表。
+
+   类集合对照 highlight.js/lib/common（11.12.0）实际产出（探针：ts/python/bash/json/
+   html/css/sql/go/rust/java 十语言产出 20 类）+ 常用语言面补充；未覆盖类自然回落
+   .hljs 基色，不逐类穷举。语义分组：注释灰/关键字青/字符串绿/数字橙/函数青/
+   类型紫/标签红/结构灰——与 tokens.css 两主题色板气质一致（暗色 #202222 代码底、
+   浅色 #f7f7f8 代码底均满足 AA 对比；全部色值仅引用 HEAD 已入库 token）。
+
+   引入：main.ts 全局引入一次（非 scoped——hljs span 由 v-html 产出，scoped 属性
+   不在 v-html 节点上，必须全局层生效）。
+   ========================================================================== */
+
+/* 基色：代码块内普通文本（未命中任何 token 类的内容） */
+.hljs {
+  color: var(--color-text-primary);
+}
+
+/* 注释 / 元信息（shebang、HTML 注释、markdown 引文）：最弱层级
+   （tertiary 纪律=仅 ≥13px 元信息——代码块 13px 档达标） */
+.hljs-comment,
+.hljs-doctag,
+.hljs-meta,
+.hljs-quote {
+  color: var(--color-text-tertiary);
+  font-style: italic;
+}
+
+/* 关键字与 CSS 选择器：品牌青蓝（accent） */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-selector-id,
+.hljs-selector-class,
+.hljs-selector-attr,
+.hljs-selector-pseudo {
+  color: var(--color-accent);
+}
+
+/* 字符串 / 正则 / 符号 / 新增行：绿（success） */
+.hljs-string,
+.hljs-regexp,
+.hljs-symbol,
+.hljs-addition {
+  color: var(--color-success);
+}
+
+/* 数字 / 字面量 / 列表符：警示橙（warning） */
+.hljs-number,
+.hljs-literal,
+.hljs-bullet {
+  color: var(--color-warning);
+}
+
+/* 函数名 / 标题 / 代码内链接：品牌青蓝（accent，HEAD 已入库 token——评审 P2 #1 清偿：
+   原用 --color-file-docx 为 M7 批未提交变量且语义耦合 Word 文件色，撤换；函数/标题与
+   关键字同族为有限色板下取舍，函数名以语法位置自明；链接与正文 .answer-md a 色同源；
+   hljs 11 复合类 title.function_ 随 .hljs-title 命中） */
+.hljs-title,
+.hljs-function,
+.hljs-link {
+  color: var(--color-accent);
+}
+
+/* markdown 章节标题：主文字色 + 半粗（文字色族结构强调——token 均 HEAD 已入库；
+   字重沿 .hljs-strong 同款 --weight-semibold 先例，章节标题保持可分辨） */
+.hljs-section {
+  color: var(--color-text-primary);
+  font-weight: var(--weight-semibold);
+}
+
+/* 类型 / 内建 / 类名：紫（kb）——title.class_ 需后于 .hljs-title 声明以覆盖 */
+.hljs-type,
+.hljs-built_in,
+.hljs-title.class_ {
+  color: var(--color-kb);
+}
+
+/* HTML 标签 / 删除行：红（danger） */
+.hljs-tag,
+.hljs-name,
+.hljs-deletion {
+  color: var(--color-danger);
+}
+
+/* HTML 属性名：青蓝（accent——与红 tag 构成 HTML 语义对；关键字在 HTML 块内不出现，无碰撞） */
+.hljs-attr,
+.hljs-attribute {
+  color: var(--color-accent);
+}
+
+/* 结构符号（运算符/标点）：次级灰 */
+.hljs-operator,
+.hljs-punctuation {
+  color: var(--color-text-secondary);
+}
+
+/* 内容层（参数/变量/属性访问/模板内插/转义）：主文本色（显式声明，文档化默认值选择） */
+.hljs-params,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-property,
+.hljs-subst {
+  color: var(--color-text-primary);
+}
+
+/* markdown 行内语义 */
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: var(--weight-semibold);
+}

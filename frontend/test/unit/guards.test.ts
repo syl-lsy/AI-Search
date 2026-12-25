@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   isAppLocale,
+  isArtifactBrief,
   isArtifactListItem,
   isArtifactListData,
   isChatModelKey,
@@ -89,6 +90,47 @@ describe('guards（§8.9③ 无类型边界守卫）', () => {
     expect(isArtifactListItem(null)).toBe(false)
     expect(isArtifactListItem('item')).toBe(false)
     expect(isArtifactListItem([validArtifactItem])).toBe(false)
+  })
+
+  it('isArtifactListItem：artifact_type 枚举扩 file_gen 接受（frontend-api.md v1.56 §8.5 / api.d.ts:665）', () => {
+    expect(isArtifactListItem({ ...validArtifactItem, artifact_type: 'file_gen' })).toBe(true)
+  })
+
+  /* ---------- M7 轮级生成文件条目（api.md §2.5/§7.2 v1.63 冻结五键——消费面运行时防线） ---------- */
+
+  /** ArtifactBrief 冻结五键合法条目（api.d.ts:682——仅 artifact_type=file_gen，与 §5.2 列表条目不同构） */
+  const validFileGenBrief = {
+    artifact_id: 'b0af0002-0000-4000-8000-000000000002',
+    artifact_type: 'file_gen',
+    filename: 'Python 环境安装指南.pdf',
+    content_type: 'application/pdf',
+    size_bytes: 128400,
+  }
+
+  it('isArtifactBrief：五键齐备且 artifact_type=file_gen 通过', () => {
+    expect(isArtifactBrief(validFileGenBrief)).toBe(true)
+  })
+
+  it('isArtifactBrief：五键任一缺失/漂移拒绝（artifact_type 仅认 file_gen / size 非有限数 / id 非 UUID / 非对象形态）', () => {
+    for (const key of ['artifact_id', 'artifact_type', 'filename', 'content_type', 'size_bytes'] as const) {
+      const broken: Record<string, unknown> = { ...validFileGenBrief }
+      delete broken[key]
+      expect(isArtifactBrief(broken), `缺键 ${key} 应拒绝`).toBe(false)
+    }
+    // artifact_type 漂移：brief 形态只认 file_gen（report/code_output 属 §5.2 列表条目枚举，非 brief 形态）
+    expect(isArtifactBrief({ ...validFileGenBrief, artifact_type: 'report' })).toBe(false)
+    expect(isArtifactBrief({ ...validFileGenBrief, artifact_type: 'code_output' })).toBe(false)
+    expect(isArtifactBrief({ ...validFileGenBrief, artifact_type: 'image' })).toBe(false)
+    // size_bytes 畸形：字符串 / 非有限数（Infinity / NaN）
+    expect(isArtifactBrief({ ...validFileGenBrief, size_bytes: '128400' })).toBe(false)
+    expect(isArtifactBrief({ ...validFileGenBrief, size_bytes: Number.POSITIVE_INFINITY })).toBe(false)
+    expect(isArtifactBrief({ ...validFileGenBrief, size_bytes: Number.NaN })).toBe(false)
+    // artifact_id 非 UUID v4
+    expect(isArtifactBrief({ ...validFileGenBrief, artifact_id: 'not-a-uuid' })).toBe(false)
+    // 非对象形态
+    expect(isArtifactBrief(null)).toBe(false)
+    expect(isArtifactBrief('brief')).toBe(false)
+    expect(isArtifactBrief([validFileGenBrief])).toBe(false)
   })
 
   it('isArtifactListData：§5.2 信封 data 形态 {total:number, items:array}', () => {

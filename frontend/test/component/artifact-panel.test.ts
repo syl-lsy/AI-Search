@@ -203,3 +203,33 @@ describe('ArtifactPanel：只读约束锁（PRD REQ-024「不可上传/改名/�
     for (const a of anchors) expect(pattern.test(a.attributes('href') ?? '')).toBe(true)
   })
 })
+
+describe('ArtifactPanel：file_gen 过滤（M7 frontend-api.md §5 ArtifactPanel 行 v1.56 / OQ-64 并存——面板只渲染 report|code_output）', () => {
+  const fileGenRow = item({
+    artifact_id: '1f9e0003-0000-4000-8000-000000000003',
+    artifact_type: 'file_gen',
+    filename: '环境配置指南.pdf',
+    content_type: 'application/pdf',
+    size_bytes: 1200,
+    created_at: '2026-12-24T00:00:00Z',
+  })
+
+  it('混合列表：file_gen 行不渲染，行数与头钮计数均为过滤后口径（生成文件归轮级 GeneratedFileZone）', async () => {
+    seedStore([item({}), codeOutputRow, fileGenRow])
+    const w = mountPanel()
+    const toggle = w.find('[data-testid="artifact-panel-toggle"]')
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.text()).toContain('2') // 计数=过滤后口径（不含 file_gen）
+    await toggle.trigger('click')
+    const rows = w.findAll('[data-testid="artifact-row"]')
+    expect(rows).toHaveLength(2)
+    for (const row of rows) expect(row.text()).not.toContain('环境配置指南.pdf')
+  })
+
+  it('纯 file_gen 列表：过滤后为空 → 整块不渲染（非空壳口径沿 A11——零「产物 0」占位）', () => {
+    seedStore([fileGenRow])
+    const w = mountPanel()
+    expect(w.find('[data-testid="artifact-panel"]').exists()).toBe(false)
+    expect(w.text()).toBe('')
+  })
+})

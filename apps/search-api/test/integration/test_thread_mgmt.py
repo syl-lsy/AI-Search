@@ -10,7 +10,8 @@
 - B-7 PATCH：部分更新语义（title trim / pinned / is_unread 双向 / archived 双向）、
   **updated_at 不随管理动作变化**（D-09 冻结语义回归）、404001、400001；
 - B-8 DELETE：物理删除 + 级联（turns/turn_events/sources/turn_feedback 行归零）、
-  total 减一、running 与 queued 轮 409005 且行不动；
+  total 减一、running 与 queued 轮 409005 且行不动；**M7 批次 2 追加（OQ-71）：
+  artifacts 行级联清 + 沙箱产物目录整删真链**（迁移 0025 turn_id FK CASCADE）；
 - B-9 详情置已读：未读线程 GET 后 read_at 非 NULL、重复 GET 幂等零写、归档线程同样置位；
 - B-10 追问自动取消归档：归档线程 POST turns 成功后回到活跃视图。
 
@@ -21,13 +22,14 @@ updated_at）；涉轮次用例走真 REST + 桩流假图（b2_runtime，同 tes
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import delete, func, select, text
 
-from app.core.config import common_settings
-from app.db.models import Source, Thread, Turn, TurnEvent, TurnFeedback
+from app.core.config import common_settings, sandbox_settings
+from app.db.models import Artifact, Source, Thread, Turn, TurnEvent, TurnFeedback
 from app.db.session import get_session_factory
 from test.integration import stub_flow
 
@@ -403,6 +405,83 @@ async def test_patch_thread_partial_update_and_updated_at_frozen(async_client, m
 # ---- B-8：DELETE 级联与 409005（§2.11）----
 
 
+@pytest.fixture(autouse=True)
+def _isolate_artifacts_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """沙箱产物目录隔离到 tmp_path（test_artifacts_list.py:28 同款先例）——删除链真
+    链用例不得污染仓库 `./data/sandbox`；对本文件其余用例为无害覆盖（不触产物面，
+    删除链清理目标目录本就不存在 → no-op）。"""
+    target = tmp_path / "sandbox"
+    monkeypatch.setattr(sandbox_settings, "artifacts_dir", str(target))
+    return target
+
+
+async def _seed_turn(thread_id: uuid.UUID) -> uuid.UUID:
+    """ORM 直插终态轮（无 REST 依赖——删除级联行为面与轮次产生方式无关）。"""
+    now = datetime.now(UTC)
+    turn_uuid = uuid.uuid4()
+    async with get_session_factory()() as session:
+        session.add(
+            Turn(
+                id=turn_uuid,
+                thread_id=thread_id,
+                user_id=uuid.UUID(common_settings.default_user_id),
+                mode="fast",
+                status="completed",
+                query="产物级联删除实测",
+                chat_model_key="qwen",
+                model_name="seed",
+                answer_md="正文",
+                finished_at=now,
+            )
+        )
+        await session.commit()
+    return turn_uuid
+
+
+async def _seed_artifact(
+    thread_id: uuid.UUID,
+    turn_id: uuid.UUID,
+    *,
+    rel_path: str,
+    filename: str,
+    content_type: str,
+) -> Path:
+    """播种产物登记行 + 物理文件落隔离目录（test_artifacts_list._seed_code_output
+    同款；返回物理文件路径供存在性断言）。"""
+    factory = get_session_factory()
+    async with factory() as session:
+        session.add(
+            Artifact(
+                id=uuid.uuid4(),
+                user_id=uuid.UUID(common_settings.default_user_id),
+                thread_id=thread_id,
+                turn_id=turn_id,
+                artifact_type="file_gen",
+                filename=filename,
+                rel_path=rel_path,
+                size_bytes=13,
+                content_type=content_type,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    target = Path(sandbox_settings.artifacts_dir) / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"%PDF-1.4\nseed")
+    return target
+
+
+async def _artifact_count(thread_id: uuid.UUID) -> int:
+    async with get_session_factory()() as session:
+        return int(
+            await session.scalar(
+                select(func.count())
+                .select_from(Artifact)
+                .where(Artifact.thread_id == thread_id)
+            )
+        )
+
+
 async def test_delete_thread_cascades_related_rows(async_client, b2_rest, b2_runtime):
     """删除级联 + 自引用 parent_turn_id 同语句删除（D-03：一句 DELETE turns 清光从属）。
 
@@ -454,6 +533,58 @@ async def test_delete_thread_cascades_related_rows(async_client, b2_rest, b2_run
         status_code=404,
         code="404001",
     )
+
+
+async def test_delete_thread_cascades_artifacts_rows_and_sandbox_dir(
+    async_client, migrated_db
+):
+    """删线程：artifacts 行随级联清 + 沙箱产物目录整删（M7 批次 2 单元①，OQ-71）。
+
+    预存缺陷回归（迁移 0025 治本）：0012 起 artifacts.turn_id 为无级联 FK
+    （confdeltype='a'）——线程带产物行时 delete_thread 先删 turns 撞
+    artifacts_turn_id_fkey（NO ACTION）→ 500001；0025 转 CASCADE 后行面随轮/线程
+    双链级联清。文件面：service best-effort 删除
+    `{SANDBOX_ARTIFACTS_DIR}/threads/{thread_id}/` 整目录（失败仅 WARN 不阻断，
+    本用例走「清理成功」正链；失败面归 unit 层假体覆盖）。
+
+    行播种走 ORM 直插（终态轮 + file_gen 产物行，沿 test_artifacts_list.py 播种
+    直驱范式——端点行为与轮次产生方式无关，免桩流 60s 成本）。
+    """
+    thread_id = await _insert_thread(title="产物线程：行级联+目录清理")
+    turn_id = await _seed_turn(thread_id)
+    rel = f"threads/{thread_id}/artifacts/turn{str(turn_id)[:8]}/周报.pdf"
+    artifact_file = await _seed_artifact(
+        thread_id,
+        turn_id,
+        rel_path=rel,
+        filename="周报_20261223-101010.pdf",
+        content_type="application/pdf",
+    )
+
+    # 0025 宽化应用层实证：71 字符 xlsx 标准 MIME 名（OQ-70 修订动因）可落库
+    # （0012 原态 varchar(64) 下本行会 DataError；列宽 DDL 断言归 test_migrations 0025 段）
+    await _seed_artifact(
+        thread_id,
+        turn_id,
+        rel_path=f"threads/{thread_id}/artifacts/turn{str(turn_id)[:8]}/明细.xlsx",
+        filename="明细_20261223-101011.xlsx",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    assert artifact_file.exists()  # 前置：产物行 + 物理文件在盘
+    assert await _artifact_count(thread_id) == 2
+
+    data = _ok(await async_client.delete(f"/api/v1/threads/{thread_id}"))
+    assert data == {"deleted": True}
+
+    # 行面：turns 先删（turn_id FK CASCADE 清产物行）→ threads 再删（thread_id
+    # FK CASCADE 兜底）——两链下产物行均归零
+    assert await _artifact_count(thread_id) == 0
+    assert await _turn_ids(thread_id) == []
+    # 文件面：线程沙箱产物目录整删（含轮次子目录），且不外溢他线程命名空间
+    assert not (Path(sandbox_settings.artifacts_dir) / "threads" / str(thread_id)).exists()
+    # 列表 total 减一（线程已物理删除）
+    assert _ok(await async_client.get("/api/v1/threads"))["total"] == 0
 
 
 async def test_delete_thread_with_in_flight_turn_409005(

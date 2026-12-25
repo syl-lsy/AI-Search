@@ -407,3 +407,15 @@ def test_usage_and_stage_brief_optional_fields():
     assert stage.extra is None
     with pytest.raises(ValidationError):
         StageBrief(stage_key="unknown", status="done", label="x")  # stage_key 枚举（§2.5）
+
+
+def test_stage_brief_accepts_file_gen_stage_key():
+    """§2.5 stage_key 枚举 +file_gen（api.md v1.63，REQ-075）：文件生成轮的
+    turns.timing.stages 条目经 get_turn_detail → StageBrief 校验——缺该值会让
+    §2.5 终态对账端点对文件生成轮整体 500（pydantic literal_error；e2e
+    test_fast_filegen_contract 真跑实证）。枚举外值仍拒收（回归锚不动）。"""
+    stage = StageBrief(
+        stage_key="file_gen", status="failed", label="正在生成文件", detail="x"
+    )
+    assert stage.stage_key == "file_gen"
+    assert stage.status == "failed"

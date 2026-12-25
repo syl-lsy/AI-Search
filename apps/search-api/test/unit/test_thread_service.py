@@ -542,12 +542,22 @@ class _FakePurger:
     """对象清理假体（MinIO best-effort 前缀删除的注入缝）：记录调用面/按需抛错。
 
     M4 批次 3（§2.1 清单④）：Protocol 增 `purge_turn_images` 后假体同步签名——
-    记录 (user_id, turn_ids) 调用面供删线程级联清附图对象的断言使用。"""
+    记录 (user_id, turn_ids) 调用面供删线程级联清附图对象的断言使用。
+    M7 批次 2（OQ-71）：Protocol 增 `purge_sandbox_artifacts` 后假体同步签名——
+    记录 thread_id 调用面供删线程沙箱产物目录清理的断言使用；`sandbox_exc` 独立
+    注入失败（与 MinIO 面 `_exc` 互不牵动）。"""
 
-    def __init__(self, *, exc: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        exc: Exception | None = None,
+        sandbox_exc: Exception | None = None,
+    ) -> None:
         self.calls: list[tuple[str, str]] = []
         self.turn_image_calls: list[tuple[str, list[str]]] = []
+        self.sandbox_calls: list[str] = []
         self._exc = exc
+        self._sandbox_exc = sandbox_exc
 
     async def purge_thread_objects(self, *, user_id: str, thread_id: str) -> None:
         self.calls.append((user_id, thread_id))
@@ -558,6 +568,11 @@ class _FakePurger:
         self.turn_image_calls.append((user_id, list(turn_ids)))
         if self._exc is not None:
             raise self._exc
+
+    async def purge_sandbox_artifacts(self, *, thread_id: str) -> None:
+        self.sandbox_calls.append(thread_id)
+        if self._sandbox_exc is not None:
+            raise self._sandbox_exc
 
 
 async def test_list_threads_default_active_view_filters_and_order():
@@ -798,7 +813,27 @@ async def test_delete_thread_cascades_turns_then_thread_and_purges_objects():
     assert "DELETE FROM turns" in str(fake.executed[0])  # 先删 turns（借 FK CASCADE 清从属）
     assert "DELETE FROM threads" in str(fake.executed[1])  # 再删 threads（借 artifacts 链）
     assert purger.calls == [(USER_ID, THREAD_ID)]  # 对象键含 user_id/thread_id 前缀
+    assert purger.sandbox_calls == [THREAD_ID]  # M7/OQ-71：沙箱产物目录清理同批触发
     assert fake.commits == 0
+
+
+async def test_delete_thread_sandbox_artifacts_purge_failure_is_best_effort(log_records):
+    """OQ-71（data-model §1.9 v1.42）：沙箱产物目录清理失败只 WARN 不回滚、不置错误
+    ——DB 删除照常成功（与 MinIO 面 D-04 同口径）。"""
+    fake = _FakeSession()
+    thread = _make_thread()
+    fake.scalars_queue = [[thread]]
+    fake.scalar_queue = [0]
+    purger = _FakePurger(sandbox_exc=RuntimeError("rmtree: Permission denied"))
+    service = ThreadService(fake, object_purger=purger)
+
+    result = await service.delete_thread(THREAD_ID, user_id=USER_ID)
+
+    assert result.deleted is True
+    assert len(fake.executed) == 2
+    assert purger.sandbox_calls == [THREAD_ID]  # 调用确实发出（失败在清理动作内部）
+    warnings = [r for r in log_records if r["level"].name == "WARNING"]
+    assert warnings, "沙箱产物目录清理失败必须落 WARN 日志（可观测）"
 
 
 async def test_delete_thread_object_purge_failure_is_best_effort(log_records):

@@ -3516,6 +3516,58 @@ async def test_get_turn_detail_projects_stage_detail_and_omits_when_absent() -> 
     assert payload["stages"][1]["detail"].startswith("代码执行未完成")
 
 
+# ---- 评审修复轮 1 P1-4：§2.5 artifacts 可选数组（v1.63 done 帧重建 + serializer 弹键）----
+
+
+def _done_event_row(payload: dict[str, Any]) -> "SimpleNamespace":
+    from types import SimpleNamespace
+
+    return SimpleNamespace(seq=42, payload=payload)
+
+
+_FILE_GEN_BRIEFS = [
+    {
+        "artifact_id": "a1aaaaaa-0000-4000-8000-000000000001",
+        "artifact_type": "file_gen",
+        "filename": "周报_20261223-101010.pdf",
+        "content_type": "application/pdf",
+        "size_bytes": 24576,
+    }
+]
+
+
+async def test_get_turn_detail_rebuilds_artifacts_from_done_frame() -> None:
+    """§2.5 artifacts（api.md v1.63 REQ-075）：done 帧 payload.artifacts 五键 briefs
+    → TurnDetail.artifacts 投影（A63⑦ 刷新/回看恢复依据——前端双源之 REST 源）。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([])
+    session = _DetailSession(
+        [[turn], [], [], [_done_event_row({"artifacts": _FILE_GEN_BRIEFS})], [], [], [], []]
+    )
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    assert detail.artifacts == _FILE_GEN_BRIEFS  # 五键原样透传（TurnRunner 发射面同形）
+    payload = detail.model_dump(mode="json")
+    assert payload["artifacts"] == _FILE_GEN_BRIEFS  # serializer 不弹非 None 键
+
+
+async def test_get_turn_detail_omits_artifacts_for_plain_round() -> None:
+    """非文件轮/失败轮：done 载荷无 artifacts 键 → TurnDetail.artifacts None →
+    serializer 弹键（响应零 artifacts 键——不置 null 不置空数组，键可省口径）。"""
+    from app.services.turn_service import get_turn_detail
+
+    turn = _detail_turn_row([])
+    session = _DetailSession(
+        [[turn], [], [], [_done_event_row({"finish": "completed"})], [], [], [], []]
+    )
+    detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
+
+    assert detail.artifacts is None
+    payload = detail.model_dump(mode="json")
+    assert "artifacts" not in payload
+
+
 # ---- 评审修复轮 1 P1-1：主 astream 循环 updates 帧必须经 _merge_graph_update ----
 
 

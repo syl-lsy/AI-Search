@@ -51,7 +51,16 @@ DEEP_KEYS = (
 
 #: 各键契约占位符集（nacos-config.md §1 deep.* 行；单测锁死）
 DEEP_EXPECTED_PLACEHOLDERS: dict[str, set[str]] = {
-    "deep.planner": {"type_rules", "max_subagents", "memory_hints", "query", "history"},
+    "deep.planner": {
+        "type_rules",
+        "max_subagents",
+        "memory_hints",
+        "query",
+        "history",
+        # REQ-078 实时时间锚（nacos §1 v1.74）：planner 需知道今天几号才能把相对时间
+        # 子课题落到显式时间窗
+        "time_block",
+    },
     "deep.subagent.system": {"subtopic", "summary_max_tokens"},
     "deep.reflect": set(),
     "deep.report_writer": {
@@ -64,6 +73,8 @@ DEEP_EXPECTED_PLACEHOLDERS: dict[str, set[str]] = {
         # M4 批次 1 段 2（REQ-023）：code_exec 结果摘要注入位（nacos §1 v1.51——
         # 空串合法渲染，无代码执行轮零噪音；发布次序=先码后 prompts 单向安全）
         "code_exec_block",
+        # REQ-078 实时时间锚（nacos §1 v1.74）：deep 报告可写「截至日期」声明
+        "time_block",
     },
     "deep.degraded_writer": {
         "reason_note",
@@ -92,6 +103,7 @@ DEEP_RENDER_VARS: dict[str, dict[str, str]] = {
         "memory_hints": "",
         "history": "Q: 什么是向量数据库\nA: 向量数据库是…",
         "query": "pgvector 和 Milvus 个人知识库场景怎么选？",
+        "time_block": "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。",
     },
     "deep.subagent.system": {
         "subtopic": "pgvector 与 Milvus 在个人知识库场景的对比",
@@ -106,6 +118,7 @@ DEEP_RENDER_VARS: dict[str, dict[str, str]] = {
         "sources_block": "",
         "cite_rules": "1. 编号对应：[n] 对应来源列表第 n 条。",
         "code_exec_block": "",
+        "time_block": "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。",
     },
     "deep.degraded_writer": {
         "reason_note": "轮次超时",

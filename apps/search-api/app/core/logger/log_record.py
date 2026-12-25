@@ -11,6 +11,7 @@
   直接 `logger.info(...)`（不经过 LogRecord）时也要保证记录不因取键失败被丢弃。
 """
 import contextvars
+import re
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -21,6 +22,25 @@ from typing import Any
 from loguru import logger
 
 from app.core.config import common_settings, log_settings
+
+#: 日志面控制字符（Unicode Cc 区 \x00-\x1f + DEL \x7f + C1 区 \x80-\x9f）——替换空格
+#: 压单行（显式区间沿 file_gen_collect._SUMMARY_UNSAFE_RE 同款 sanitize 思想）
+_LOG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_log_text(raw: Any, *, limit: int = 200) -> str:
+    """日志面净化小工具（M7 终审 finding #13——P3）：外部派生摘要（kind/stderr/
+    异常文本——LLM/沙箱脚本可控）拼进日志文本前剥控制符（Cc 区+DEL+C1 区→空格，
+    含换行/回车/制表——压成单行防运维日志行伪造）并限长硬截断（缺省 200——沿
+    fast_file_gen 反馈日志既有 [:200] 口径；无省略号标记）。
+
+    边界：**只治日志不治产物**——产物文件名净化归 file_gen_collect
+    （sanitize_file_gen_summary）、上下文包裹归 external_content/neutralize（各自域
+    单一事实源）；干净短文本逐字节原样（存量日志零行为漂移）。
+    """
+    text = str(raw) if raw else ""
+    cleaned = _LOG_CONTROL_RE.sub(" ", text)
+    return cleaned[:limit]
 
 
 class LogLevel(StrEnum):

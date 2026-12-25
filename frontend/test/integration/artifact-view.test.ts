@@ -213,4 +213,52 @@ describe('AnswerView × artifactStore 视图编排（REQ-024/A11）', () => {
     expect(dispatcher.artifactsCalls).toBe(2)
     expect(useArtifactStore(pinia).loaded).toBe(true)
   })
+
+  it('A63⑥ 门控翻转（M7 v1.56）：初始 has_artifacts=false 页内 file_gen 轮 done(artifacts) → markArtifactsLocally 本地翻转 → 面板页内出现（不等 ThreadDetail 重取）', async () => {
+    const dispatcher = installDispatcher({ hasArtifacts: false, turnStatus: 'running' })
+    const pinia = createPinia()
+    wrapper = mount(App, { global: { plugins: [pinia, router, i18n] } })
+    await router.push(`/thread/${THREAD_ID_FAST}`)
+    await flushPromises()
+
+    // 初始：2.3 投影 false → 门控未过零请求零渲染（A11 基线形态）
+    expect(dispatcher.artifactsCalls).toBe(0)
+    const store = useArtifactStore(pinia)
+    expect(store.hasArtifacts).toBe(false)
+    expect(wrapper.find('[data-testid="artifact-panel"]').exists()).toBe(false)
+
+    // 页内 file_gen 轮终态：done 帧携带 artifacts（SseDoneEvent v1.63 可选键，seq 越过既有帧）
+    const baseDone = fastSequence.find((e) => e.event === 'done')
+    expect(baseDone).toBeDefined()
+    const es = MockEventSource.instances.find((i) => i.url.includes(TURN_ID_FAST))
+    expect(es).toBeDefined()
+    const doneSeq = Number(baseDone!.id) + 20
+    dispatcher.settleTurn()
+    es!.dispatch({
+      id: doneSeq,
+      type: 'done',
+      data: JSON.stringify({
+        ...baseDone!.data,
+        seq: doneSeq,
+        artifacts: [
+          {
+            artifact_id: 'b0af0003-0000-4000-8000-000000000003',
+            artifact_type: 'file_gen',
+            filename: '环境配置指南.pdf',
+            content_type: 'application/pdf',
+            size_bytes: 1200,
+          },
+        ],
+      }),
+    })
+    await flushPromises()
+
+    // 本地翻转（不等 ThreadDetail 重取）→ 翻转触发 load → 面板页内出现
+    expect(store.hasArtifacts).toBe(true)
+    expect(dispatcher.artifactsCalls).toBeGreaterThanOrEqual(1)
+    expect(store.loaded).toBe(true)
+    expect(wrapper.find('[data-testid="artifact-panel"]').exists()).toBe(true)
+    // 面板只渲染 report/code_output（listFixture 两行；file_gen 条目归轮级 GeneratedFileZone）
+    expect(wrapper.findAll('[data-testid="artifact-row"]')).toHaveLength(2)
+  })
 })

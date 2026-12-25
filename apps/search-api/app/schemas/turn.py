@@ -20,7 +20,12 @@ from pydantic import BaseModel, Field, model_serializer
 from app.schemas.common import SearchMode, TurnStatus
 from app.schemas.thread import ThreadCreate
 
-StageKey = Literal["rewrite", "search", "read", "reflect", "plan", "write", "code_exec"]
+# §2.5 stage_key 枚举 +file_gen（api.md v1.63，REQ-075——批次 2 图/State 面已接、本
+# DTO 投影面批次 3 补齐；缺该值会让 §2.5 终态对账端点对文件生成轮整体 500，
+# e2e test_fast_filegen_contract 真跑实证；frontend api.d.ts StageKey 镜像已含）
+StageKey = Literal[
+    "rewrite", "search", "read", "reflect", "plan", "write", "code_exec", "file_gen"
+]
 StageStatus = Literal["running", "done", "failed"]
 SourceType = Literal["web", "kb"]
 # v1.38 起 +timeout（B22 批次 2 契约钉正批——审批等待超时静默收口值，api.md §2.5；
@@ -314,12 +319,19 @@ class TurnDetail(BaseModel):
     memory_hits: dict[str, Any] = Field(
         default_factory=lambda: {"profile_used": False, "items": []}
     )
+    # §2.5 artifacts 可选数组（v1.63 增，M7 REQ-075）：轮级生成文件清单五键 briefs
+    # {artifact_id, artifact_type:"file_gen", filename, content_type, size_bytes}——
+    # 自 turn_events done 帧 artifacts 重建（落库随 done 既有子集，单元⑤发射面）；
+    # 非文件轮/shadow 轮/失败轮键整体省略（serializer 弹 None 键——不置 null 不置
+    # 空数组，键可省口径同 approval/errors）；A63⑦ 刷新/回看恢复依据（前端
+    # GeneratedFileZone done/reconcile 双源之 REST 源——api.d.ts v1.63/64 已镜像）
+    artifacts: list[dict[str, Any]] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_awaiting_ms_optional(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if isinstance(data, dict):
-            for optional_key in ("awaiting_ms", "approval", "errors", "attached_images", "vision"):
+            for optional_key in ("awaiting_ms", "approval", "errors", "attached_images", "vision", "artifacts"):
                 if data.get(optional_key) is None:
                     data.pop(optional_key, None)
         return data

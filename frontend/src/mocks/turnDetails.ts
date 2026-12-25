@@ -7,8 +7,10 @@
  * direct 完成态（§9 v1.15 fixture②——sources=[]/images=[]/stages 仅 rewrite+write 两节点）、
  * B14 兜底收束轮 digest/partial 两形态 + politics 拒答轮（api.md §7.4 v1.25 兜底收束形态，
  * PRD A51 五条 GWT / §9 v1.29 fixture——B14 测试资产增补批）。
+ * M7 文件生成三态回看样例（api.md §7.4 快速模式文件生成形态 v1.63/v1.64 / §9 v1.56 fixture，
+ * REQ-077——成功 artifacts/失败 errors 子因/shadow 对照三面；§9 v1.57 fixture 增补批）。
  */
-import type { ApprovalPreview, TurnDetail } from '@/types/api'
+import type { ApprovalPreview, ArtifactBrief, TurnDetail } from '@/types/api'
 
 export const THREAD_ID_FAST = '7d2f0a1e-1c3b-4e5a-9d8f-0a1b2c3d4e5f'
 export const TURN_ID_FAST = 'c31b9d74-2a41-4f6e-b3c2-5d6e7f809a1b'
@@ -18,6 +20,7 @@ export const TURN_ID_DIRECT = 'f6a7b8c9-0d1e-4f2a-b3c4-5d6e7f809a2c'
 export const TURN_ID_FALLBACK_DIGEST = 'b14d1e5a-7c90-4f11-9a01-5d6e7f809a3d'
 export const TURN_ID_FALLBACK_PARTIAL = 'b14d2f6b-8d01-4f22-a112-6e7f809ab4e0'
 export const TURN_ID_POLITICS = 'b14d3a7c-9e12-4f33-b223-7f809ab4e5f1'
+export const TURN_ID_FILEGEN = 'f7e6d5c4-3b2a-4901-8cde-5f6a7b8c9d0e'
 
 /**
  * politics 拒答话术（api.md §7.4 v1.25：Nacos `common.safety_reply` politics 段的
@@ -435,4 +438,156 @@ export const turnDetailFastNoHit: TurnDetail = {
   ...turnDetailFastCompleted,
   approval: { status: 'no_hit', verdict: 'no_hit' as const },
   awaiting_ms: 0,
+}
+
+/* ==================== M7 文件生成回看样例（api.md §2.5 v1.63 artifacts / v1.64 子因，§9 v1.56/57 fixture） ==================== */
+
+/**
+ * 失败固定类别话术样例（api.md §7.4 v1.63 失败形态 detail——子因 exec_timeout 的服务端话术位；
+ * SSE stage(file_gen,failed).detail 与 2.5 stages[].detail 双源共用本常量，fixture 互洽断言锚）。
+ */
+export const FILEGEN_FAILED_DETAIL = '文件生成失败：沙箱执行超时'
+
+/** 轮级生成文件条目（ArtifactBrief 冻结五键——SSE done.artifacts 与 2.5 artifacts 双源共用） */
+export const fileGenArtifactFixture: ArtifactBrief = {
+  artifact_id: 'f7e60001-0000-4000-8000-000000000001',
+  artifact_type: 'file_gen',
+  filename: '方案对比表_20261223-1430.xlsx',
+  content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  size_bytes: 24576,
+}
+
+/**
+ * 文件生成成功回看态（api.md §2.5 v1.63 artifacts 可选键 + stages[].extra.file_gen_intent 留痕
+ * v1.63/§7.4 v1.64——轮级 GeneratedFileZone 回看渲染样例）：正文照常 completed、followups 恒
+ * null（REQ-076 文件轮抑制）、file_gen 帧行 detail=「已生成 1 个文件」（api.md §7.4 逐字）。
+ */
+export const turnDetailFileGenCompleted: TurnDetail = {
+  turn_id: TURN_ID_FILEGEN,
+  thread_id: THREAD_ID_FAST,
+  mode: 'fast',
+  status: 'completed',
+  query: '把上面的对比整理成 Excel 给我',
+  query_lang: 'zh',
+  rewritten_queries: ['向量数据库对比整理 Excel 表格'],
+  parent_turn_id: null,
+  answer_md: '核心维度对比已就绪：部署形态、资源占用、过滤与混合检索、生态成熟度四个维度，含三家差异要点与分场景建议。',
+  sources: [
+    {
+      source_id: 'f00d0001-0000-4000-8000-000000000001',
+      ref_no: 1,
+      source_type: 'web',
+      title: 'LangGraph docs — Send API vs Router',
+      url: 'https://docs.langchain.com/langgraph/send-vs-router',
+      snippet: 'Send lets you fan out dynamically; Router picks a static branch...',
+      score: 0.9123,
+      snapshot_available: false,
+      kb_doc_id: null,
+    },
+  ],
+  images: [],
+  stages: [
+    { stage_key: 'rewrite', status: 'done', label: '改写意图', started_at: '2026-11-01T08:20:00Z', ended_at: '2026-11-01T08:20:01Z', duration_ms: 340, extra: { file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } } },
+    { stage_key: 'search', status: 'done', label: '并行搜索 1 个查询', started_at: '2026-11-01T08:20:01Z', ended_at: '2026-11-01T08:20:03Z', duration_ms: 1980, extra: undefined },
+    { stage_key: 'write', status: 'done', label: '综合中', started_at: '2026-11-01T08:20:03Z', ended_at: '2026-11-01T08:20:12Z', duration_ms: 8940, extra: undefined },
+    { stage_key: 'file_gen', status: 'done', started_at: '2026-11-01T08:20:12Z', ended_at: '2026-11-01T08:20:26Z', duration_ms: 14010, detail: '已生成 1 个文件', extra: undefined },
+  ],
+  degraded: false,
+  degraded_reason: null,
+  error: null,
+  usage: { prompt_tokens: 7420, completion_tokens: 410, total_tokens: 7830, cost_usd: 0.0078 },
+  duration_ms: 26000,
+  export_available: false,
+  created_at: '2026-11-01T08:20:00Z',
+  finished_at: '2026-11-01T08:20:26Z',
+  incognito: false,
+  cancel_reason: null,
+  followups: null,
+  // §2.5 v1.63：轮级生成文件清单——仅文件生成轮成功时有；五键冻结（ArtifactBrief）
+  artifacts: [{ ...fileGenArtifactFixture }],
+}
+
+/**
+ * 文件生成失败回看态（api.md §7.4 失败形态 + §2.5 v1.63 errors 诊断码值域 file_gen_failed）：
+ * 正文照常 completed 不置 degraded（OQ-65a）；errors[] 子因条目（TurnDiagnosticItem 白名单
+ * 三键——kind 七值不出 REST）；无 artifacts 键（失败轮键缺席不置 null/空数组）。
+ */
+export const turnDetailFileGenFailed: TurnDetail = {
+  turn_id: TURN_ID_FILEGEN,
+  thread_id: THREAD_ID_FAST,
+  mode: 'fast',
+  status: 'completed',
+  query: '把上面的对比整理成 Excel 给我',
+  query_lang: 'zh',
+  rewritten_queries: ['向量数据库对比整理 Excel 表格'],
+  parent_turn_id: null,
+  answer_md: '核心维度对比已就绪：部署形态、资源占用、过滤与混合检索、生态成熟度四个维度，含三家差异要点与分场景建议。',
+  sources: [
+    {
+      source_id: 'f00d0001-0000-4000-8000-000000000001',
+      ref_no: 1,
+      source_type: 'web',
+      title: 'LangGraph docs — Send API vs Router',
+      url: 'https://docs.langchain.com/langgraph/send-vs-router',
+      snippet: 'Send lets you fan out dynamically; Router picks a static branch...',
+      score: 0.9123,
+      snapshot_available: false,
+      kb_doc_id: null,
+    },
+  ],
+  images: [],
+  stages: [
+    { stage_key: 'rewrite', status: 'done', label: '改写意图', started_at: '2026-11-01T08:20:00Z', ended_at: '2026-11-01T08:20:01Z', duration_ms: 340, extra: { file_gen_intent: { needs: true, kind: 'xlsx', mode: 'enforce' } } },
+    { stage_key: 'search', status: 'done', label: '并行搜索 1 个查询', started_at: '2026-11-01T08:20:01Z', ended_at: '2026-11-01T08:20:03Z', duration_ms: 1980, extra: undefined },
+    { stage_key: 'write', status: 'done', label: '综合中', started_at: '2026-11-01T08:20:03Z', ended_at: '2026-11-01T08:20:12Z', duration_ms: 8940, extra: undefined },
+    { stage_key: 'file_gen', status: 'failed', started_at: '2026-11-01T08:20:12Z', ended_at: '2026-11-01T08:20:24Z', duration_ms: 12030, detail: FILEGEN_FAILED_DETAIL, extra: undefined },
+  ],
+  degraded: false,
+  degraded_reason: null,
+  error: null,
+  errors: [{ code: 'file_gen_failed', stage: 'file_gen', count: 1 }],
+  usage: { prompt_tokens: 7420, completion_tokens: 410, total_tokens: 7830, cost_usd: 0.0078 },
+  duration_ms: 24000,
+  export_available: false,
+  created_at: '2026-11-01T08:20:00Z',
+  finished_at: '2026-11-01T08:20:24Z',
+  incognito: false,
+  cancel_reason: null,
+  followups: null,
+  // 失败轮：artifacts 键整体缺席（不置 null、不置空数组——api.md §2.5 v1.63 键可省口径）
+}
+
+/**
+ * shadow 对照回看态（api.md §7.4 v1.63 shadow 留痕——intent.needs=true 但零 stage(file_gen)
+ * 帧行、无 artifacts 键）：fileGenState=idle / fileGenActive=false 口径的 2.5 权威对照面
+ * （FollowupChips 互斥不误伤 shadow 轮的 fixture 锚）。
+ */
+export const turnDetailFileGenShadow: TurnDetail = {
+  turn_id: TURN_ID_FILEGEN,
+  thread_id: THREAD_ID_FAST,
+  mode: 'fast',
+  status: 'completed',
+  query: '把上面的对比整理成 Excel 给我',
+  query_lang: 'zh',
+  rewritten_queries: ['向量数据库对比整理 Excel 表格'],
+  parent_turn_id: null,
+  answer_md: '核心维度对比已就绪：部署形态、资源占用、过滤与混合检索、生态成熟度四个维度。',
+  sources: [],
+  images: [],
+  stages: [
+    { stage_key: 'rewrite', status: 'done', label: '改写意图', started_at: '2026-11-01T08:20:00Z', ended_at: '2026-11-01T08:20:01Z', duration_ms: 340, extra: { file_gen_intent: { needs: true, kind: 'pdf', mode: 'shadow' } } },
+    { stage_key: 'write', status: 'done', label: '综合中', started_at: '2026-11-01T08:20:01Z', ended_at: '2026-11-01T08:20:08Z', duration_ms: 6900, extra: undefined },
+  ],
+  degraded: false,
+  degraded_reason: null,
+  error: null,
+  usage: { prompt_tokens: 6210, completion_tokens: 350, total_tokens: 6560, cost_usd: 0.0065 },
+  duration_ms: 8000,
+  export_available: false,
+  created_at: '2026-11-01T08:20:00Z',
+  finished_at: '2026-11-01T08:20:08Z',
+  incognito: false,
+  cancel_reason: null,
+  followups: ['按刚才的表格补一列部署成本', '生成一份 PDF 版本的速览'],
+  // shadow 轮：无 artifacts 键、无 file_gen 帧行——普通 fast 轮行为（followups 照常）
 }

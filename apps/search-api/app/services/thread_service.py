@@ -351,7 +351,10 @@ class ThreadService(BaseService):
           memory_events 会撞 job_id FK 被 best-effort WARN 吞掉，completed 任务的
           usage/candidates/applied 随线程删除不可恢复；既有 memory_events 行保留但
           job_id 被 SET NULL（到任务溯源断开）；
-        - MinIO 对象 best-effort 前缀清理（D-04）：失败只 WARN 不回滚（object_cleanup）。
+        - MinIO 对象 best-effort 前缀清理（D-04）：失败只 WARN 不回滚（object_cleanup）；
+        - 沙箱产物目录 best-effort 整删（M7/OQ-71，0025 起 artifacts.turn_id FK
+          CASCADE 与本清理配套）：`{SANDBOX_ARTIFACTS_DIR}/threads/{thread_id}/`——
+          失败不阻断删除、不回滚、不置错误，仅落日志。
         归档态线程可直接删除（归档不是「进行中」）。
 
         锁语义（评审 P2）：归属读取取线程行级排他锁（`for_update=True`）——与
@@ -406,6 +409,10 @@ class ThreadService(BaseService):
                 await self._object_purger.purge_turn_images(
                     user_id=user_uuid, turn_ids=turn_ids
                 )
+            # M7 批次 2（REQ-075/OQ-71）：沙箱产物目录整删——DB 行随 0025 turn_id
+            # FK CASCADE 回收，物理文件经此 best-effort 清理（缺目录=无产物线程
+            # no-op；失败只 WARN，见外层 except）
+            await self._object_purger.purge_sandbox_artifacts(thread_id=str(thread.id))
         except Exception as exc:  # noqa: BLE001 —— best-effort 边界：吞异常落 WARN
             BusinessLog(
                 message=f"线程对象清理失败（best-effort，孤儿对象挂二期治理）：{exc}",

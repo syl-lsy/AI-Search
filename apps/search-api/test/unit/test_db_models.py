@@ -609,8 +609,11 @@ def test_snapshots_indexes():
 
 
 def test_artifacts_columns():
-    """artifacts 逐列 DDL（§1.9 契约 SQL 原文）：thread_id FK CASCADE（产物按线程
-    组织 REQ-024）/ turn_id 可空 FK 无动作（report 导出关联轮次）。"""
+    """artifacts 逐列 DDL（§1.9 契约 SQL 原文 + v1.42 迁移判定）：thread_id FK
+    CASCADE（产物按线程组织 REQ-024）/ turn_id 可空 FK **CASCADE**（0025_m7_filegen
+    治本：delete_thread 先删 turns 的显式级联链下无级联动作时线程带产物行删除撞
+    artifacts_turn_id_fkey → 500）/ content_type **varchar(120)**（0025/OQ-70：
+    xlsx/docx 标准 MIME 名 65/71 字符超 64）。"""
     artifacts = _table("artifacts")
     assert [c.name for c in artifacts.columns] == [
         "id",
@@ -635,7 +638,7 @@ def test_artifacts_columns():
     assert _col(artifacts, "thread_id").nullable is False
 
     fk_turn = _fk(artifacts, "turn_id")
-    assert fk_turn.target_fullname == "turns.id" and fk_turn.ondelete is None
+    assert fk_turn.target_fullname == "turns.id" and fk_turn.ondelete == "CASCADE"  # 0025 起（原 NO ACTION）
     assert _col(artifacts, "turn_id").nullable is True
 
     artifact_type = _col(artifacts, "artifact_type")
@@ -653,7 +656,7 @@ def test_artifacts_columns():
     assert isinstance(size_bytes.type, BigInteger) and size_bytes.nullable is False
 
     content_type = _col(artifacts, "content_type")
-    assert isinstance(content_type.type, String) and content_type.type.length == 64
+    assert isinstance(content_type.type, String) and content_type.type.length == 120  # 0025/OQ-70 宽化（xlsx/docx 标准 MIME 名 65/71 字符）
     assert content_type.nullable is False and content_type.server_default is None
 
     _assert_tz_now(_col(artifacts, "created_at"))

@@ -31,6 +31,18 @@ export interface RenderedMarkdown {
 export interface RenderOptions {
   /** 标题 id 命名空间（多轮同页去重；如 turn id 短前缀） */
   headingPrefix?: string
+  /**
+   * 代码块操作钮文案（复制/下载按钮的 aria-label 与 title；i18n 由消费面注入——renderer
+   * 为纯渲染逻辑不依赖 i18n 实例）。提供时 answer 通道在净化后注入代码块 chrome（头条+
+   * 操作钮）；缺省不注入（渲染形态与既有契约逐字节一致）。
+   */
+  codeBlockLabels?: CodeBlockLabels
+}
+
+/** 代码块操作钮文案（消费面从 i18n 词表取值传入） */
+export interface CodeBlockLabels {
+  copy: string
+  download: string
 }
 
 /**
@@ -194,13 +206,150 @@ function postProcessSanitized(sanitizedHtml: string, prefix: string): HeadingHos
   return { html, headings }
 }
 
+/**
+ * 代码块 chrome（净化后处理第二段，与标题 id 注入同一模式——临时 DOM、自产常量标记、
+ * 零净化白名单变更、零注入面；仅 answer 通道消费，thinking 通道不注入）：
+ * 遍历 `pre > code`（仅块级，行内 code 不动），把 pre 包进 div.code-block 容器 + 头部条
+ * （左侧语言标签、右侧复制/下载两按钮）。交互由消费面（AnswerRenderer）经事件委托处理。
+ *
+ * 安全边界：
+ *   - 按钮内容全部为模块自产常量（内联 SVG，无任何源内容插值）；
+ *   - 语言名来自 md fence 围栏（源内容），经 sanitizeCodeLang 白名单校验后才进
+ *     textContent（非 HTML 插值），异常围栏串一律省略标签；
+ *   - 注入发生在 DOMPurify 净化之后，不回流白名单通道。
+ */
+
+/** 语言标签白名单：仅有限字符集放行（杜绝异常围栏串进入标记）；32 字符长度帽 */
+const CODE_LANG_PATTERN = /^[a-zA-Z0-9_+#-]{1,32}$/
+
+/** 语言→扩展名映射（下载命名；键统一小写比对——缺省由消费面回落 snippet.txt） */
+const LANG_EXT_MAP: Record<string, string> = {
+  py: 'py', python: 'py',
+  js: 'js', javascript: 'js', jsx: 'jsx',
+  ts: 'ts', typescript: 'ts', tsx: 'tsx',
+  json: 'json',
+  bash: 'sh', sh: 'sh', shell: 'sh', zsh: 'sh',
+  html: 'html', xml: 'xml',
+  css: 'css', scss: 'scss', less: 'less',
+  sql: 'sql',
+  go: 'go', golang: 'go',
+  rs: 'rs', rust: 'rs',
+  java: 'java', kotlin: 'kt', kt: 'kt',
+  rb: 'rb', ruby: 'rb',
+  php: 'php', swift: 'swift',
+  c: 'c', cpp: 'cpp', 'c++': 'cpp',
+  cs: 'cs', csharp: 'cs', 'c#': 'cs',
+  yaml: 'yml', yml: 'yml',
+  md: 'md', markdown: 'md',
+  txt: 'txt', text: 'txt', plaintext: 'txt',
+  diff: 'diff', toml: 'toml', ini: 'ini',
+}
+
+/**
+ * 围栏语言白名单校验：通过 → 原样返回（展示用），否则 null（标签省略）。
+ * 导出供消费面（下载命名）复用同一判定。
+ */
+export function sanitizeCodeLang(raw: string): string | null {
+  const lang = raw.trim()
+  return CODE_LANG_PATTERN.test(lang) ? lang : null
+}
+
+/** 语言→扩展名（键小写归一）：命中映射表用映射值；未命中回落白名单通过的语言串本身
+ *  （小写归一——CODE_LANG_PATTERN 不含 `.`/`/`，作扩展名无路径风险，评审 P2 #2）；
+ *  白名单越界/空返回 null——消费面回落 snippet.txt */
+export function extForLang(lang: string): string | null {
+  const key = lang.trim().toLowerCase()
+  const mapped = LANG_EXT_MAP[key]
+  if (mapped !== undefined) return mapped
+  return sanitizeCodeLang(key)
+}
+
+/** 从 code 元素提取 language-* 围栏语言（白名单校验后返回；无/非法返回 null） */
+export function codeLangOf(codeEl: Element): string | null {
+  for (const cls of Array.from(codeEl.classList)) {
+    if (cls.startsWith('language-')) return sanitizeCodeLang(cls.slice('language-'.length))
+  }
+  return null
+}
+
+/** 操作钮内联 SVG（模块自产常量——stroke 属性内联自持，不依赖全局图标类） */
+export const CODE_BLOCK_ICONS = {
+  copy:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="9" y="9" width="11" height="11" rx="2"/>' +
+    '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  copied:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polyline points="20 6 9 17 4 12"/></svg>',
+  download:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
+    '<polyline points="7 10 12 15 17 10"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+  fail:
+    // 失败反馈态图标（叉形——模块自产常量，零源内容插值面；复制/下载失败共用）
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/>' +
+    '<line x1="9" y1="9" x2="15" y2="15"/></svg>',
+} as const
+
+function makeActionButton(action: 'copy' | 'download', label: string): HTMLButtonElement {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'code-block-btn'
+  btn.dataset.codeAction = action
+  btn.setAttribute('aria-label', label)
+  btn.setAttribute('title', label)
+  btn.setAttribute('data-testid', `code-${action}`)
+  btn.innerHTML = action === 'copy' ? CODE_BLOCK_ICONS.copy : CODE_BLOCK_ICONS.download // 自产常量
+  return btn
+}
+
+function injectCodeBlockChrome(html: string, labels: CodeBlockLabels): string {
+  if (typeof document === 'undefined') return html
+  const host = document.createElement('div')
+  host.innerHTML = html
+  for (const pre of Array.from(host.querySelectorAll('pre'))) {
+    const code = pre.querySelector(':scope > code')
+    if (!code) continue
+    const wrapper = document.createElement('div')
+    wrapper.className = 'code-block'
+    pre.replaceWith(wrapper)
+    const bar = document.createElement('div')
+    bar.className = 'code-block-bar'
+    const lang = codeLangOf(code)
+    if (lang !== null) {
+      const tag = document.createElement('span')
+      tag.className = 'code-block-lang'
+      tag.textContent = lang // textContent 承载（白名单校验后的围栏语言），零 HTML 插值
+      bar.appendChild(tag)
+    }
+    const actions = document.createElement('div')
+    actions.className = 'code-block-actions'
+    actions.appendChild(makeActionButton('copy', labels.copy))
+    actions.appendChild(makeActionButton('download', labels.download))
+    bar.appendChild(actions)
+    wrapper.appendChild(bar)
+    wrapper.appendChild(pre)
+  }
+  const out = host.innerHTML
+  host.remove()
+  return out
+}
+
 /** answer 通道：markdown-it 渲染 → DOMPurify 净化 → 标题 id 注入（锚点定位目标；
- *  headings 上抛消费面已随「锚点只保留用户问题」（2026-11-14 修复项③）移除） */
+ *  headings 上抛消费面已随「锚点只保留用户问题」（2026-11-14 修复项③）移除）；
+ *  提供 codeBlockLabels 时再注入代码块 chrome（复制/下载操作面，净化后自产标记） */
 export function renderAnswerMarkdown(source: string, options: RenderOptions = {}): RenderedMarkdown {
   const prefix = options.headingPrefix ?? 'a'
   // DOMPurify 3.4 返回类型 string | TrustedHTML（TrustedTypes 环境）——统一归一为 string
   const sanitized = String(DOMPurify.sanitize(answerMd.render(source), SANITIZE_OPTIONS))
-  return postProcessSanitized(sanitized, prefix)
+  const { html, headings } = postProcessSanitized(sanitized, prefix)
+  const labels = options.codeBlockLabels
+  return { html: labels ? injectCodeBlockChrome(html, labels) : html, headings }
 }
 
 /** thinking 通道：收窄白名单（F3——无 img 无 a）；不解析 [n]、不产标题 id（§3 thinking 行口径） */

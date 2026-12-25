@@ -47,6 +47,9 @@ _EXEMPT_CALL_SITES: dict[str, dict[str, str]] = {
     "deep_code_exec": {
         "_generate_code": "code_exec 代码生成调用（沙箱执行技术面），非答案/计划产出面",
     },
+    "fast_file_gen": {
+        "_generate_script": "file_gen 脚本生成调用（沙箱执行技术面——deep_code_exec._generate_code 同类先例），非答案/计划产出面",
+    },
     "safety_check": {
         "_classify": "输入安全 grey 分类调用（Layer 1），非评估对象",
     },

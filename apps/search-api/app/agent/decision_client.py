@@ -46,6 +46,7 @@ from typing import Any
 import httpx
 
 from app.agent.guards import is_connection_failure
+from app.agent.context.time_anchor import render_time_block
 from app.agent.prompts import PROMPTS_DATA_ID, load_builtin_prompt
 from app.config_center import get_asset_center
 from app.core.config import langfuse_settings, litellm_settings
@@ -312,23 +313,26 @@ def resolve_shadow_collect() -> bool:
 
 
 def build_state_text(query: str, history: Any) -> str:
-    """判定输入装配：query 全文 + recall 判定语境的近轮历史摘编。
+    """判定输入装配：时间锚（最前置一行）+ query 全文 + recall 判定语境的近轮历史摘编。
 
     历史条目形态与 rewrite 历史通道一致（TurnRunner 注入 {q, a_head}）——决策步骤
     单查共享行集派生、不新增 SQL（ARCH §6.5）。空历史仅 query 全文（回顾类护栏：
     无历史可回顾时 recall 判据自然不命中，判据侧护栏在 questions_json criteria）。
+    REQ-078 L2：时间锚复用 `render_time_block` 单一事实源——decision 需知道今天
+    几号才能判纯日历/时间推算题 direct。
     """
     text = str(query or "")
-    if not isinstance(history, list):
-        return text
-    blocks = [
-        f"Q: {item.get('q', '')}\nA: {item.get('a_head', '')}"
-        for item in history
-        if isinstance(item, Mapping)
-    ]
-    if not blocks:
-        return text
-    return f"{text}\n\n近轮对话历史摘编（供回顾/重复提问判定参考）：\n" + "\n".join(blocks)
+    if isinstance(history, list):
+        blocks = [
+            f"Q: {item.get('q', '')}\nA: {item.get('a_head', '')}"
+            for item in history
+            if isinstance(item, Mapping)
+        ]
+        if blocks:
+            text = f"{text}\n\n近轮对话历史摘编（供回顾/重复提问判定参考）：\n" + "\n".join(
+                blocks
+            )
+    return f"{render_time_block()}\n{text}"
 
 
 # ---- 响应解析（answers → 四字段 + 逐字段阈值闸）----

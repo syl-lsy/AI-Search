@@ -119,10 +119,18 @@ def _state(**overrides: Any) -> dict[str, Any]:
     return state
 
 
-def test_fast_rewrite_render_prompt_no_vision_byte_identical() -> None:
-    """无图轮 `_render_prompt` 与现状 golden 逐字节（vision_note 键恒传空串零字节）。"""
+def test_fast_rewrite_render_prompt_no_vision_byte_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无图轮 `_render_prompt` 与现状 golden 逐字节（vision_note 键恒传空串零字节）。
+
+    REQ-078（nacos-config v1.74）同步更新：模板新增 {{time_block}} 实时时间锚占位符，
+    golden 变量表同传固定时钟块（本测试锁的是 vision_note 空串零字节，时间锚由
+    test_time_block_injection.py 单独锁）。"""
     from app.agent.prompts import render_prompt, resolve_prompt
 
+    time_block = "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。"
+    monkeypatch.setattr(fast_rewrite, "render_time_block", lambda: time_block)
     golden = render_prompt(
         resolve_prompt("fast.rewrite"),
         {
@@ -131,6 +139,7 @@ def test_fast_rewrite_render_prompt_no_vision_byte_identical() -> None:
             "memory_hints": "",
             "history": "",
             "query": "鸡心倒吊是什么鱼？",
+            "time_block": time_block,
         },
     )
     now = fast_rewrite._render_prompt(_state(), "zh")
@@ -161,9 +170,14 @@ def test_fast_rewrite_render_prompt_old_template_ignores_vision_key() -> None:
     assert custom.endswith(block)  # 新模板占位符尾附
 
 
-def test_deep_planner_render_prompt_no_vision_byte_identical() -> None:
+def test_deep_planner_render_prompt_no_vision_byte_identical(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-078（nacos-config v1.74）同步更新：golden 变量表同传固定时钟块（见上测注）。"""
     from app.agent.prompts import render_prompt, resolve_prompt
 
+    time_block = "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。"
+    monkeypatch.setattr(deep_planner, "render_time_block", lambda: time_block)
     golden = render_prompt(
         resolve_prompt("deep.planner"),
         {
@@ -172,6 +186,7 @@ def test_deep_planner_render_prompt_no_vision_byte_identical() -> None:
             "memory_hints": "",
             "history": "",
             "query": "鸡心倒吊是什么鱼？",
+            "time_block": time_block,
         },
     )
     assert deep_planner._render_prompt(_state(), 3) == golden

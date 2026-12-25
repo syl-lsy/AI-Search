@@ -71,7 +71,7 @@ def emit_stage(
     detail: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> None:
-    """发射 stage 信号（stage_key：rewrite|search|read|reflect|plan|write|code_exec）。
+    """发射 stage 信号（stage_key：rewrite|search|read|reflect|plan|write|code_exec|file_gen）。
 
     label/progress/detail/extra 为 §7.2 stage 可选业务字段（B3 rewrite 起 extra 用于
     兜底留痕与 memory_directive 留档）；TurnRunner 吸收 progress/detail/extra 进

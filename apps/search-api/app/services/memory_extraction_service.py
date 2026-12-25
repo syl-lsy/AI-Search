@@ -70,6 +70,7 @@ from app.services.base import BaseService
 from app.services.memory_service import (
     _PII_EXT_PATTERN_TIMEOUT_S,
     _PII_SCAN_MAX_CHARS,
+    _PROFILE_MAX_TOKENS_DEFAULT,
     _compile_ext_patterns,
     _memory_spec,
     load_spec_payload,
@@ -1373,7 +1374,9 @@ class MemoryExtractionService(BaseService):
             else ""
         )
         profile_max_tokens = int(
-            _memory_spec(self._spec()).get("profile_max_tokens", 300)
+            _memory_spec(self._spec()).get(
+                "profile_max_tokens", _PROFILE_MAX_TOKENS_DEFAULT
+            )
         )
         prompt = render_prompt(
             resolve_prompt("memory.profile_update"),

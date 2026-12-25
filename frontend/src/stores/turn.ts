@@ -39,14 +39,16 @@ import { approveTurn, regenerateTurn, sendTurnFeedback } from '@/api/turns'
 import { i18n } from '@/i18n'
 import { CONTENT_SAFETY_ERROR_CODE } from '@/constants/errors'
 import { toast } from '@/composables/toast'
-import { isRecord } from '@/utils/guards'
+import { isArtifactBrief, isRecord } from '@/utils/guards'
 import { closeTurnStream, subscribeTurn } from '@/sse/turnStream'
 import type { TurnStreamState } from '@/sse/turnStream'
 import { usePrefsStore } from '@/stores/prefs'
+import { useArtifactStore } from '@/stores/artifact'
 import type {
   ApprovalChoice,
   ApprovalPreview,
   AskMode,
+  ArtifactBrief,
   AttachedImage,
   CancelReason,
   CancelTurnData,
@@ -151,6 +153,9 @@ export interface ReselectOverride {
   reselectOf: string
 }
 
+/** M7 轮级文件生成区状态（frontend-api.md §4 turnStore 行 v1.56 四值；与 StageStatus running/done/failed 同名恒等投影） */
+export type FileGenState = 'idle' | 'running' | 'done' | 'failed'
+
 /** 每轮状态投影（§4 turnStore 行字段 + 派生展示字段） */
 export interface TurnState {
   turnId: string
@@ -250,6 +255,27 @@ export interface TurnState {
    * （SSE 无对应事件）；与 images（A6 检索配图）语义互斥（T15）。
    */
   attachedImages?: AttachedImage[] | null
+  /**
+   * M7 轮级生成文件区状态（v1.56 增，REQ-077；frontend-api.md §4 turnStore 行 v1.56）：
+   * `'idle'|'running'|'done'|'failed'`。写入面：stage(file_gen) 帧四态就地映射（§3 stage 行
+   * v1.56，枚举与 StageStatus 同名恒等投影）；done.artifacts 键存在且非空 → 'done'，
+   * 键缺席不改既有态（api.md §7.4 失败形态 done(finish=completed) 无 artifacts 键——failed
+   * 保持）；终态收口（P2 #4 清偿）：done(finish=canceled/failed) 时 running 悬挂态收口
+   * 'idle'（spinner 不跨终态存活；段自身 failed 不变）；reconcile 自 2.5
+   * artifacts/stages/errors 三源回写（失败判据=errors[] 子因枚举条目 code=file_gen_failed，
+   * 非 stage detail 文案解析；终态轮 running 残行权威回落 'idle'）。
+   */
+  fileGenState: FileGenState
+  /** 轮级生成文件清单（api.md §7.2/§2.5 v1.63 ArtifactBrief 冻结五键；源=SSE done + reconcile() 2.5 artifacts 双源，Array 守卫+isArtifactBrief 逐项过滤、非法静默丢弃） */
+  generatedFiles: ArtifactBrief[]
+  /**
+   * 渲染互斥派生（v1.56 §5 FollowupChips 行：渲染条件新增 `!turn.fileGenActive` 双保险）。
+   * 口径钉注：主判据=该轮时间线存在 stage(file_gen) 帧。契约字面「stage(file_gen,*) 出现
+   * 或 file_gen_intent.needs」按 REQ-076 shadow 语义收窄——shadow 轮 intent.needs=true 但
+   * 零 stage(file_gen) 帧（零行为零渲染），fileGenActive 恒 false，互斥判读不误伤 shadow 轮
+   * followups；enforce 轮 needs=true 必有 stage(file_gen) 帧到达，帧判据天然覆盖。
+   */
+  fileGenActive: boolean
 }
 
 function seedTurnState(init: {
@@ -293,6 +319,9 @@ function seedTurnState(init: {
     awaitingMs: null,
     rewrittenQueries: null,
     attachedImages: null,
+    fileGenState: 'idle',
+    generatedFiles: [],
+    fileGenActive: false,
   }
 }
 
@@ -326,6 +355,26 @@ function stagesFromRecords(records: TurnDetail['stages']): TimelineStage[] {
       ...(record.extra !== undefined ? { extra: record.extra } : {}),
     }
   })
+}
+
+/**
+ * M7（v1.56 done 行「键存在且非空→写入」）：done/reconcile 共用的 artifacts 取数——
+ * Array 守卫 + isArtifactBrief 逐项过滤（§8.9⑥ 非法静默丢弃先例）；键缺席/非数组/
+ * 过滤后为空 → null=调用方不改该轮既有态（api.md §7.4 失败形态 done 无 artifacts 键）。
+ */
+function takeFileGenArtifacts(value: unknown): ArtifactBrief[] | null {
+  if (!Array.isArray(value)) return null
+  const briefs = value.filter((item) => isArtifactBrief(item))
+  return briefs.length > 0 ? briefs : null
+}
+
+/**
+ * M7：fileGenActive 派生重算（唯一口径=时间线存在 stage(file_gen) 帧——shadow 轮
+ * intent.needs=true 零帧不激活，口径钉注见 TurnState.fileGenActive）。调用点=stage(file_gen)
+ * 帧派发与 reconcile stages 重建两处（帧集变化的唯一来源）。
+ */
+function refreshFileGenActive(turn: TurnState): void {
+  turn.fileGenActive = turn.stages.some((s) => s.stage_key === 'file_gen')
 }
 
 /** 段序簿记确保：返回该 stage_key 当前段序（缺省 0，不推进） */
@@ -614,6 +663,12 @@ export const useTurnStore = defineStore('turn', () => {
         if (boundary && turn.runningSeg !== null) {
           delete turn.thinkingByStage[turn.runningSeg]
         }
+        // M7（v1.56 §3 stage 行四态映射）：file_gen 帧 running/done/failed → fileGenState
+        // 同名就地置位（FileGenState 与 StageStatus 枚举恒等）+ 互斥派生重算（帧集变化点）。
+        if (event.data.stage_key === 'file_gen') {
+          turn.fileGenState = event.data.status
+          refreshFileGenActive(turn)
+        }
         break
       }
       case 'token':
@@ -655,6 +710,34 @@ export const useTurnStore = defineStore('turn', () => {
         turn.cancelReason = event.data.cancel_reason ?? null
         turn.memorySaved = event.data.memory_saved ?? null
         turn.durationMs = event.data.duration_ms
+        // M7（v1.56 done 行）：artifacts 键存在且非空 → 写入 generatedFiles + 置 done +
+        // artifactStore 门控翻转（§4 artifactStore 行 v1.56——markArtifactsLocally 本地置
+        // hasArtifacts=true 并触发拉取，不等 ThreadDetail 重取）；键缺席/空/全畸形 →
+        // 不改既有态（api.md §7.4 失败形态 done(finish=completed) 无 artifacts 键——stage
+        // failed 态保持）。
+        const fileGenArtifacts = takeFileGenArtifacts(event.data.artifacts)
+        if (fileGenArtifacts !== null) {
+          turn.generatedFiles = fileGenArtifacts
+          turn.fileGenState = 'done'
+          useArtifactStore().markArtifactsLocally(turn.threadId)
+        }
+        // 终态收口（评审 P2 #4 清偿）：取消/失败轮无 artifacts 时 running 段态残留 = 永转
+        // spinner（区无法消失）。SSE done 帧值域=completed|degraded|canceled（api.md §7.2，
+        // 无 failed——轮级失败经 error+关流→reconcile 权威终态承载，见 reconcile 终态回落）；
+        // 故判据取负空间=「非成功收束 finish」：canceled 收口 'idle'，completed/degraded 保持
+        // 既有态（键缺席不改既有态先例——file_gen 段自身 failed 态不变）；上游契约回归若出现
+        // finish=failed 亦落收口（运行时防线——镜像为静态类型不拦运行时，§8.9⑥）。带
+        // artifacts 轮上方 done 分支已置 'done'，不入此收口（成功路径零影响）。
+        const fileGenSurvivingFinish: readonly ('completed' | 'degraded' | 'canceled')[] = [
+          'completed',
+          'degraded',
+        ]
+        if (
+          !fileGenSurvivingFinish.includes(event.data.finish) &&
+          turn.fileGenState === 'running'
+        ) {
+          turn.fileGenState = 'idle'
+        }
         generatingThreadIds.value.delete(turn.threadId)
         // 记忆 toast 消费（frontend-api §3 派发表 done 行；REQ-031 + A55 GWT#1）：
         //  ① memory_pii_rejected=true（v1.32，恒 true 仅拦截轮出现）→ toast「含敏感信息，未记住」
@@ -1119,6 +1202,34 @@ export const useTurnStore = defineStore('turn', () => {
     // M4 批次 3（v1.49）：attached_images 对账回填（2.5 为唯一权威源，SSE 无对应事件）——
     // 无图轮键省略投影 null；带图轮四键数组按服务端 position 升序投影原样保留（数组序渲染）。
     turn.attachedImages = detail.attached_images ?? null
+    // M7（v1.56 §4 turnStore 行）：文件生成三字段对账双源（回看/刷新恢复通道）——
+    //   ① artifacts（2.5 可选键，仅成功轮有）→ generatedFiles + 'done'（Array 守卫+isArtifactBrief 过滤）；
+    //   ② 失败判据=errors[] 子因枚举条目 code=file_gen_failed（§4「失败原因取 §2.5 errors 中
+    //      file_gen_failed 条目」——子因枚举判据，非 stage detail 文案解析）→ 'failed'
+    //      （errors 权威兜底 file_gen 帧缺席的失败投影）；
+    //   ③ 两者皆无 → stages[] 最新 file_gen 帧行状态同名映射；REST 无任何 file_gen 证据 →
+    //      权威回落 'idle'（对账 REST 为准源，与 approval/followups 键省略权威覆盖同口径；
+    //      shadow 轮零帧零键恒 'idle'——intent 留痕键不激活）；终态轮 running 残行同样权威
+    //      回落 'idle'（P2 #4 清偿——spinner 不跨终态存活，运行中轮保持 running）。
+    //   互斥派生随 stages 重建后重算。artifactStore 门控翻转接线归 markArtifactsLocally 单元。
+    const reconciledFileGenArtifacts = takeFileGenArtifacts(detail.artifacts)
+    if (reconciledFileGenArtifacts !== null) {
+      turn.generatedFiles = reconciledFileGenArtifacts
+      turn.fileGenState = 'done'
+    } else if (detail.errors?.some((item) => item.code === 'file_gen_failed')) {
+      turn.fileGenState = 'failed'
+    } else {
+      const lastFileGenRow = [...turn.stages].reverse().find((s) => s.stage_key === 'file_gen')
+      // 权威回落补齐（评审 P2 #4 清偿）：终态轮（completed/degraded/failed/canceled）不可能
+      // 有真正 running 的段——取消/失败截断于 file_gen 执行中时 2.5 残留 running 行，同名
+      // 映射会投影成永转 spinner；终态权威回落 'idle'（区消失）。运行中轮对账保持 running。
+      const rowStatus = lastFileGenRow?.status
+      turn.fileGenState =
+        rowStatus !== undefined && !(rowStatus === 'running' && isTerminalStatus(detail.status))
+          ? rowStatus
+          : 'idle'
+    }
+    refreshFileGenActive(turn)
     // lastSeq/compactSeq/thinkingByStage 为传输层/流式域：REST 无对应字段一律保留（thinking
     // 仅自 2.5 stages[].thinking 键存在时回填——上方循环，键缺省不清空已收缓冲）
     markGenerating(turn.threadId, detail.status)

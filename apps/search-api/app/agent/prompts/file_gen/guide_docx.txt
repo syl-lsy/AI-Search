@@ -1,0 +1,25 @@
+【DOCX 技能指引（python-docx，镜像内实测可用——按此执行）】
+
+一、骨架：
+- from docx import Document；doc = Document() 新建空白文档；doc.save(路径) 保存为 .docx。
+- 文档顺序：主标题 → 正文各段 → 表格（如有）→ 文末「来源」小节。
+
+二、标题层级与段落：
+- 主标题 add_heading(文字, 0)（Title 级）；一级章节 level=1、二级 level=2、三级 level=3；Markdown 的 #/##/### 按层级对应转换。
+- 正文每段 add_paragraph(文字)；段内 **加粗** 标记可去除标记以纯文本呈现，也可拆分 run 并对加粗片段置 run.bold = True——两种都合规，优先保证文字内容零丢失。
+- 列表项（- / 1.）逐条转独立段落，保留其文字内容。
+
+三、中文默认字体（一次性设置，逐样式生效）：
+- python-docx 默认模板的中文字体未设置（由查看端决定）——对文档中实际用到的每个样式（Normal 与用到的各级 Heading）同时设置西文与中文（eastAsia）字体名：
+  from docx.oxml.ns import qn
+  style = doc.styles["Normal"]
+  style.font.name = "Noto Sans SC"
+  style.element.rPr.rFonts.set(qn("w:eastAsia"), "Noto Sans SC")
+- 标题样式（Heading 1~3）同法逐个设置——默认模板的 Heading 样式自带西文字体，不继承 Normal 的设置。
+- 字体名是引用不内嵌：查看端没有该字体时自动回退系统默认，不影响内容与结构，因此统一写 "Noto Sans SC" 即可，无需检测查看端字体。
+
+四、表格：
+- doc.add_table(rows=行数, cols=列数)，并设 table.style = "Table Grid"（默认模板内置样式，带边框）。
+- 单元格赋值用 cell.text = "字符串"（数字也转成字符串放入）；首行为表头，表头行各单元格文字加粗（对单元格内 run 置 bold=True）。
+
+五、失败语义：任何异常按外层任务要求向 stderr 打一行原因并以非零码退出；保存后自检文件存在且非空。

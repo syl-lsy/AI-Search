@@ -19,6 +19,7 @@ import { computed, ref } from 'vue'
 import UiIcon from '@/components/icons/UiIcon.vue'
 import AnswerActions from '@/components/answer/AnswerActions.vue'
 import ApprovalRecall from '@/components/answer/ApprovalRecall.vue'
+import GeneratedFileZone from '@/components/answer/GeneratedFileZone.vue'
 import IncognitoTurnBanner from '@/components/answer/IncognitoTurnBanner.vue'
 import FollowupChips from '@/components/answer/FollowupChips.vue'
 import MemoryAppliedBadge from '@/components/answer/MemoryAppliedBadge.vue'
@@ -108,6 +109,19 @@ const expanded = ref(false)
 const isLongQuestion = computed(
   () => props.turn.question.length > QUESTION_CLAMP_THRESHOLD || props.turn.question.includes('\n'),
 )
+
+/**
+ * M7 失败可读原因（§3 stage 行 v1.56/v1.57：stage(file_gen,failed) detail 固定类别话术直渲）：
+ * 取时间线最新 file_gen 行 detail（倒序扫描同 lastStageOf 先例——同 key 多段不锚首行）；
+ * detail 缺省 → 组件内回落 i18n 通用失败词条。
+ */
+const fileGenFailReason = computed<string | null>(() => {
+  for (let i = props.turn.stages.length - 1; i >= 0; i -= 1) {
+    const stage = props.turn.stages[i]
+    if (stage && stage.stage_key === 'file_gen') return stage.detail ?? null
+  }
+  return null
+})
 
 /* ---------- 问题 hover/focus 显隐（REQ-055：P1 hover+focus 双触发） ---------- */
 const qActionsVisible = ref(false)
@@ -261,6 +275,17 @@ const qActionsVisible = ref(false)
       />
     </div>
 
+    <!-- 轮级「生成文件」区（M7 REQ-077/A63；frontend-api.md §5 GeneratedFileZone 行）：
+         D1 落位=正文之后、操作行之前；非文件轮 idle 整块零渲染无空壳（A63①——v-if 门控，
+         组件内 done 零文件防御二次兜底）；与 FollowupChips 同层级互斥（下方 !fileGenActive） -->
+    <GeneratedFileZone
+      v-if="turn.fileGenState !== 'idle'"
+      :state="turn.fileGenState"
+      :files="turn.generatedFiles"
+      :thread-id="turn.threadId"
+      :fail-reason="fileGenFailReason"
+    />
+
     <!-- 回答底部操作行（REQ-056/A40）：随答案区常驻（流式中可见，操作对已产出内容生效）；
          rerun = 原问题原模式重发（emit 上抛 AnswerView 编排）、sources = 面板定位高亮；
          regenerate = 第 8 钮（v1.26 REQ-063，同轮原地重渲——不新增轮） -->
@@ -273,9 +298,12 @@ const qActionsVisible = ref(false)
     />
 
     <!-- followups（REQ-046）：操作行下方行列表（非空才渲染，FollowupChips 内部兜底过滤）；
-         点击 chip = 以该文本走既有追问流（emit('follow') → AnswerView） -->
+         点击 chip = 以该文本走既有追问流（emit('follow') → AnswerView）。
+         M7 v1.56（REQ-076/A62④）：文件生成轮服务端不发 followups（判定基于意图非结果——
+         失败轮同样抑制），FollowupChips 渲染条件追加 !turn.fileGenActive 双保险（§3 followups
+         行/§4 turnStore 行——shadow 轮 fileGenActive=false 不误伤，口径见 turn.ts 钉注） -->
     <FollowupChips
-      v-if="turn.followups !== null && turn.followups.length > 0"
+      v-if="turn.followups !== null && turn.followups.length > 0 && !turn.fileGenActive"
       :items="turn.followups"
       @follow="(q) => emit('follow', q)"
     />

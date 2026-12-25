@@ -15,10 +15,12 @@
  *   - in-flight 去重：在途窗口内的刷新重入合并为单次追加拉取（终态风暴收敛；
  *     挂起标记按目标线程追踪——过期响应返回不清其他线程的挂起补拉，收尾修复轮 F-C）；
  *   - 切线程竞态：响应到达时 threadId 已切 → 过期整包丢弃（不污染新线程态）。
+ *   - M7 门控翻转 markArtifactsLocally(tid)（v1.56 增，REQ-077/A63⑥）：SSE done.artifacts
+ *     非空 → 本地置 hasArtifacts=true + 触发 load（先翻转后刷新，不等 ThreadDetail 重取）。
  *
- * 边界注记（如实登记）：has_artifacts 投影唯一来源是 2.3 ThreadDetail——页内首轮新产出产物
- * （加载时 has_artifacts=false）不会翻转本地门控，面板待下一次进入线程（2.3 重取）出现；
- * 附属面口径下可接受，不做页内 2.3 轮询。
+ * 边界注记（v1.56 清偿原缺口）：「页内首轮新产出产物不翻转本地门控」曾为已知缺口（面板待
+ * 下一次进入线程才出现）——markArtifactsLocally 治本后，页内 done(artifacts) 即翻转+拉取；
+ * ThreadDetail 后续对账以服务端值为准（服务端此时亦为 true，无回翻窗口）。
  */
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
@@ -118,6 +120,21 @@ export const useArtifactStore = defineStore('artifact', () => {
     void load()
   }
 
+  /**
+   * M7 门控翻转（frontend-api.md §4 artifactStore 行 v1.56，REQ-077/A63⑥——上方「页内首轮
+   * 不翻转」边界缺口治本）：SSE done.artifacts 非空时由 turnStore done 派发调用——本地置
+   * hasArtifacts=true（先翻转，同步置位不等 ThreadDetail 重取）→ 触发 load()（后刷新）。
+   * 竞态保护：tid 与当前同步线程不匹配 → 不翻转（防旧线程 done 晚到污染当前线程门控）；
+   * 门控已 true → 幂等早退（不与 refreshOnTurnSettled 终态刷新叠加重复拉取）。ThreadDetail
+   * 后续对账以服务端值为准（服务端此时亦为 true，无回翻窗口——syncThread 权威覆盖不变）。
+   */
+  function markArtifactsLocally(tid: string): void {
+    if (threadId.value !== tid) return
+    if (hasArtifacts.value) return
+    hasArtifacts.value = true
+    void load()
+  }
+
   return {
     threadId,
     hasArtifacts,
@@ -127,6 +144,7 @@ export const useArtifactStore = defineStore('artifact', () => {
     failed,
     syncThread,
     refreshOnTurnSettled,
+    markArtifactsLocally,
     reset,
   }
 })

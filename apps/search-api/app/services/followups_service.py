@@ -141,13 +141,19 @@ def should_generate_followups(
     mode: str,
     status: str,
     answer_md: str | None,
+    file_gen_intent: bool = False,
 ) -> bool:
     """触发条件矩阵（api.md §7.2 followups 条目：四条件全部满足才生成）。
 
     `enabled=true` ∧ `mode=fast`（deep 永不触发）∧ `status=completed`（canceled/
     degraded/failed 不触发——取消/打断非故障、降级轮不产增强面）∧ `answer_md` 非空
-    （strip 后非空；空白答案视同空）。
+    （strip 后非空；空白答案视同空）∧ **非文件生成轮**（M7/REQ-076：`file_gen_intent`
+    =rewrite `needs_file_gen` 意图信号——文件生成轮不生成、不发射、不发起 followups
+    LLM 调用，且**判定基于意图而非结果**（生成失败轮同样抑制）；缺省 False=既有
+    四条件矩阵逐字节）。
     """
+    if file_gen_intent:
+        return False
     if not settings.enabled:
         return False
     if mode != "fast":

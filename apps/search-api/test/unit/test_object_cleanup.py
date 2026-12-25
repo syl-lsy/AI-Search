@@ -276,3 +276,88 @@ async def test_default_factory_constructs_client_from_settings(monkeypatch, log_
     # SecretStr 解包为明文后才交给 SDK（此处只断言类型，不落断言值——密钥不入产物）
     assert isinstance(seen["access_key"], str) and isinstance(seen["secret_key"], str)
     assert not [r for r in log_records if r["level"].name == "WARNING"]
+
+
+# ---- M7 批次 2（REQ-075/OQ-71）：沙箱产物目录删除（本机文件系统，非 MinIO）----
+# data-model.md §1.9 thread_id 行（v1.42）：删线程 best-effort 清理
+# `{SANDBOX_ARTIFACTS_DIR}/threads/{thread_id}/` 整目录——失败不阻断删除、不回滚、
+# 不置错误，仅落日志。目录读写走真实 tmp_path（本机 FS 单测，零网络零 MinIO）。
+
+
+_SIBLING_THREAD_ID = "aaaaaaaa-0000-4000-8000-000000000099"
+
+
+async def test_sandbox_purger_removes_thread_dir_only(tmp_path, monkeypatch):
+    """purge_sandbox_artifacts 删除 `threads/{thread_id}/` 整目录；他线程目录不动。"""
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "artifacts_dir", str(tmp_path))
+    mine = tmp_path / "threads" / THREAD_ID / "artifacts" / "turn0abc123"
+    mine.mkdir(parents=True)
+    (mine / "周报.pdf").write_bytes(b"%PDF-1.4")
+    sibling = tmp_path / "threads" / _SIBLING_THREAD_ID / "artifacts"
+    sibling.mkdir(parents=True)
+    (sibling / "keep.md").write_text("keep")
+
+    purger = MinioThreadObjectPurger()
+    await purger.purge_sandbox_artifacts(thread_id=THREAD_ID)
+
+    assert not (tmp_path / "threads" / THREAD_ID).exists()  # 本线程目录整删
+    assert (sibling / "keep.md").read_text() == "keep"  # 线程作用域不越界
+
+
+async def test_sandbox_purger_missing_dir_is_noop(tmp_path, monkeypatch):
+    """无产物线程（目录不存在）→ 静默 no-op：不抛、不凭空建目录。"""
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "artifacts_dir", str(tmp_path))
+
+    purger = MinioThreadObjectPurger()
+    await purger.purge_sandbox_artifacts(thread_id=THREAD_ID)  # 不抛
+
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_sandbox_purger_failure_logs_warn_without_raising(
+    tmp_path, monkeypatch, log_records
+):
+    """rmtree 失败 → 只 WARN 不抛（OQ-71：清理失败不阻断删除、不置错误）。"""
+    import shutil as _shutil
+
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "artifacts_dir", str(tmp_path))
+    (tmp_path / "threads" / THREAD_ID).mkdir(parents=True)
+
+    def _boom(path, *a, **kw):  # noqa: ANN002, ANN003 —— 形态占位
+        raise PermissionError(13, "Operation not permitted", str(path))
+
+    monkeypatch.setattr(_shutil, "rmtree", _boom)
+    purger = MinioThreadObjectPurger()
+    await purger.purge_sandbox_artifacts(thread_id=THREAD_ID)  # 不抛
+
+    warnings = [r for r in log_records if r["level"].name == "WARNING"]
+    assert warnings, "沙箱目录清理失败必须落 WARN（best-effort 可观测）"
+    assert THREAD_ID in warnings[0]["extra"].get("entity_id", "")
+
+
+async def test_sandbox_purger_refuses_path_escape(tmp_path, monkeypatch, log_records):
+    """DB 污染防御（artifact_service 路径锚定同款双保险）：thread_id 携带 `..` 逃逸段
+    时拒绝删除锚定目录之外的路径，落 WARN。
+
+    逃逸目标即受害者目录（`threads/../escape-target` 解析后直指 victim）——无防御时
+    rmtree 会删掉它，断言才锋利。"""
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "artifacts_dir", str(tmp_path))
+    victim = tmp_path / "escape-target"
+    victim.mkdir()
+    (victim / "victim.txt").write_text("do-not-delete")
+
+    purger = MinioThreadObjectPurger()
+    await purger.purge_sandbox_artifacts(thread_id="../escape-target")  # 不抛
+
+    assert (victim / "victim.txt").exists()  # 逃逸路径零删除
+    assert (tmp_path / "threads").exists() is False  # 合法命名空间也未被误删
+    warnings = [r for r in log_records if r["level"].name == "WARNING"]
+    assert warnings

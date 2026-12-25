@@ -22,7 +22,7 @@ from app.config_center import (
     start_asset_center,
 )
 from app.config_center.cache import canonical_text, read_disk_snapshot, write_disk_snapshot
-from app.config_center.defaults import BUILTIN_DEFAULTS, DATA_IDS
+from app.config_center.defaults import BUILTIN_DEFAULTS, DATA_IDS, SPEC_CONFIG
 from app.core.config import NacosSettings
 from app.exception import ConfigCenterException
 from app.exception.handler.errors import ERROR_MAP
@@ -373,6 +373,13 @@ class TestNacosInitScriptParity:
         module = self._load_script_module()
         script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
         assert script_spec["hitl"] == BUILTIN_DEFAULTS[SPEC_DATA_ID]["hitl"]
+
+    def test_spec_file_gen_section_parity(self):
+        """§3 v1.73（M7 file_gen.script_llm_timeout_s seed 30→90）：SPEC_CONFIG
+        file_gen 节双投影显式一致（hitl 节同款——单侧漂移时给出可读性更好的失败
+        定位；直读脚本模块 SPEC_CONFIG，锁未来种子单源漂移）。"""
+        module = self._load_script_module()
+        assert module.SPEC_CONFIG["file_gen"] == SPEC_CONFIG["file_gen"]
 
     def test_spec_deep_code_exec_keys_parity(self):
         """§3 v1.51（M4 批次 1 段 2）：code_exec 四键双投影显式一致 + validator

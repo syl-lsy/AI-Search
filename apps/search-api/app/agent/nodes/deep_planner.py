@@ -74,6 +74,7 @@ from app.agent.llm import build_chat_model, resolve_chat_alias, resolve_thinking
 from app.agent.memory.explicit_directive import DIRECTIVE_OVERFLOW_NOTE, has_directive_overflow
 from app.agent.observability import with_eval_metadata
 from app.agent.prompts import render_prompt, resolve_prompt
+from app.agent.context.time_anchor import render_time_block
 from app.agent.safety import generate_rejection_reply, load_safety_config
 from app.agent.structured_reasoning import unwrap_structured
 from app.agent.memory.short_memory import (
@@ -157,6 +158,13 @@ class PlannerOutput(BaseModel):
     # 非决策，消费=guards 出口条件边（deep.code_exec_enabled ∧ 本字段，api.md §7.4
     # v1.42 code_exec 形态段）；拿不准一律 False（direct 从严同款纪律）。
     needs_code_exec: bool = False
+    # M7 批次 2（REQ-075，nacos-config §1 v1.71；PRD OQ-55 并列信号——**不扩
+    # needs_code_exec**：数值计算/统计分析/图表绘制归 code_exec，文件生成/导出类归
+    # file_gen，两信号并列可同真）；缺省 False/None=旧模板无本字段 → pydantic 兜底
+    # G3 零行为；消费=finalize 出口条件边（deep_enabled ∧ 本字段）；file_kind 开放
+    # 字符串提示（≤32 小写归一软校验，ARCH §4.2 v1.116——真实白名单校验后置收集层）。
+    needs_file_gen: bool = False
+    file_kind: str | None = None
 
 
 def _format_history(state: Mapping[str, Any]) -> str:
@@ -211,6 +219,9 @@ def _render_prompt(state: Mapping[str, Any], max_subagents: int) -> str:
             # 完成，state.vision_note 即成品块，此处恒传键纯取值拼接（旧模板忽略=G3
             # 先例 deep_writer code_exec_block；空串零字节=G3 无图轮逐字节）
             "vision_note": state.get("vision_note") or "",
+            # REQ-078 L1：实时时间锚成品块——恒传键纯拼接（旧 Nacos 模板无占位符
+            # 时被渲染器忽略=G3 零行为；相对时间子课题靠它落显式时间窗）
+            "time_block": render_time_block(),
         },
     )
 
@@ -284,12 +295,44 @@ def _success_update(parsed: PlannerOutput, max_subagents: int) -> dict[str, Any]
         "time_range": parsed.time_range,
         "needs_code_exec": bool(parsed.needs_code_exec),
     }
+    if parsed.needs_file_gen:
+        # M7 批次 2（REQ-075/OQ-55）：文件生成并列信号（False 零键=G3 逐字节）；
+        # file_kind 非空 ≤32 小写归一（ARCH §4.2 v1.116 软校验——形状规整，真实
+        # 白名单校验后置收集层 file_gen_collect）
+        update["needs_file_gen"] = True
+        kind = str(parsed.file_kind or "").strip().lower()[:32]
+        if kind:
+            update["file_kind"] = kind
     if parsed.memory_directive is not None:
         # M5 批次 2b（memory-api.md §3.1，本批启用）：显式指令进 state.memory_directive
         # ——TurnRunner updates 捕获后调 save_explicit（§7 来源白名单：planner 输入
         # 只有 query+线程消息，网页/KB 内容零进入）；零指令轮零键（G3 逐字节）。
         update["memory_directive"] = parsed.memory_directive.model_dump()
     return update
+
+
+def _file_gen_intent_mode(spec: Mapping[str, Any]) -> str | None:
+    """意图落痕 mode 值（api.md §2.5 file_gen_intent.mode——shadow|enforce 且**键
+    可省**；终审 #12 落痕保真三形态）。
+
+    与 `graphs/deep.py route_after_finalize` 的 spec 灰度闸门**同源谓词**：
+    deep_enabled 非 true（含节缺失/键缺失/非布尔）→ ``None``（路由不可达=功能关闭
+    面，调用方省 mode 键——修前误报 "enforce" 会让评测/审计误计「可执行沙箱轮」；
+    落痕对象本体保留，needs/kind 判定数据仍供评测面消费）｜
+    shadow is True → ``"shadow"``（落痕标定期——OQ-66 灰度次序闸门：路由闸门关闭
+    零 stage(file_gen,*) 帧零沙箱零 LLM）｜其余 → ``"enforce"``（路由实际可达）。
+
+    判定序=路由同序（先 deep_enabled 后 shadow）；.env SANDBOX_ENABLED 总闸面
+    **不进本镜像**（取舍：mode 只镜像 spec 灰度键——spec 快照随轮持久化可审计、
+    谓词确定性；总闸为部署态非轮级快照面，残留误差如实挂终审 #12 处置线）。
+    fast_rewrite._file_gen_intent_mode 对称同构（deep 闸门读 deep_enabled、
+    fast 闸门读 fast_enabled，两闸键独立灰度互不牵动）。"""
+    section = spec.get("file_gen") if isinstance(spec, Mapping) else None
+    if not isinstance(section, Mapping) or section.get("deep_enabled") is not True:
+        return None
+    if section.get("shadow") is True:
+        return "shadow"
+    return "enforce"
 
 
 def _fallback_update(query: str, *, reason: str) -> dict[str, Any]:
@@ -493,7 +536,27 @@ async def planner(state: Any, config: RunnableConfig | None = None) -> dict[str,
     # subtopics 计数恒随 done.extra 留痕（api.md §7.4 钉死形态 extra.subtopics=N）——
     # extra 仅契约钉键（批次 2 修复轮移除未钉 fallback/memory_directive 键，留痕归
     # state.errors[]；契约增量钉文字归收官环节）
-    extra = {"subtopics": len(update.get("subtopics") or [])}
+    extra: dict[str, Any] = {"subtopics": len(update.get("subtopics") or [])}
+    if update.get("needs_file_gen") is True:
+        # M7 批次 3（REQ-076 意图落痕，api.md §2.5/§7.4 v1.63/64）：deep 侧载体=
+        # stage(plan,done)（契约明文「仅 stage(rewrite,done)〔fast〕/stage(plan,done)
+        # 〔deep〕携带」——评审修复轮 1 P1 补齐）——needs=false 零键=G3 逐字节
+        # （:294 同款惯例）；kind 已在 _success_update 归一（strip→lower→≤32，归一后
+        # 空=零 state 键→落痕 kind=None）。
+        # ★语义钉注（与 fast_rewrite done extra 同构）：本键为**纯观测留痕**，路由
+        # 不读本键——路由生效值 = state.needs_file_gen（本 update 落 state）∧
+        # route_after_finalize 前置闸门（SANDBOX_ENABLED 总闸 ∧ deep_enabled ∧
+        # shadow 非 True——api.md §7.4:1156 前置四开关，终审 #3 补进路由）；shadow 态
+        # 路由闸门关闭，零 stage(file_gen,*) 帧零沙箱零 LLM，本落痕键为标定期唯一
+        # 可见面。mode 三形态落痕保真（终审 #12，api.md §2.5 mode∈{shadow,enforce}
+        # 且键可省）：灰度关（deep_enabled 非 true/节缺失）→ 省 mode 键（路由不可
+        # 达，误报 enforce 会误导评测/审计计「可执行沙箱轮」）｜shadow=true →
+        # "shadow"｜灰度全开 → "enforce"（_file_gen_intent_mode）。
+        intent: dict[str, Any] = {"needs": True, "kind": update.get("file_kind")}
+        intent_mode = _file_gen_intent_mode(spec)
+        if intent_mode is not None:
+            intent["mode"] = intent_mode
+        extra["file_gen_intent"] = intent
     # v1.54（B23/OQ-49）：非流式 reasoning 全文以单条 thinking delta 发射——**紧邻
     # stage(plan,done) 之前**（api.md §7.2 发布时序）；空/探针证伪腿零发射。仅展示，
     # 不进下游装配；安全拦截轮在 _safety_gate raise 处已返回、不达本行。

@@ -75,6 +75,7 @@ from app.agent.nodes.synthesis import (
     _text_of,
 )
 from app.agent.prompts import render_prompt, resolve_prompt
+from app.agent.context.time_anchor import render_time_block
 from app.agent.tools.url_reader import _neutralize_content
 from app.core.logger import AgentLog
 
@@ -331,6 +332,9 @@ async def writer(state: Any, config: RunnableConfig | None = None) -> dict[str, 
                 # 零行为；新种子占位符空串渲染=无代码执行轮零噪音。缺键会 fail-fast
                 # （render_prompt 缺变量即抛）——恒传键。
                 "code_exec_block": str(state_view.get("code_exec_summary") or ""),
+                # REQ-078 L1：实时时间锚成品块——恒传键纯拼接（旧 Nacos 模板无占位符
+                # 时被渲染器忽略=G3 零行为；报告「截至日期」声明锚点）
+                "time_block": render_time_block(),
             },
         ),
         state_view.get("approval_note"),

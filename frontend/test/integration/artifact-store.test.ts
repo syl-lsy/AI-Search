@@ -264,3 +264,97 @@ describe('artifactStore（§5.2 消费面：门控 / 拉取 / 失败静默 / 刷
     expect(captured.length).toBe(2) // 补发收敛，零额外请求
   })
 })
+
+describe('M7 门控翻转（frontend-api.md §4 artifactStore 行 v1.56 / REQ-077/A63⑥——artifact.ts:19「页内首轮不翻转」缺口治本）', () => {
+  it('markArtifactsLocally：门控 false 时本地置 hasArtifacts=true（先翻转后刷新）→ load 立即发起', async () => {
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+      captured.push(config)
+      return { data: asEnvelope(listFixture), status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }) as unknown as AxiosAdapter
+    const store = useArtifactStore()
+    store.syncThread(THREAD_A, false) // 2.3 初始投影 false（页内首轮新产出产物场景）
+    await flushPromises()
+    expect(captured.length).toBe(0)
+    store.markArtifactsLocally(THREAD_A)
+    expect(store.hasArtifacts).toBe(true) // 先翻转（同步置位，不等 ThreadDetail 重取）
+    await flushPromises()
+    expect(captured.length).toBe(1) // 后刷新（load 立即发起）
+    expect(captured[0]?.url).toBe(`/api/v1/threads/${THREAD_A}/artifacts`)
+    expect(store.loaded).toBe(true)
+    expect(store.items).toHaveLength(2)
+  })
+
+  it('markArtifactsLocally：tid 与当前同步线程不匹配 → 不翻转零请求（防旧线程 done 晚到污染当前线程门控）', async () => {
+    client.defaults.adapter = vi.fn() as unknown as AxiosAdapter
+    const store = useArtifactStore()
+    store.syncThread(THREAD_A, false)
+    store.markArtifactsLocally(THREAD_B) // 旧线程 B 的 done 晚到——当前线程是 A
+    await flushPromises()
+    expect(store.hasArtifacts).toBe(false)
+    expect(captured.length).toBe(0)
+  })
+
+  it('markArtifactsLocally：ThreadDetail 重取不回翻——翻转后 2.3 重同步（服务端此时亦为 true）→ 门控保持 true', async () => {
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+      captured.push(config)
+      return { data: asEnvelope(listFixture), status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }) as unknown as AxiosAdapter
+    const store = useArtifactStore()
+    store.syncThread(THREAD_A, false)
+    store.markArtifactsLocally(THREAD_A)
+    await flushPromises()
+    expect(store.hasArtifacts).toBe(true)
+    // 2.3 重取（用户重进线程/loadThread 重跑）——服务端已落库产物行，投影翻 true：无回翻窗口
+    store.syncThread(THREAD_A, true)
+    await flushPromises()
+    expect(store.hasArtifacts).toBe(true)
+    expect(store.loaded).toBe(true)
+    expect(store.items).toHaveLength(2)
+  })
+
+  it('markArtifactsLocally：门控已 true 时幂等零重入（不与 refreshOnTurnSettled 叠加重复拉取）', async () => {
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+      captured.push(config)
+      return { data: asEnvelope(listFixture), status: 200, statusText: 'OK', headers: new AxiosHeaders(), config }
+    }) as unknown as AxiosAdapter
+    const store = useArtifactStore()
+    store.syncThread(THREAD_A, true)
+    await flushPromises()
+    expect(captured.length).toBe(1)
+    store.markArtifactsLocally(THREAD_A) // 已翻转——幂等早退
+    await flushPromises()
+    expect(captured.length).toBe(1)
+  })
+
+  it('file_gen 行被 load 收入（store 面不过滤——守卫 v1.56 枚举通过；面板过滤归组件层 §5 v1.56/OQ-64）', async () => {
+    client.defaults.adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+      captured.push(config)
+      return {
+        data: asEnvelope({
+          total: 2,
+          items: [
+            artifact({}),
+            artifact({
+              artifact_id: '1f9e0002-0000-4000-8000-000000000002',
+              artifact_type: 'file_gen',
+              filename: '环境配置指南.pdf',
+              content_type: 'application/pdf',
+              created_at: '2026-12-24T00:00:00Z',
+              download_path: `/api/v1/threads/${THREAD_A}/artifacts/1f9e0002-0000-4000-8000-000000000002/download`,
+            }),
+          ],
+        }),
+        status: 200,
+        statusText: 'OK',
+        headers: new AxiosHeaders(),
+        config,
+      }
+    }) as unknown as AxiosAdapter
+    const store = useArtifactStore()
+    store.syncThread(THREAD_A, true)
+    await flushPromises()
+    expect(store.items).toHaveLength(2) // file_gen 行过 isArtifactListItem（v1.56 枚举）正常收入
+    expect(store.items[1]?.artifact_type).toBe('file_gen')
+    expect(store.total).toBe(2)
+  })
+})

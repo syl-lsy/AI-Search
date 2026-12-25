@@ -10,9 +10,16 @@
       - script-src 'self'：theme-init.js（首帧写 data-theme 防主题闪变——下方同步阻塞脚本，
         必须先于样式与内联基座色执行；应用其余代码为 vite 产物模块脚本，同受 'self' 管辖）；
       - style-src 'unsafe-inline'：index.html 内联双值基座色 <style> + Tailwind 内联样式（必需）；
-      - img-src 'self' http: https:：对齐现行 http/https 契约口径（PRD REQ-004「图片地址仅允许
+      - img-src 'self' http: https: data:：http/https 对齐现行契约口径（PRD REQ-004「图片地址仅允许
         http/https」docs/PRD.md:165 + PRD §5.3 第 4 条「引用与图片链接仅允许 http/https 协议」
-        docs/PRD.md:518）——来源卡/回答内图片为外部 http(s) 直链（vite proxy 下同源外全是外域）。
+        docs/PRD.md:518）——来源卡/回答内图片为外部 http(s) 直链（vite proxy 下同源外全是外域）；
+        data: 服务 M4 批次 3 REQ-025 附图预览（SearchCard 附件条 :src 绑定 compressImage 压缩
+        data URL——2026-12-24 修复破图：原 CSP 无 data: 被浏览器静默拦截；PNG/JPEG/WebP 经
+        canvas 重编码、GIF 经 FileReader 原样转 data URL，MIME 四值白名单过滤）。
+        data: 收敛边界：markdown 渲染层协议白名单 ^https?:// 不放宽（DOMPurify 仍剥 data: 的
+        markdown img），data: 仅达 Vue 自有绑定的本机附图预览，无外部输入入口
+        （images 状态只由 compressImage 写入，无服务端/路由/SSE 回填路径——security-audit
+        2026-12-24 定向审计 P3 注记：此为约定非运行时守卫）。
         安全真实防线 = DOMPurify 白名单（renderer.ts SANITIZE_ALLOWED_TAGS）+ ^https?:// 协议
         白名单 + rel="noopener noreferrer" hook（frontend-api.md §2），协议过滤职责在渲染层；
         对齐后 http 外链图不再被浏览器静默拦截（原 img-src 'self' https: 与渲染层 ^https?://
@@ -22,7 +29,7 @@
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' http: https:; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'self'; form-action 'self'"
+      content="default-src 'self'; img-src 'self' http: https: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'self'; form-action 'self'"
     />
     <!-- 首帧主题预置（评审修复 P2-1）：head 内同步阻塞、置于内联基座色样式之前——
          首帧前读 ai-search.theme + matchMedia 写 data-theme（语义同构 prefs store，

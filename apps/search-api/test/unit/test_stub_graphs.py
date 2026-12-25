@@ -38,6 +38,7 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
 
 from app.agent.graphs.main import DEFAULT_GRAPH, graph as main_graph, route_by_mode
 from app.agent.graphs.registry import GRAPH_REGISTRY
@@ -376,6 +377,17 @@ def test_main_graph_channels_include_safety_keys_only_on_main() -> None:
     assert "safety_category" not in DeepState.__annotations__
 
 
+def test_memory_inventory_keys_projected_all_three_states() -> None:
+    """盘点 sidecar 两键 R14② 三态同名投影 + main_graph.channels 可见（防单侧漏注）。"""
+    from app.agent.state import DeepState, FastState, MainState
+
+    keys = {"memory_inventory_block", "memory_inventory_hits"}
+    assert keys <= set(MainState.__annotations__)
+    assert keys <= set(FastState.__annotations__)
+    assert keys <= set(DeepState.__annotations__)
+    assert keys <= set(main_graph.channels)
+
+
 #: FastState 输入字段（TurnRunner 注入面；ARCH §4.1 + 批次 2a ADR-M3）
 _FAST_INPUT_KEYS = {
     "turn_id",
@@ -393,6 +405,8 @@ _FAST_INPUT_KEYS = {
     "images",
     "vision_note",  # M4 批次 3（REQ-025）：附图转写成品块输入投影（注入链在 TurnRunner
     #                 前置步骤完成，state 值即图侧所见；仅附图且转写成功非空注入）
+    "memory_inventory_block",  # v1.118 盘点全量注入 sidecar 两键（R14② 三态同名投影）
+    "memory_inventory_hits",
     "spec",
     "query_lang",
 }
@@ -412,6 +426,11 @@ _FAST_OUTPUT_KEYS = {
     # v1.24 落痕批新增产出键（TurnRunner 审计行 gate_payload 源）；历史 kb_gate_*
     # 键未入本基线集属基线遗留面（本批只收录新键，不在同批扩围）
     "kb_gate_audit",
+    # M7 批次 2（REQ-075 file_gen）：rewrite 信号两键（批次 3 接产出口）+ 节点产出两键
+    "needs_file_gen",
+    "file_kind",
+    "file_gen_artifacts",
+    "file_gen_error",
 }
 #: DeepState 产出键（M2 批次 1 投影扩展：deep 子图产出 → 主图同名回填不丢失——
 #: planner/research/reflect/writer 产出 + 横切，api.md §7.4 深度序列的状态面）。
@@ -437,6 +456,12 @@ _DEEP_OUTPUT_KEYS = {
     "needs_code_exec",
     "code_exec_summary",
     "code_exec_artifacts",
+    # M7 批次 2（REQ-075 file_gen——planner 并列信号两键 + file_gen 节点产出两键，
+    # OQ-55；与单元④ fast 侧键锁同步）
+    "needs_file_gen",
+    "file_kind",
+    "file_gen_artifacts",
+    "file_gen_error",
 }
 #: 本批新增的 deep 投影键（普通类型逐键对齐 DeepState）；degraded/subagent_reports
 #: 不在内——degraded 维持普通布尔（两侧同型但批次 3 guards 再定）；subagent_reports
@@ -914,3 +939,194 @@ def _deep_expected() -> list[dict[str, Any]]:
         {"type": "stage", "stage_key": "write", "status": "running", "label": "撰写第 2 节"},
         {"type": "stage", "stage_key": "write", "status": "done", "extra": {"sections": 2}},
     ]
+
+
+# ---- M7 批次 2 单元④：fast file_gen 节点 + synthesis 出口条件边（REQ-075/ADR-024）----
+
+
+def test_fast_graph_mounts_file_gen_after_synthesis() -> None:
+    """synthesis 出口条件边第二目标：file_gen 节点在图、synthesis 出边目标恰
+    {file_gen, __end__}（原 add_edge("synthesis", END) 直边被条件边替换）；节点名
+    file_gen 不触 code_exec 哨兵（never_mounts 哨兵测试独立在位）。"""
+    from app.agent.graphs.fast import build_fast_graph
+
+    graph = build_fast_graph()
+    nodes = set(graph.get_graph().nodes)
+    assert "file_gen" in nodes
+    conditional_targets = {
+        edge.target for edge in graph.get_graph().edges if edge.source == "synthesis"
+    }
+    assert {"file_gen", "__end__"} <= conditional_targets
+
+
+def test_route_after_synthesis_default_off_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G3 缺省关=分支不可达现状逐字节（总闸开=现状逐字节——api.md §7.4 v1.64/65
+    「前置四开关」第一开关 .env SANDBOX_ENABLED 在位）：spec.file_gen 节缺失 /
+    fast_enabled=false / needs_file_gen 非 True → 一律 END（现状 synthesis→END
+    直边行为）；其余三条件齐备 → "file_gen"。"""
+    from app.agent.graphs.fast import route_after_synthesis
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "enabled", True)  # 总闸开=现状逐字节
+    assert route_after_synthesis({"spec": {}}, None) == "__end__"  # 节缺失（缺省）
+    assert (
+        route_after_synthesis(
+            {"spec": {"file_gen": {"fast_enabled": False}}, "needs_file_gen": True}, None
+        )
+        == "__end__"
+    )
+    assert (
+        route_after_synthesis({"spec": {"file_gen": {"fast_enabled": True}}}, None)
+        == "__end__"
+    )  # 信号缺
+    assert (
+        route_after_synthesis(
+            {"spec": {"file_gen": {"fast_enabled": True}}, "needs_file_gen": False}, None
+        )
+        == "__end__"
+    )
+    assert (
+        route_after_synthesis(
+            {"spec": {"file_gen": {"fast_enabled": True}}, "needs_file_gen": True}, None
+        )
+        == "file_gen"
+    )
+
+
+def test_route_after_synthesis_shadow_gate_blocks_enforce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OQ-66 灰度次序闸门（评审修复轮 P1-3）：shadow=true=落痕标定期——即便
+    fast_enabled 翻开、意图信号在场也 END（零 stage 帧/零沙箱/零 LLM；api.md
+    §7.4 v1.63 钉字 + nacos-config §3 v1.72；seed 缺省 shadow=true——用户先翻
+    fast_enabled 而 shadow 未翻时保持零行为）；shadow=false 显式翻键才 enforce。
+    总闸开（前置四开关第一开关在位）下本闸语义零变更。"""
+    from app.agent.graphs.fast import route_after_synthesis
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "enabled", True)
+    shadowed = {"file_gen": {"fast_enabled": True, "shadow": True}}
+    assert (
+        route_after_synthesis({**{"spec": shadowed}, "needs_file_gen": True}, None)
+        == "__end__"
+    )
+    enforce = {"file_gen": {"fast_enabled": True, "shadow": False}}
+    assert (
+        route_after_synthesis({**{"spec": enforce}, "needs_file_gen": True}, None)
+        == "file_gen"
+    )
+
+
+def test_route_after_synthesis_master_switch_blocks_enforce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """终审 #3（api.md §7.4:1156 前置四开关第一开关）：.env SANDBOX_ENABLED=false
+    （连接总闸关）→ END——即便 fast_enabled/shadow/needs_file_gen 三条件全齐备
+    （对标 deep code_exec 路由级三条件相与先例 code_exec.py:244 is_code_exec_enabled
+    /deep_guards.route_guards:181；总闸关=零 stage 帧零 LLM 零沙箱——轮结构性到不了
+    file_gen）；总闸开 → 原判定（现状逐字节）。"""
+    from app.agent.graphs.fast import route_after_synthesis
+    from app.core.config import sandbox_settings
+
+    all_on = {"file_gen": {"fast_enabled": True, "shadow": False}}
+    state = {**{"spec": all_on}, "needs_file_gen": True}
+
+    monkeypatch.setattr(sandbox_settings, "enabled", False)
+    assert route_after_synthesis(state, None) == "__end__"
+
+    monkeypatch.setattr(sandbox_settings, "enabled", True)
+    assert route_after_synthesis(state, None) == "file_gen"
+
+
+def test_emit_stage_docstring_stage_key_enum_covers_file_gen() -> None:
+    """终审 #7：emit_stage docstring stage_key 枚举与 api.md §7.2 stage 枚举同步
+    （M7 批次 2 +file_gen——修前 docstring 停留七值缺 file_gen）。枚举集锁死防
+    后续 stage_key 漂移。"""
+    from app.agent.graphs.signals import emit_stage
+
+    docstring = emit_stage.__doc__ or ""
+    for stage_key in (
+        "rewrite",
+        "search",
+        "read",
+        "reflect",
+        "plan",
+        "write",
+        "code_exec",
+        "file_gen",
+    ):
+        assert stage_key in docstring, f"emit_stage docstring stage_key 枚举缺 {stage_key}"
+
+
+async def test_fast_graph_default_off_zero_behavior(
+    monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder
+) -> None:
+    """图级缺省关零行为（A61 缺省态零漂移）：spec 无 file_gen 节 → 现状序列
+    rewrite→…→synthesis→END，file_gen 假体零调用；needs_file_gen 信号在而灰度键
+    关 → 同样零调用（G3 单键回退面）。终审 #6：三桩假体签名 config 须按 langgraph
+    1.2.19 警告指引合规（RunnableConfig | None）——图编译期零 config 形态
+    deprecation UserWarning（回归锁：add_node 对 config: Any 逐节点告警）。"""
+    from app.agent.graphs import fast as fast_module
+    from app.core.config import sandbox_settings
+
+    monkeypatch.setattr(sandbox_settings, "enabled", True)  # 总闸开=现状逐字节
+    calls: dict[str, int] = {"file_gen": 0, "synthesis": 0}
+
+    async def fake_rewrite(
+        state: Any, config: RunnableConfig | None = None
+    ) -> dict[str, Any]:
+        return {
+            "rewritten_queries": ["q1"],
+            "query_type": "other",
+            "search_strategy": "direct",  # 直达 synthesis（免检索段，序列最短）
+        }
+
+    async def fake_synthesis(
+        state: Any, config: RunnableConfig | None = None
+    ) -> dict[str, Any]:
+        calls["synthesis"] += 1
+        return {"answer_md": "ok"}
+
+    async def fake_file_gen(
+        state: Any, config: RunnableConfig | None = None
+    ) -> dict[str, Any]:
+        calls["file_gen"] += 1
+        return {"file_gen_artifacts": [], "file_gen_error": "x", "errors": []}
+
+    monkeypatch.setattr(fast_module, "rewrite", fake_rewrite)
+    monkeypatch.setattr(fast_module, "synthesis", fake_synthesis)
+    monkeypatch.setattr(fast_module, "file_gen", fake_file_gen)
+
+    monkeypatch.setattr(fast_module, "rewrite", fake_rewrite)
+    monkeypatch.setattr(fast_module, "synthesis", fake_synthesis)
+    monkeypatch.setattr(fast_module, "file_gen", fake_file_gen)
+
+    base_state: dict[str, Any] = {
+        "query": "测试问题",
+        "query_lang": "zh",
+        "needs_file_gen": True,  # 信号在——灰度键缺省关下同样不可达
+    }
+    graph = fast_module.build_fast_graph()
+    result = await graph.ainvoke({**base_state, "spec": {}})
+    assert calls == {"file_gen": 0, "synthesis": 1}
+    assert result["answer_md"] == "ok"
+
+    # 灰度开 + 信号在 → file_gen 恰一次（synthesis 之后）
+    calls["file_gen"] = 0
+    graph_on = fast_module.build_fast_graph()
+    await graph_on.ainvoke(
+        {**base_state, "spec": {"file_gen": {"fast_enabled": True}}}
+    )
+    assert calls["file_gen"] == 1
+
+    # 终审 #6 回归锁：本测试两次图编译（monkeypatch 假体接线）零 config 形态
+    # deprecation 告警（langgraph 1.2.19 对 add_node config: Any 逐节点 UserWarning
+    # ——HEAD=1 条→M7 树=3 条，签名合规化后归零；产品函数签名不在此断言面）
+    config_warnings = [
+        warning
+        for warning in recwarn
+        if "should be typed as 'RunnableConfig'" in str(warning.message)
+    ]
+    assert config_warnings == []

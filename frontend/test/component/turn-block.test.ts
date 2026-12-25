@@ -58,6 +58,9 @@ function makeTurn(partial: Partial<TurnState>): TurnState {
     approvalPreviews: null,
     awaitingMs: null,
     rewrittenQueries: null,
+    fileGenState: 'idle',
+    generatedFiles: [],
+    fileGenActive: false,
     ...partial,
   }
 }
@@ -426,6 +429,102 @@ describe('TurnBlock：MemoryAppliedBadge 挂载（REQ-040 命中透明化，M6 �
       makeTurn({ answer_md: '正常答案', memory_hits: { profile_used: false, items: [] } }),
     )
     expect(w.find('[data-testid="memory-applied-badge"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
+describe('TurnBlock：轮级「生成文件」区落位与互斥（M7 REQ-077/A63；D1 落位=正文后、操作行前）', () => {
+  /** ArtifactBrief 五键合法条目（轮级生成文件） */
+  const brief = {
+    artifact_id: 'b0af0003-0000-4000-8000-000000000003',
+    artifact_type: 'file_gen' as const,
+    filename: '方案对比表_20261223-1430.xlsx',
+    content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    size_bytes: 24576,
+  }
+
+  it('落位（D1）：fgen-zone 渲染于正文（turn-answer）之后、操作行（answer-actions）之前；非文件轮 idle 整块零渲染（无空壳 A63①）', () => {
+    const w = mountTurn(
+      makeTurn({
+        answer_md: '答案正文',
+        fileGenState: 'done',
+        generatedFiles: [brief],
+        fileGenActive: true,
+        followups: null,
+      }),
+    )
+    expect(w.find('[data-testid="fgen-zone"]').exists()).toBe(true)
+    const root = w.find('article').element
+    const idxOf = (el: Element) => Array.from(root.children).indexOf(el)
+    const answerIdx = idxOf(w.find('[data-testid="turn-answer"]').element)
+    const zoneIdx = idxOf(w.find('[data-testid="fgen-zone"]').element)
+    const actionsIdx = idxOf(w.find('[data-testid="answer-actions"]').element)
+    expect(zoneIdx).toBeGreaterThan(answerIdx)
+    expect(zoneIdx).toBeLessThan(actionsIdx)
+    w.unmount()
+
+    // idle（非文件轮）：连占位容器都不产出（A63① 无空壳）
+    const w2 = mountTurn(makeTurn({ answer_md: '答案正文', fileGenState: 'idle', fileGenActive: false }))
+    expect(w2.find('[data-testid="fgen-zone"]').exists()).toBe(false)
+    w2.unmount()
+  })
+
+  it('互斥（REQ-076/A62④ 判定基于意图）：fileGenActive=true 时 followups 非空也不渲染 FollowupChips——done/running/failed 三态同口径', () => {
+    for (const state of ['done', 'running', 'failed'] as const) {
+      const w = mountTurn(
+        makeTurn({
+          answer_md: '答案正文',
+          fileGenState: state,
+          generatedFiles: state === 'done' ? [brief] : [],
+          fileGenActive: true,
+          followups: ['文件轮不该出现的追问'],
+        }),
+      )
+      expect(w.find('[data-testid="fgen-zone"]').exists()).toBe(true)
+      expect(w.find('[data-testid="followup-chips"]').exists()).toBe(false)
+      w.unmount()
+    }
+  })
+
+  it('非文件轮回归（A62⑤ 抑制不外溢）：fileGenActive=false + followups 非空 → FollowupChips 照旧、文件区零渲染', () => {
+    const w = mountTurn(
+      makeTurn({
+        answer_md: '答案正文',
+        fileGenState: 'idle',
+        generatedFiles: [],
+        fileGenActive: false,
+        followups: ['追问一', '追问二'],
+      }),
+    )
+    expect(w.find('[data-testid="fgen-zone"]').exists()).toBe(false)
+    expect(w.find('[data-testid="followup-chips"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('失败原因透传：失败轮 fileGenState=failed + stages 含 file_gen failed 行（detail 固定类别话术）→ 失败主行=detail 直渲', () => {
+    const w = mountTurn(
+      makeTurn({
+        answer_md: '答案正文',
+        fileGenState: 'failed',
+        fileGenActive: true,
+        stages: [{ stage_key: 'file_gen', status: 'failed', segId: 'file_gen#0', detail: '文件生成失败：沙箱执行超时' }],
+      }),
+    )
+    expect(w.find('[data-testid="fgen-fail"]').exists()).toBe(true)
+    expect(w.find('[data-testid="fgen-fail-title"]').text()).toBe('文件生成失败：沙箱执行超时')
+    w.unmount()
+  })
+
+  it('Timeline 词条（timeline.stage.file_gen）：file_gen 行 label 缺省 → 回落 i18n 静态名「生成文件」', () => {
+    const w = mountTurn(
+      makeTurn({
+        answer_md: '答案正文',
+        fileGenState: 'running',
+        fileGenActive: true,
+        stages: [{ stage_key: 'file_gen', status: 'running', segId: 'file_gen#0' }],
+      }),
+    )
+    expect(w.text()).toContain('生成文件')
     w.unmount()
   })
 })

@@ -48,6 +48,7 @@ def test_common_defaults(monkeypatch):
         "CORS_ORIGINS",
         "DEFAULT_USER_ID",
         "DEFAULT_USER_NAME",
+        "TIMEZONE",
     ):
         monkeypatch.delenv(key, raising=False)
     settings = CommonSettings(_env_file=None)
@@ -60,6 +61,7 @@ def test_common_defaults(monkeypatch):
     ]
     assert settings.default_user_id == "00000000-0000-4000-8000-000000000001"
     assert settings.default_user_name == "Local"
+    assert settings.timezone == "Asia/Shanghai"
 
 
 def test_common_reads_exact_env_names(monkeypatch):
@@ -69,12 +71,26 @@ def test_common_reads_exact_env_names(monkeypatch):
     monkeypatch.setenv("API_PORT", "9000")
     monkeypatch.setenv("DEFAULT_USER_ID", "00000000-0000-4000-8000-000000000002")
     monkeypatch.setenv("DEFAULT_USER_NAME", "Tester")
+    monkeypatch.setenv("TIMEZONE", "UTC")
     settings = CommonSettings(_env_file=None)
     assert settings.app_env == "production"
     assert settings.api_host == "127.0.0.2"
     assert settings.api_port == 9000
     assert settings.default_user_id == "00000000-0000-4000-8000-000000000002"
     assert settings.default_user_name == "Tester"
+    assert settings.timezone == "UTC"
+
+
+def test_timezone_default_matches_env_example(monkeypatch):
+    """TIMEZONE 缺省值须与 .env.example 同步（配置三分法：部署绑定归 .env，模板同步）。"""
+    from pathlib import Path
+
+    monkeypatch.delenv("TIMEZONE", raising=False)
+    assert CommonSettings(_env_file=None).timezone == "Asia/Shanghai"
+    example = (Path(__file__).resolve().parents[4] / ".env.example").read_text(
+        encoding="utf-8"
+    )
+    assert "TIMEZONE=Asia/Shanghai" in example
 
 
 def test_cors_origins_comma_split_and_strip(monkeypatch):

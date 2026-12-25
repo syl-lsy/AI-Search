@@ -476,6 +476,66 @@ async def test_decision_web_round_merges_slim_fields(
     }
 
 
+async def test_decision_slim_backfills_file_gen_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """decision 生效轮文件生成信号回填（M7 批次 3，REQ-076）：信号判定留 light 瘦身
+    调用（kb_route 同款——decision 四题不承接该判定面，DecisionOutcome 无此字段）；
+    update 归一（strip→lower→≤32）+ done.extra.file_gen_intent 落痕（mode 与
+    spec.file_gen.shadow 同步——api.md §7.4 v1.63/64）。"""
+    spec = {**_STATE["spec"], "file_gen": {"fast_enabled": True, "shadow": True}}
+    chain = _FakeChain([{**_SLIM_OK, "needs_file_gen": True, "file_kind": "DOCX"}])
+    model, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE, "spec": spec}, _config())
+
+    assert model.schema_seen is RewriteSlimOutput
+    assert update["needs_file_gen"] is True
+    assert update["file_kind"] == "docx"  # 小写归一软校验
+    assert emitted[-1][2]["extra"]["file_gen_intent"] == {
+        "needs": True,
+        "kind": "docx",
+        "mode": "shadow",
+    }
+
+
+async def test_decision_slim_file_gen_negative_zero_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """decision 生效轮 needs=false 零键（G3 逐字节——deep_planner 同款惯例：绝大多数
+    咨询类轮次 update/extra 均零新键，存量轮 turn_events 不变）。"""
+    chain = _FakeChain([{**_SLIM_OK, "needs_file_gen": False, "file_kind": None}])
+    _, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert "needs_file_gen" not in update
+    assert "file_kind" not in update
+    assert "file_gen_intent" not in emitted[-1][2]["extra"]
+
+
+async def test_decision_direct_recall_zero_file_gen_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """decision direct/recall 生效轮零文件生成信号（跳过 light——零判读面；decision
+    四题 query_type/search_strategy/answerable/safety_shadow 均不含 file_gen）：
+    update 零键 + done.extra 零 file_gen_intent（extra 键集=既有形态逐字节）。"""
+    chain = _FakeChain([])  # direct 轮跳过 light——链被消费即失败
+    _, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_DIRECT, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert "needs_file_gen" not in update
+    assert "file_kind" not in update
+    assert emitted[-1][2]["extra"] == {"strategy": "direct", "decision_source": "decision"}
+
+
 async def test_decision_verify_slim_safety_gate_still_applies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -628,6 +688,34 @@ def test_full_rewrite_template_is_original_five_task_form() -> None:
     assert '"query_type":"factoid|list|comparison|multi_facet|temporal|how_to|navigational|other"' in template
     assert '"safety":"none|danger|profanity|privacy|politics"' in template
     assert "坏例警示" in template
+
+
+def test_full_rewrite_template_carries_file_gen_judgment_section() -> None:
+    """M7 批次 3（REQ-076）：全职责模板判定段锚点——「文件生成判定标准」判据块
+    （正例/反例/拿不准纪律）+ schema 串同形增量（needs_file_gen/file_kind 与
+    RewriteOutput 工具 schema 同形——本地 light 校验率锚定纪律）。"""
+    template = fast_rewrite._load_full_rewrite_template()
+    assert "文件生成判定标准" in template
+    assert "needs_file_gen" in template
+    assert "file_kind" in template
+    assert "给我一份 PDF 版" in template
+    assert "导出成 Word" in template
+    assert "做个 Excel 对比表" in template
+    assert "生成一个 XX 文件" in template
+    assert "什么是 PDF" in template
+    assert "怎么把 Word 转 PDF" in template
+    assert "推荐 Excel 模板" in template
+    assert "让我分析一份已有文件" in template
+    # 已有文件操作反例族（A62② 误触发门修复判例；批次 5 教形调优扩族+判定核心句）
+    assert "已有文件操作" in template
+    assert "把这个文件打开" in template
+    assert "对既有文件的任何操作都不是生成" in template
+    assert "判定核心" in template
+    assert "产出新文件交付物" in template
+    assert "翻译这份文件" in template
+    assert "把这个文件转格式" in template
+    assert "拿不准一律 false" in template
+    assert '"needs_file_gen":false,"file_kind":null}' in template
 
 
 def test_slim_prompt_is_reduced_form() -> None:

@@ -65,6 +65,8 @@ VARS_BY_KEY: dict[str, dict[str, str]] = {
             ]
         ),
         "query": "AI-Geo 是什么？",
+        # REQ-078（nacos-config v1.74）：实时时间锚占位符 {{time_block}}
+        "time_block": "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。",
     },
     "deep.report_writer": {
         "sections_hint": "第一节 背景；第二节 能力对比；第三节 结论",
@@ -87,6 +89,8 @@ VARS_BY_KEY: dict[str, dict[str, str]] = {
         ),
         "cite_rules": PROMPTS_CONFIG["prompts"]["common.citation_rules"],
         "code_exec_block": "",
+        # REQ-078（nacos-config v1.74）：实时时间锚占位符 {{time_block}}
+        "time_block": "【系统注入·当前时间】2026-12-24 星期四 21:30（Asia/Shanghai）——声明句。",
     },
 }
 
@@ -187,8 +191,8 @@ def test_synthesis_placeholder_set_invariant_vs_baseline() -> None:
     """fast.synthesis 占位符集合与改动前基线完全一致（REQ-071 批 3 铁律：
     防御段为纯文本增量，变量集冻结）；渲染零残留 {{var}}（未知/未替换占位符）。"""
     baseline = _baseline()
-    expected = set(baseline["fast.synthesis"]["placeholders"])
-    assert expected == {
+    baseline_placeholders = set(baseline["fast.synthesis"]["placeholders"])
+    assert baseline_placeholders == {
         "cite_rules",
         "max_answer_chars",
         "query_lang",
@@ -197,6 +201,9 @@ def test_synthesis_placeholder_set_invariant_vs_baseline() -> None:
         "sources_block",
         "query",
     }
+    # REQ-078（nacos-config.md §1 v1.74）：实时时间锚新增 {{time_block}} 占位符
+    # （历史基线冻结不动——增量面在白名单显式声明）
+    expected = baseline_placeholders | {"time_block"}
     for source_name, text in (
         ("defaults.py", PROMPTS_CONFIG["prompts"]["fast.synthesis"]),
         ("内置 .txt", load_builtin_prompt("fast.synthesis")),
@@ -212,8 +219,8 @@ def test_report_writer_placeholder_set_invariant_vs_baseline() -> None:
     """deep.report_writer 占位符集合与改动前基线完全一致（占位符面历史钉死——
     七变量集零增删改）；渲染零残留 {{var}}。"""
     baseline = _baseline()
-    expected = set(baseline["deep.report_writer"]["placeholders"])
-    assert expected == {
+    baseline_placeholders = set(baseline["deep.report_writer"]["placeholders"])
+    assert baseline_placeholders == {
         "sections_hint",
         "query_lang",
         "memory_block",
@@ -222,6 +229,8 @@ def test_report_writer_placeholder_set_invariant_vs_baseline() -> None:
         "cite_rules",
         "code_exec_block",
     }
+    # REQ-078（nacos-config.md §1 v1.74）：实时时间锚新增 {{time_block}} 占位符
+    expected = baseline_placeholders | {"time_block"}
     for source_name, text in (
         ("defaults.py", PROMPTS_CONFIG["prompts"]["deep.report_writer"]),
         ("内置 .txt", load_builtin_prompt("deep.report_writer")),

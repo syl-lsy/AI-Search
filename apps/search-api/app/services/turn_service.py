@@ -126,7 +126,7 @@ from app.agent.memory.short_memory import (
     window_turns_from_spec,
 )
 from app.db.langgraph_store import get_checkpointer
-from app.services.memory_service import InjectionPack, MemoryService
+from app.services.memory_service import InjectionPack, InventoryPack, MemoryService
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langgraph._internal._constants import CONFIG_KEY_CHECKPOINTER
 from app.services.followups_service import (
@@ -894,6 +894,16 @@ async def get_turn_detail(
     errors_projection: list[TurnDiagnostic] | None = (
         [TurnDiagnostic(**item) for item in _rebuilt_errors] if _rebuilt_errors else None
     )
+    # §2.5 artifacts 可选数组（v1.63 增，M7 REQ-075 评审修复轮 P1-4）：自 done 帧
+    # payload 重建五键 briefs（落库随 done 既有子集——TurnRunner done_business 发射
+    # 面，单元⑤）；非文件轮/shadow 轮/失败轮 done 载荷无键 → 键省略（serializer 弹
+    # None——不置 null 不置空数组）；条目防御过滤（非 dict 丢弃，不伪造键）。
+    _raw_artifacts = done_payload.get("artifacts")
+    artifacts_projection: list[dict[str, Any]] | None = (
+        [dict(item) for item in _raw_artifacts if isinstance(item, dict)]
+        if isinstance(_raw_artifacts, list) and _raw_artifacts
+        else None
+    )
     # 轮反馈现值（§2.5 feedback_helpful）：UNIQUE(turn_id) 一轮一行 → 至多一行；
     # 无行 = null（未反馈）。独立小查询而非 join（回看面单查口径不受影响）
     feedback_helpful = (
@@ -1101,6 +1111,7 @@ async def get_turn_detail(
         awaiting_ms=awaiting_ms,
         approval=approval_projection,
         errors=errors_projection,
+        artifacts=artifacts_projection,
         attached_images=attached_images,
         vision=vision_projection,
         # M6 批次 6（§2.5 v1.1 / 0022 列）：记忆命中投影——'{}' 存量缺省归一空命中
@@ -1212,6 +1223,34 @@ def get_thread_scheduler() -> ThreadScheduler:
     return _thread_scheduler
 
 
+def _file_gen_artifact_briefs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """file_gen 登记行 dict → 契约 ArtifactBrief 五键投影（api.md §2.5/§7.2 v1.63：
+    `{artifact_id, artifact_type:"file_gen", filename, content_type, size_bytes}`——
+    size_bytes 归一 int（register 返回 str 形态）、rel_path/sandbox_path 不出事件面；
+    畸形条目（非 Mapping/缺 artifact_id）防御跳过，不伪造不置 null）。"""
+    briefs: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, Mapping):
+            continue
+        artifact_id = str(item.get("artifact_id") or "")
+        if not artifact_id:
+            continue
+        try:
+            size_bytes = int(item.get("size_bytes") or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        briefs.append(
+            {
+                "artifact_id": artifact_id,
+                "artifact_type": "file_gen",
+                "filename": str(item.get("filename") or ""),
+                "content_type": str(item.get("content_type") or ""),
+                "size_bytes": size_bytes,
+            }
+        )
+    return briefs
+
+
 @dataclass
 class _RunContext:
     """单轮运行的内存聚合：stage 时间线配对、sources 计数（进程内，随轮消亡）。
@@ -1307,10 +1346,37 @@ class _RunContext:
     memory_saved: int = 0
     memory_pii_rejected: bool = False
     memory_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    # M5 盘点全量注入（memory-api.md §2 v1.13 / ARCH v1.118）：
+    # - `memory_inventory`：图前候选期 pack.inventory（门 1 命中且 enabled 构造成功）
+    #   ——stage(rewrite,done).extra.strategy=recall 时改写 turns.memory_hits 的载荷源；
+    #   无候选/构造失败/功能关=None（常规路径逐字节）。
+    # - `memory_inventory_rewritten`：本轮已改写幂等哨兵（B19 纠错第二趟可能再发
+    #   rewrite done——只改写一次/不重复 usage 回写）。
+    memory_inventory: InventoryPack | None = None
+    memory_inventory_rewritten: bool = False
+    # 常规 pack 已命中 memory_id 集（盘点列改写时补回写口径：交集条目已由
+    # _emit_memory_hit_event 回写过，不得重复 +usage_count）
+    memory_regular_hit_ids: set[str] = field(default_factory=set)
     # REQ-071：rerank 分内部信号暂存（fuse_rerank emit_rerank_scores → 紧随的 sources
     # 批次消费后清空）——分值与 batch 条目 index 对位，仅落库 sources.rerank_score
     # （sources 事件 payload 零字段变更）。
     pending_rerank_scores: list[Any] | None = None
+    # M7 批次 2（REQ-075/OQ-59）file_gen 聚合面——聚合惯例选型=**顶层 updates 帧旁路
+    # 捕获**（memory_directive 消费先例同款：fast/deep 子图节点返回 dict 经 MainState
+    # 同名投影回填、顶层 updates 帧携带；custom 帧无此信号面——file_gen 节点产物走
+    # state 返回不走 custom）：
+    # - `file_gen_artifacts`：file_gen 节点产物登记行 dict 列表（register 返回形态，
+    #   size_bytes 为 str）——done.artifacts 投影源（_file_gen_artifact_briefs 五键
+    #   归一）；fallback/degraded/canceled 三个 done 构造点不消费（失败/取消轮零产物）；
+    # - `file_gen_intent`：rewrite `needs_file_gen` 意图信号（M7 批次 3 起 rewrite
+    #   产出——fast_rewrite `_apply_file_gen_signal` 落 state，needs=false 零键）——
+    #   followups 抑制判定源（should_generate_followups 第五参，判定基于意图 REQ-076）；
+    # - `timeout_handle`：asyncio.timeout 句柄（进入 context 时 as tm 暂存）——
+    #   _translate_custom 消费 stage(file_gen, running) 帧时 reschedule 包络
+    #   （PRD OQ-61 轮包络=正文包络+turn_extra_timeout_s；绝对时刻语义）。
+    file_gen_artifacts: list[dict[str, Any]] = field(default_factory=list)
+    file_gen_intent: bool = False
+    timeout_handle: Any = None
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -2964,6 +3030,11 @@ class ThreadScheduler:
                 "search_strategy": ctx.search_strategy,
                 "answerable_from_knowledge": False,  # 保守缺省（决策 10）
             }
+            # M5 记忆注入（首轮/resume 同款钩子——v1.13 起 regenerate 也载齐
+            # memory_block/memory_inventory_block/memory_inventory_hits；Synthesis
+            # 入口 resolve_memory_block 同一判据）；首写 memory_hits 仅当旧行缺投影
+            regen_pack = await self._apply_memory_injection(ctx, turn, initial_state)
+            await self._maybe_persist_regenerate_memory_hits(ctx, turn, regen_pack)
             final_state = {
                 "search_strategy": ctx.search_strategy,
                 "fused": ctx.fused,
@@ -3716,6 +3787,9 @@ class ThreadScheduler:
             mode=ctx.mode,
             status=finish,
             answer_md=persisted_answer,
+            # M7/REQ-076：文件生成意图轮抑制（判定基于意图而非结果——失败轮同样
+            # 抑制；缺省 False=既有矩阵逐字节，ctx.file_gen_intent 缺席零行为）
+            file_gen_intent=ctx.file_gen_intent,
         )
         # 保活窗口 = Nacos 键值 + 代码侧排队延迟（2026-12-06 用户裁决）：followups
         # 生成推迟 _FOLLOWUPS_DEFER_SECONDS 再起跑，窗口不同步加长会把「生成不晚于
@@ -3790,6 +3864,13 @@ class ThreadScheduler:
             "source_count": ctx.sources_count,
             "usage": usage,
         }
+        # M7 批次 2（REQ-075/OQ-59，api.md §7.2 v1.63 可选键——无产物轮键可省不置
+        # 空数组）：轮内 file_gen 产物聚合（ctx 顶层 updates 帧旁路捕获）→ 契约
+        # ArtifactBrief 五键；**仅本构造点携带**——fallback/degraded/canceled 三个
+        # done 构造点不带（OQ-60 统一成败：失败/取消轮零产物行）。
+        file_gen_briefs = _file_gen_artifact_briefs(ctx.file_gen_artifacts)
+        if file_gen_briefs:
+            done_business["artifacts"] = file_gen_briefs
         # M5 批次 2b（memory-api.md §5.1 / api.md §7.2 v1.32 冻结形态；发布点沿 2a
         # settle 先例=_persist_terminal 后 done 前）：memory_saved=int 仅 >0 出现；
         # memory_pii_rejected=boolean 恒 true 仅拦截轮出现（互补——拦截轮
@@ -4533,8 +4614,13 @@ class ThreadScheduler:
         """
         # 逐轮重置（MainState 跨轮持久通道——前轮记忆块不得泄漏进后轮；空值渲染=
         # 无记忆轮现状逐字节）
+        ctx.memory_inventory = None
+        ctx.memory_inventory_rewritten = False
+        ctx.memory_regular_hit_ids = set()
         initial_state["memory_hints"] = []
         initial_state["memory_block"] = ""
+        initial_state["memory_inventory_block"] = ""
+        initial_state["memory_inventory_hits"] = []
         initial_state["memory_directive"] = None
         # 第 0 道门：无痕轮整段跳过（§0a——不 embed 不检索不读 settings；连
         # pack_injection 都不调）
@@ -4544,14 +4630,49 @@ class ThreadScheduler:
                 graph="turn_runner",
             ).info()
             return InjectionPack()
+        pack = await self._pack_memory(ctx, turn)
+        ctx.memory_regular_hit_ids = {
+            str(hit.get("memory_id"))
+            for hit in pack.hits
+            if isinstance(hit, Mapping) and hit.get("memory_id")
+        }
+        if pack.memory_hints:
+            initial_state["memory_hints"] = list(pack.memory_hints)
+        if pack.memory_block:
+            initial_state["memory_block"] = pack.memory_block
+        # 盘点全量注入候选期（v1.13）：sidecar 两键随 initial_state 入图；常规
+        # pack/事件/首写不动（图内换入判据在 synthesis 入口 resolve_memory_block）
+        if pack.inventory is not None:
+            ctx.memory_inventory = pack.inventory
+            if pack.inventory.memory_block:
+                initial_state["memory_inventory_block"] = pack.inventory.memory_block
+            initial_state["memory_inventory_hits"] = list(pack.inventory.hits)
+        return pack
+
+    async def _pack_memory(self, ctx: "_RunContext", turn: Any) -> "InjectionPack":
+        """pack_injection 调用包络（工厂装配 + 异常降级 WARN 返回空 pack）。
+
+        无痕轮由调用方前置短路（本方法不感知 incognito；regenerate 候选助手同用
+        本包络——失败仅 WARN，REQ-035 主链路永不为记忆让路）。
+        """
         factory = self._memory_service_factory or self._default_memory_service_factory
+        # deep 轮不消费盘点块（无 search_strategy）——规格外剔除 inventory 子节：
+        # 不付全量读取、不写 sidecar（常规 pack 不受影响；ctx.spec_payload 原快照
+        # 不被改动）
+        spec_payload = dict(ctx.spec_payload)
+        if str(getattr(turn, "mode", "")) == "deep":
+            memory_node = spec_payload.get("memory")
+            if isinstance(memory_node, Mapping) and "inventory" in memory_node:
+                sanitized_memory = dict(memory_node)
+                sanitized_memory.pop("inventory", None)
+                spec_payload["memory"] = sanitized_memory
         try:
             async with factory() as service:
-                pack: InjectionPack = await service.pack_injection(
+                return await service.pack_injection(
                     user_id=str(turn.user_id),
                     query=str(turn.query),
                     incognito=False,
-                    spec_payload=dict(ctx.spec_payload),
+                    spec_payload=spec_payload,
                 )
         except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035，不阻塞主链路）
             AgentLog(
@@ -4562,11 +4683,6 @@ class ThreadScheduler:
                 graph="turn_runner",
             ).warning()
             return InjectionPack()
-        if pack.memory_hints:
-            initial_state["memory_hints"] = list(pack.memory_hints)
-        if pack.memory_block:
-            initial_state["memory_block"] = pack.memory_block
-        return pack
 
     async def _emit_memory_hit_event(
         self, ctx: "_RunContext", turn: Any, pack: "InjectionPack"
@@ -4637,8 +4753,14 @@ class ThreadScheduler:
         - 短事务变体：memory_service_factory 自持 session 写入即提交
           （_default_memory_service_factory 同款 TurnRunner 例外先例）。
         """
+        await self._writeback_memory_hits_usage(turn.user_id, pack.hits)
+
+    async def _writeback_memory_hits_usage(
+        self, user_id: Any, hits: list[dict[str, Any]]
+    ) -> None:
+        """usage 触点回写公共实现（常规 hits 与盘点 hits 共用；失败忽略）。"""
         memory_ids: list[str] = []
-        for hit in pack.hits:
+        for hit in hits:
             hit_id = hit.get("memory_id") if isinstance(hit, Mapping) else None
             if isinstance(hit_id, str) and hit_id and hit_id not in memory_ids:
                 memory_ids.append(hit_id)
@@ -4648,7 +4770,7 @@ class ThreadScheduler:
         try:
             async with factory() as service:
                 touched = await service.record_usage_writeback(
-                    user_id=str(turn.user_id),
+                    user_id=str(user_id),
                     memory_ids=memory_ids,
                 )
         except Exception as exc:  # noqa: BLE001 —— 增强层降级（REQ-035，不阻塞主链路）
@@ -4677,6 +4799,107 @@ class ThreadScheduler:
                 return  # 行缺失静默跳过（并发删除防御——_persist_query_type 同款）
             row.memory_hits = hits
             await session.commit()
+
+    async def _maybe_rewrite_inventory_memory_hits(
+        self, ctx: "_RunContext", business: Mapping[str, Any]
+    ) -> None:
+        """盘点轮 turns.memory_hits 列改写（memory-api.md §2/§5.2 v1.13；图外投影期）。
+
+        判据：stage(rewrite, done) ∧ extra.strategy == "recall" ∧ 图前候选成立
+        （ctx.memory_inventory 非 None）。命中则以盘点 hits 形态改写列（短事务，
+        发布后执行）并做盘点入选条目 usage 触点回写；**不发第二个 memory 事件**
+        （事件面零变更，G11）。幂等哨兵防 B19 纠错第二趟重复改写；改写/回写失败
+        仅 WARN 不挡主链路（REQ-035）。
+        """
+        if str(business.get("stage_key")) != "rewrite":
+            return
+        if str(business.get("status")) != "done":
+            return
+        inventory = ctx.memory_inventory
+        if inventory is None or ctx.memory_inventory_rewritten:
+            return
+        extra = business.get("extra")
+        strategy = extra.get("strategy") if isinstance(extra, Mapping) else None
+        if strategy != "recall":
+            return
+        ctx.memory_inventory_rewritten = True
+        hits: dict[str, Any] = {
+            "profile_used": bool(inventory.profile_used),
+            "items": list(inventory.hits),
+        }
+        if inventory.truncated:
+            hits["truncated"] = True
+        try:
+            await self._persist_memory_hits(ctx.turn_id, hits)
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（2.5 投影回落常规形态）
+            AgentLog(
+                message=(
+                    "turns.memory_hits 盘点轮改写失败（降级，不阻塞轮）："
+                    f"{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning(exc)
+        if inventory.hits:
+            # usage 回写防重口径（主会话裁定）：仅对「盘点入选 ∧ 不在常规 pack
+            # hits 交集」补回写——交集条目已由 _emit_memory_hit_event 回写过
+            extra_hits = [
+                hit
+                for hit in inventory.hits
+                if str(hit.get("memory_id")) not in ctx.memory_regular_hit_ids
+            ]
+            if extra_hits:
+                await self._writeback_memory_hits_usage(ctx.user_id, extra_hits)
+
+    async def _maybe_persist_regenerate_memory_hits(
+        self, ctx: "_RunContext", turn: Any, pack: "InjectionPack"
+    ) -> None:
+        """regenerate 首写 memory_hits 投影（仅当旧行缺投影时；已有列值不覆盖）。
+
+        regenerate 复用同一 turns 行（§2.12）：原轮已写 memory_hits 的保留旧值
+        （不破坏旧轮投影）；仅当列值缺失/空形态时以本轮 pack 首次写入（按
+        `search_strategy == "recall"` ∧ 盘点候选选盘点形态，否则常规形态）并触发
+        usage 触点回写（首次写入无重复计数）。失败仅 WARN（REQ-035）；**不发 SSE
+        memory 事件**（regenerate 事件面零变更）。
+        """
+        existing = getattr(turn, "memory_hits", None)
+        has_existing = (
+            isinstance(existing, Mapping)
+            and bool(existing)
+            and (bool(existing.get("profile_used")) or bool(existing.get("items")))
+        )
+        if has_existing:
+            return
+        strategy = str(getattr(ctx, "search_strategy", "") or "")
+        if strategy == "recall" and pack.inventory is not None:
+            selected = pack.inventory
+            hits: dict[str, Any] = {
+                "profile_used": bool(selected.profile_used),
+                "items": list(selected.hits),
+            }
+            if selected.truncated:
+                hits["truncated"] = True
+        else:
+            hits = {
+                "profile_used": bool(pack.profile_used),
+                "items": list(pack.hits),
+            }
+            if pack.truncated:
+                hits["truncated"] = True
+        if not hits["items"] and not hits["profile_used"]:
+            return
+        try:
+            await self._persist_memory_hits(ctx.turn_id, hits)
+        except Exception as exc:  # noqa: BLE001 —— 增强层降级（2.5 投影缺失回落空形态）
+            AgentLog(
+                message=(
+                    "turns.memory_hits regenerate 首写失败（降级，不阻塞轮）："
+                    f"{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning(exc)
+            return
+        if hits["items"]:
+            await self._writeback_memory_hits_usage(ctx.user_id, hits["items"])
 
     async def _consume_memory_directive(
         self, ctx: "_RunContext", turn: Any, directive: Any
@@ -5301,7 +5524,10 @@ class ThreadScheduler:
                         graph="turn_runner",
                     ).warning()
                     checkpointer = None
-            async with asyncio.timeout(timeout_s):
+            async with asyncio.timeout(timeout_s) as tm:
+                # M7 批次 2（OQ-61）：句柄入 ctx——翻译面消费 stage(file_gen, running)
+                # 帧时 reschedule 轮包络（正文包络+turn_extra_timeout_s，绝对时刻）
+                ctx.timeout_handle = tm
                 graph_stream = self._graph.astream(
                     initial_state,
                     config={
@@ -5442,6 +5668,20 @@ class ThreadScheduler:
                                 directive = update.get("memory_directive")
                                 if directive is not None:
                                     await self._consume_memory_directive(ctx, turn, directive)
+                                # M7 批次 2（REQ-075）：file_gen 信号旁路捕获
+                                # （memory_directive 同款惯例——选型说明见
+                                # _RunContext.file_gen_artifacts 注）：节点产出经
+                                # 顶层 updates 帧进 ctx 聚合；键缺席/形态非法零
+                                # 副作用（非文件轮 G3 逐字节）
+                                artifacts_update = update.get("file_gen_artifacts")
+                                if isinstance(artifacts_update, list) and artifacts_update:
+                                    ctx.file_gen_artifacts = [
+                                        dict(item)
+                                        for item in artifacts_update
+                                        if isinstance(item, Mapping)
+                                    ]
+                                if update.get("needs_file_gen") is True:
+                                    ctx.file_gen_intent = True
         except TimeoutError as exc:
             # 500301：零内容 failed+close；有部分内容（sources 已发布）→ 降级收束（timeout）
             await self._fail_turn(
@@ -5636,6 +5876,45 @@ class ThreadScheduler:
             ctx, final_state, query_type=_terminal_query_type()
         )
 
+    def _maybe_extend_file_gen_envelope(
+        self, ctx: _RunContext, business: Mapping[str, Any]
+    ) -> None:
+        """M7 包络扩展（REQ-075/OQ-61：轮包络=正文包络+`turn_extra_timeout_s`）：
+        消费到 `stage(file_gen, running)` 开档帧时把轮级 deadline 延长键值秒。
+
+        - reschedule 语义=**绝对时刻**（asyncio.timeout handle）——取当前 deadline
+          （`when()`）+ 增量（节点在正文之后、帧到达即 deadline 余量不足的真实窗口）；
+        - 键缺失/0/非法=零行为（G3 缺省逐字节——timeout_s 域 0~300，0=不延长合法值）；
+        - handle 缺席（图外直跑形态）/已过期（RuntimeError——超时收尾竞态）静默跳过，
+          不与超时收尾竞争；file_gen running 帧每轮恰一次（auto_retry 在节点内），
+          无重复延长面。
+        """
+        if (
+            business.get("stage_key") != "file_gen"
+            or business.get("status") != "running"
+        ):
+            return
+        section = (
+            ctx.spec_payload.get("file_gen")
+            if isinstance(ctx.spec_payload, Mapping)
+            else None
+        )
+        extra_s = 0.0
+        if isinstance(section, Mapping):
+            raw_extra = section.get("turn_extra_timeout_s")
+            if isinstance(raw_extra, (int, float)) and not isinstance(raw_extra, bool):
+                extra_s = float(raw_extra)
+        if extra_s <= 0:
+            return
+        handle = ctx.timeout_handle
+        if handle is None:
+            return
+        try:
+            handle.reschedule(handle.when() + extra_s)
+        except RuntimeError:
+            # handle 已过期/已收口（超时收尾竞态）——静默跳过（轮超时路径照常）
+            return
+
     async def _translate_custom(self, ctx: _RunContext, payload: dict[str, Any]) -> None:
         """custom 信号 → SSE 事件（一对一翻译；未知类型告警忽略）。
 
@@ -5659,8 +5938,12 @@ class ThreadScheduler:
             # M4 批次 3：rewrite/plan done 帧 extra.vision 补写（观测载体三键——
             # _merge_gate_hitl_extra 补写先例同构；ctx.vision_extra 缺席 no-op=G3）
             _merge_vision_stage_extra(ctx, business)
+            self._maybe_extend_file_gen_envelope(ctx, business)
             self._absorb_stage(ctx, business)
             await self._publish_and_persist(ctx, "stage", business)
+            # v1.13 盘点轮：rewrite done 判出 recall 且图前候选成立 → 改写
+            # turns.memory_hits（发布后短事务；不发第二个 memory 事件）
+            await self._maybe_rewrite_inventory_memory_hits(ctx, business)
         elif ptype == "rerank_scores":
             # REQ-071：内部信号（零 SSE、不落库）——暂存待紧随的 sources 批次消费；
             # 畸形载荷丢弃（无分=null，不阻断轮）

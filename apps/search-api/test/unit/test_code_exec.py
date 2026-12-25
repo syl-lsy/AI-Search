@@ -18,6 +18,7 @@ exit_code=-1 + error.name='CommandExecError' + traceback=['signal: killed']）�
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -464,6 +465,109 @@ def test_create_sandbox_wires_deny_all_network_policy(monkeypatch: pytest.Monkey
     assert captured["policy"] == {"default_action": "deny", "egress": None}
     network_policy = captured["create_kwargs"]["network_policy"]
     assert isinstance(network_policy, _FakePolicy)  # 策略对象直传 create（非缺省缺席）
+
+
+# ---- 产物行登记 register_code_artifacts（M7 批次 2 单元③：artifact_type 参数化；
+#       假体沿 test_artifact_service.py 假会话范式——零网络零真库，ORM 行内存构造）----
+
+
+class _RegisterSession:
+    """登记路径最小会话假体：async context manager + add 记录 + commit 计数
+    （register 自管 commit——短事务例外铁律 10）。"""
+
+    def __init__(self) -> None:
+        self.added: list[Any] = []
+        self.commits = 0
+
+    def add(self, obj: Any) -> None:
+        self.added.append(obj)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def __aenter__(self) -> "_RegisterSession":
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
+def _collected_artifact() -> code_exec.CollectedArtifact:
+    return code_exec.CollectedArtifact(
+        filename="artifacts/trend.png",
+        rel_path="threads/7d2f0a1e-1111-2222-3333-444455556666/artifacts/turnc31b9d74/trend.png",
+        sandbox_path="/root/workspace/out/trend.png",
+        size_bytes=45210,
+        content_type="image/png",
+    )
+
+
+_USER_ID = "00000000-0000-4000-8000-000000000001"
+
+
+def _register(session: _RegisterSession, **kwargs: Any):
+    import asyncio
+
+    return asyncio.run(
+        code_exec.register_code_artifacts(
+            lambda: session,
+            user_id=_USER_ID,
+            thread_id="7d2f0a1e-1111-2222-3333-444455556666",
+            turn_id="c31b9d74-abcd-0000-1111-222233334444",
+            artifacts=[_collected_artifact()],
+            **kwargs,
+        )
+    )
+
+
+def test_register_artifacts_default_type_is_code_output_unchanged() -> None:
+    """缺省行为逐字节不变（单元③灰度底线）：不传 artifact_type → 行落
+    code_output、registered 返回五键字符串字典逐字节同形、自管 commit 恰一次。"""
+    session = _RegisterSession()
+
+    registered = _register(session)
+
+    assert len(session.added) == 1
+    row = session.added[0]
+    from app.db.models import Artifact
+
+    assert isinstance(row, Artifact)
+    assert row.artifact_type == "code_output"  # 缺省=既有硬编码值
+    assert row.filename == "artifacts/trend.png"
+    assert row.rel_path == (
+        "threads/7d2f0a1e-1111-2222-3333-444455556666/artifacts/turnc31b9d74/trend.png"
+    )
+    assert row.size_bytes == 45210
+    assert row.content_type == "image/png"
+    assert str(row.user_id) == _USER_ID
+    assert row.id is not None  # uuid4 客户端承接
+    assert session.commits == 1  # 自管 commit（短事务例外）不变
+    assert registered == [
+        {
+            "artifact_id": str(row.id),
+            "filename": "artifacts/trend.png",
+            "rel_path": (
+                "threads/7d2f0a1e-1111-2222-3333-444455556666/"
+                "artifacts/turnc31b9d74/trend.png"
+            ),
+            "size_bytes": "45210",
+            "content_type": "image/png",
+        }
+    ]  # 返回字典五键逐字节同形（deep_code_exec 节点消费面零漂移）
+
+
+def test_register_artifacts_accepts_file_gen_type() -> None:
+    """artifact_type=file_gen（M7/REQ-075）→ 行落 file_gen，其余字段与返回形态
+    同缺省逐字节一致（登记参数化只动类型一列）。"""
+    session = _RegisterSession()
+
+    registered = _register(session, artifact_type="file_gen")
+
+    row = session.added[0]
+    assert row.artifact_type == "file_gen"
+    assert registered[0]["filename"] == "artifacts/trend.png"
+    assert registered[0]["size_bytes"] == "45210"
+    assert session.commits == 1
 
 
 @pytest.mark.asyncio

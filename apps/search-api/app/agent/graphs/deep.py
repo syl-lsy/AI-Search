@@ -51,8 +51,10 @@ write done 裸帧〔盘点 decisions[4]〕）。
 - `graph` 模块级编译产物供 langgraph.json `deep` 入口与 registry 注册共用。
 """
 
+from collections.abc import Mapping
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.nodes.deep_code_exec import code_exec as code_exec_node
@@ -64,6 +66,7 @@ from app.agent.nodes.deep_reflect import reflect, route_reflect
 from app.agent.nodes.deep_research import research
 from app.agent.nodes.deep_supplement import supplement as supplement_node
 from app.agent.nodes.deep_writer import writer as writer_node
+from app.agent.nodes.fast_file_gen import file_gen as file_gen_node
 from app.agent.nodes.kb_gate import (
     approval_wait,
     deep_kb_gate,
@@ -72,6 +75,38 @@ from app.agent.nodes.kb_gate import (
     deep_route_by_approval,
 )
 from app.agent.state import DeepState
+from app.core.config import sandbox_settings
+
+#: finalize 出条件边目标表（M7 批次 2，REQ-075/OQ-55——file_gen 报告完成后可选段｜END）
+_FINALIZE_TARGETS: list[str] = ["file_gen", END]
+
+
+def route_after_finalize(state: Any, config: RunnableConfig | None = None) -> str:
+    """finalize 出边（M7/REQ-075，api.md §7.4「deep 同构：stage(file_gen,*) 位于
+    writer 之后」）：**四条件相与**才进 file_gen——``.env SANDBOX_ENABLED``（连接
+    总闸，api.md §7.4:1156「前置四开关相与」第一开关，终审 #3 补进路由——对标
+    deep code_exec 路由级三条件相与先例 code_exec.py:244 is_code_exec_enabled /
+    deep_guards.route_guards:181；总闸关=零 stage 帧零 LLM 零沙箱）∧ Agent Spec
+    ``file_gen.deep_enabled``（deep 独立灰度键，节缺失/非 True 一律关=缺省不可达）
+    ∧ ``shadow`` 非 True（OQ-66 灰度次序闸门——与 fast 同款：shadow=true 落痕标定
+    期零 stage 帧零沙箱零 LLM，seed 缺省 true；落痕面=planner
+    extra.file_gen_intent，批次 3 已接——deep_planner stage(plan,done) extra，
+    mode 与本闸门的 spec 灰度子谓词同源〔deep_enabled/shadow 两键镜像，键可省三
+    形态终审 #12；总闸面不进 mode 镜像——deep_planner `_file_gen_intent_mode`〕）∧
+    ``state.needs_file_gen is True``（planner 并列信号，OQ-55——不扩
+    needs_code_exec）。任一不满足 → END（现状 finalize→END 直边行为逐字节，G3）。
+    降级路径 guards→degraded_writer→END 结构性不经过本节点（降级报告无文件生成面）。"""
+    if not sandbox_settings.enabled:
+        return END
+    spec_raw = state.get("spec") if isinstance(state, dict) else None
+    section = spec_raw.get("file_gen") if isinstance(spec_raw, Mapping) else None
+    if not isinstance(section, dict) or section.get("deep_enabled") is not True:
+        return END
+    if section.get("shadow") is True:
+        return END
+    if state.get("needs_file_gen") is True:
+        return "file_gen"
+    return END
 
 
 def build_deep_graph() -> Any:
@@ -101,6 +136,11 @@ def build_deep_graph() -> Any:
     # api.md §7.4 v1.42 code_exec 形态段——route_guards 三条件相与才路由，缺省
     # writer 逐字节 G3；快速模式永不挂载=fast 图结构哨兵单测锁死）
     builder.add_node("code_exec", code_exec_node)
+    # M7 批次 2（REQ-075/OQ-55）：file_gen 可选节点——**复用 fast 执行核心同一函数**
+    # （ARCH §4.2 v1.116「与 fast 同一预检函数/执行器共享」；数据源=writer 终稿正文
+    # answer_md——finalize 持久化投影键；deep_enabled 灰度键独立于 fast_enabled，
+    # G3 缺省关=分支不可达现状逐字节；降级路径 degraded_writer 直达 END 结构性不达）
+    builder.add_node("file_gen", file_gen_node)
     builder.add_node("kb_gate", deep_kb_gate)
     builder.add_node("approval_wait", approval_wait)
     builder.add_conditional_edges(START, deep_route_by_approval, ["planner", "research"])
@@ -122,7 +162,9 @@ def build_deep_graph() -> Any:
     )
     builder.add_edge("code_exec", "writer")
     builder.add_edge("writer", "finalize")
-    builder.add_edge("finalize", END)
+    # M7：finalize 出条件边（file_gen｜END——原 add_edge("finalize", END) 直边的
+    # 条件化改写，缺省逐字节，route_after_finalize G3 锁）
+    builder.add_conditional_edges("finalize", route_after_finalize, _FINALIZE_TARGETS)
     builder.add_edge("degraded_writer", END)
     builder.add_edge("approval_wait", END)
     return builder.compile()
