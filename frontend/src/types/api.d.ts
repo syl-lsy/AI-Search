@@ -3,6 +3,41 @@
  * 未镜像——M5 开工前同步）字段/枚举的静态镜像（冻结）
  *
  * 镜像基准：
+ *   - api.md v1.67（travel T3 批次 1 契约先行批·评审修复第 1 轮〔本批日期 2026-12-25〕：api.md §7.2
+ *     补 `extra.fixed` per-key 随批扩型钉注 + §7.4 travel 序列注行补镜像交叉引用——契约语义零变更、
+ *     本文件零类型形状变更，仅本登记行 hygiene〔v1.65/v1.64 零类型变更版次留行先例〕；★欠账登记
+ *     （api.md v1.67 §7.2 钉注点名、补型前不静默）：`StageExtra.fixed?: number`〔宽松 number 同
+ *     `citation_dropped` v1.27 先例〕在本文件尚未落型——随批次 4〔conflict_resolve 回路批〕与发射
+ *     侧同批落型（api.md v1.67 钉字「api.d.ts 补型与发射侧同批落」；v1.67 修复仅落 api.md、不代改
+ *     镜像文件）〔2026-12-25 修复轮 2 补登记行——评审 finding：该欠账此前从头注检索不到，本行闭合
+ *     检索路径〕
+ *   - api.md v1.66（travel T3 批次 1 契约先行批——本批日期 2026-12-25、契约设计决定书 2026-12-26 编制；
+ *     形状变更批；同批面=frontend-api.md v1.61（2026-12-26 钉正：frontend-api 修复轮终态）前端消费面登记）：AskMode +'travel'〔灰度总闸
+ *     spec.travel.enabled 缺省 false——关闸期 mode=travel 服务端一律 400001=现状逐字节 G3，批次 2
+ *     子图注册后由用户翻键放量〕/ StageKey +intake|orchestrate|conflict〔travel_writer 复用 write、
+ *     label 区分〕/ SSE 新事件仅两枚 intake_requested|intake_resolved（SseEventName+SseDataMap 各两
+ *     成员）/ approval_requested 增可选判别键 gate_kind?:"trip_approval" 与 conflicts?[]/
+ *     budget_overage?/transport_options?[]〔B22 KB 门轮四键全部省略=缺省形态 G3，沿 v1.12 键可省
+ *     先例〕/ ApprovalChoice +approve|adjust|cancel〔仅 gate_kind=trip_approval 轮合法，跨模式混用
+ *     一律 400001〕+ ApprovalDecisionRequest +selection?〔choice=adjust 必填=transport_options[].
+ *     option_id〕/ RegenerateTurnRequest +intake_overrides?〔出现即入 travel 分支；fast/deep 请求体
+ *     逐字节不变 G3〕/ TurnDetail +intake? 投影〔与 approval? 互斥回填、各自键可省〕/ intake 端点族
+ *     §2.15/§2.16 请求响应类型（#49/#50）/ ArtifactListItem·ArtifactBrief artifact_type +'trip'〔done
+ *     零新键——TripPlan 经 artifacts 通道〕/ §9 TravelIntakePreference（#51/#52「提问后继续」）/
+ *     ErrorCode 零新增〔409008 描述扩写=审批/问询两门共用条件 UPDATE 守卫〕——全部新面「实施归批次 N」
+ *     分期钉注、零摘牌字样（子图=批次 2/工具层=批次 3/投影与 TripPlan=批次 4/HITL 双门+端点=批次 5/
+ *     前端消费=批次 6）；扩值窄化点如实登记、本批收窄修正零行为变更：①ApprovalChoice 扩 travel 三值
+ *     后 ApprovalSheet.vue submitReselect 原「仅排除 custom」守卫不再收窄到 HitlScopeOverride——
+ *     守卫改 override 三值白名单（该 KB 门弹层 travel 三值本就不可达，运行时可达集零变化）；②travel
+ *     轮事件面（intake 两帧/stage 三值）前端本批零派发零渲染——turnStream 未知事件名静默忽略（前向
+ *     兼容既有语义，行 223），SSE_EVENT_NAMES 与 guards ARTIFACT_TYPES 白名单数组本批不扩（批次 6
+ *     消费批随批扩）。镜像批 vue-tsc --noEmit 同批跑过（exit 0）。〔2026-12-25 修复轮 1 补记——评审
+ *     finding：决定书红线 13「metadata 观测键名三面一致」第三腿（api.d.ts）此前缺失（沿观测键不进
+ *     类型面惯例、tools_summary_compact/intake_brief_compact 零出现）；归一=键名以注释级钉注落本
+ *     文件头部「Langfuse metadata 观测键」小节（键名逐字对齐 ARCH §6.6/立项 §3.10）——零类型形状
+ *     变更〔api.md v1.66 本身零变更＝修复轮 1 时点事实；修复轮 2 终态追记：api.md 修复第 1 轮已升
+ *     v1.67 并以 §7.2 钉注点名本文件 `StageExtra.fixed` 补型欠账——欠账登记见上方 v1.67 基准行，
+ *     原「不另立基准行」理由句自此废止〕、vue-tsc --noEmit 修复轮复跑 exit 0，详见下方钉注小节〕
  *   - api.md v1.65（批次 5 契约钉正批 2026-12-24：文档-实态对齐钉注——§5.3 魔数嗅探字节精度/
  *     §7.4 done 例 filename 时间戳秒精度/register_error 孤儿回收实态钉注；端点/字段/事件/
  *     错误码/DDL 零变更——本文件零类型形状变更，仅本登记行 hygiene）
@@ -35,6 +70,21 @@
  *   - frontend-api.md §8.5（镜像类型清单）+ §8.9（类型盲区纪律）
  *   - .zcode/workflow-drafts/batch7-handoff.md §1（A6 前置小修落型口径：images 条目键可省）
  *
+ * Langfuse metadata 观测键（travel 轮）——契约设计决定书红线 13「观测键名三面一致（ARCH §6.6 =
+ * api.d.ts = 立项 §3.10）」归一落痕（批次 1 契约先行批 2026-12-25 修复轮 1；非 api.md 镜像面、
+ * 注释级承载零类型形状变更）：travel GENERATION metadata 根键三枚 = mode:"travel"（OQ-7 收编进
+ * 契约）+ tools_summary_compact（工具名+参数截断+结果状态）+ intake_brief_compact（intake brief
+ * 摘要投影）；eval_* 声明键沿 ADR-023：travel_writer GENERATION 发 eval_answer、travel_orchestrate
+ * GENERATION 发 eval_plan、intake GENERATION 归批次 2 随真件投影落。性质与边界：此为 Langfuse
+ * 观测面键——前端零消费、非 REST/SSE 请求响应字段，api.md v1.66 / frontend-api.md v1.60 零承载
+ * （修复轮 grep 实证三面零命中），故沿仓内「Langfuse 观测键不进 api.d.ts 类型面」惯例
+ * （eval_answer/eval_plan 自 ADR-023 起同未入类型成员）仅以本钉注承载键名、不发明类型成员；
+ * 权威定义面 = ARCHITECTURE §6.6「travel 观测面」（v1.120）与立项 docs/travel-initiation-20261129.md
+ * §3.10，本钉注键名与其逐字一致——红线 13 三面一致自此字面成立；实装分期沿 ARCH §6.6 投影实装
+ * 分期原文 = 批次 2（mode 根键 + intake GENERATION 投影）/ 批次 4（tools_summary_compact +
+ * travel_writer/orchestrate eval_*，镜像 _with_strategy_metadata 先例）/ 批次 7（Langfuse 侧评估器
+ * 配置与黄金集基线）。
+ *
  * 铁律：契约变更必须同步本文件（评审 diff 核对）；本文件是静态镜像、非运行时校验器——
  * 运行时形态防线 = 镜像同步 + src/mocks fixture 测试 + 评审 diff（§8.9⑥）。
  * 禁 as 双重断言与 @ts-ignore；无类型边界产物先守卫收窄（§8.9①②③）。
@@ -65,7 +115,7 @@ export type ErrorCode =
   | '409005' // 线程有进行中轮次，不可删除（api.md §0 v1.18，REQ-059）
   | '409006' // 轮次不支持重新生成（api.md §0 v1.28，REQ-063——非 {degraded,failed} 终态/零来源/regenerate 进行中重复点击单码覆盖；deep 有源 degraded/failed 轮 v1.28 起可重生成，原「deep 轮一律拒收」收窄为 deep 零源/进行中形态）
   | '409007' // 已有进行中的知识库导入任务（api.md §0 v1.30，REQ-067——已批准（2026-11-22 确认点②）；pending/running 导入任务存在时重复触发 POST /kb/import/jobs；409004 记忆抽取同族语义）
-  | '409008' // 轮次不在待审批态或审批裁决冲突（api.md §0 v1.37，REQ-069——B22 HITL 审批门：非 awaiting_approval 轮调用 POST /turns/{id}/approval；或同轮已按不同 choice 裁决后再提交/超时收口后的人为裁决；同 choice 重复提交为幂等 200 不产生本码；定号注：计划草案 409007 已被 kb_import_jobs 占用顺延）
+  | '409008' // 轮次不在待审批态或审批裁决冲突（api.md §0 v1.37，REQ-069——B22 HITL 审批门：非 awaiting_approval 轮调用 POST /turns/{id}/approval；或同轮已按不同 choice 裁决后再提交/超时收口后的人为裁决；同 choice 重复提交为幂等 200 不产生本码；定号注：计划草案 409007 已被 kb_import_jobs 占用顺延）。v1.66 描述扩写+触发面补 intake——「轮次不在挂起待决态（审批/问询）或收口冲突」：非 intake 挂起轮调用 POST /turns/{id}/intake、异载荷再提交同落本码（同载荷深比较相等=幂等 200）——审批/问询两门共用条件 UPDATE 守卫；travel 批次零新错误码（复用 400001/404001/409006/409008；409009 已被 M4 webhook 占用不新增）
   | '413001' // 文件超过大小上限
   | '413002' // 附图超过大小上限（api.md §0 v1.49，REQ-025——附图提问单张图片解码后 > 5MB；413001 已被 KB 上传占用顺延）
   | '415001' // 不支持的文件类型
@@ -130,8 +180,8 @@ export interface ReadinessResponse {
  * 2. 线程与轮次（api.md §2）
  * =========================================================== */
 
-/** §2.1 mode 枚举 */
-export type AskMode = 'fast' | 'deep'
+/** §2.1 mode 枚举（v1.66 起 +travel 第三值——travel 旅游规划轮，REQ-079/M8/ADR-026；灰度总闸 Agent Spec `spec.travel.enabled` 缺省 false：false 期间〔含批次 2 子图注册前全部时段〕服务端对 mode=travel 一律 400001=现状逐字节 G3，批次 2 子图注册后由用户翻键放量；前端模式选择器第三档与入口处理归批次 6） */
+export type AskMode = 'fast' | 'deep' | 'travel'
 
 /** §2.1/§3.1 chat 模型键集合（v1.7：qwen|glm|deepseek；选项以 GET /models 返回为准） */
 export type ChatModelKey = 'qwen' | 'glm' | 'deepseek'
@@ -166,13 +216,13 @@ export type ThreadModeSummary = 'fast' | 'deep' | 'mixed'
 /** §2.5 degraded_reason 枚举 */
 export type DegradedReason = 'timeout' | 'budget' | 'source_failure'
 
-/** §2.5/§7.2 stage_key 枚举 */
-export type StageKey = 'rewrite' | 'search' | 'read' | 'reflect' | 'plan' | 'write' | 'code_exec' | 'file_gen'
+/** §2.5/§7.2 stage_key 枚举（v1.66 起 +intake|orchestrate|conflict 三值——travel 子图专用〔解析问询段/统筹派发段/冲突校验段，REQ-079〕；travel_writer 复用既有 write、label 区分——write 不新增变体；travel 轮零 sources/images 帧，stage 派发消费归批次 6） */
+export type StageKey = 'rewrite' | 'search' | 'read' | 'reflect' | 'plan' | 'write' | 'code_exec' | 'file_gen' | 'intake' | 'orchestrate' | 'conflict'
 
 /** §2.5 stages[].status / §7.2 stage 事件 status */
 export type StageStatus = 'running' | 'done' | 'failed'
 
-/** §7.2 stage 事件 extra.subagents[]（deep 的 search/read 阶段专用） */
+/** §7.2 stage 事件 extra.subagents[]（deep 的 search/read 阶段专用；v1.66 travel 轮复用同形——orchestrate 段 subtopic 域值=transport|hotel|attraction|dining〔域进度帧同 key 多次出现、条目逐域就地更新，api.md §7.4 travel 序列〕，类型形状零变更） */
 export interface SubAgent {
   subtopic: string
   status: 'running' | 'done' | 'failed'
@@ -529,6 +579,8 @@ export interface TurnDetail {
   memory_hits?: MemoryHits
   /** v1.37（B22/REQ-069）审批门投影四形态（非门轮键整体省略不置 null；pending 即轮 status=awaiting_approval——刷新恢复以本字段为准源重新打开弹层；v1.38 钉：status=canceled 的审批行 approval 键整体省略——审计留痕在 turn_approvals 表，回看面无审批折叠条） */
   approval?: TurnApproval
+  /** v1.66（travel intake 问询门投影，REQ-079；实施归批次 5）两形态（非 intake 轮键整体省略不置 null——镜像上方 approval 键省略先例）——**与 approval 二键互斥回填、各自键可省**（同一轮至多一类挂起载体：trip_approval=turn_approvals 行 / intake=turn_intakes 行；pending 即轮 status=awaiting_approval 且载体=turn_intakes 行——刷新恢复经本字段重开 IntakeSheet，沿生命周期 15 对账先例） */
+  intake?: TurnIntake
   /** v1.37（B22）awaiting_approval 累计时长毫秒——非零才携带（键可省口径；duration_ms 同步扣除 awaiting 时长〔hitl-OQ-03〕） */
   awaiting_ms?: number
   /** M4 批次 2 s0（D4）非终态诊断聚合——completed/degraded/failed 都可有；无诊断键整体省略不置 null；与 error（终态失败载荷，仅 failed 轮）互不派生；前端本批零消费义务（frontend-api.md 零渲染判定） */
@@ -562,13 +614,15 @@ export interface FeedbackResponse {
  * 2.13 POST /api/v1/turns/{turn_id}/approval —— 审批裁决（v1.37 增，B22/REQ-069/A54）
  * ----------------------------------------------------------- */
 
-/** §2.5/§7.2 v1.37 审批裁决四选项（hitl-OQ 裁决值域） */
-export type ApprovalChoice = 'kb_only' | 'web_only' | 'both' | 'custom'
+/** §2.5/§7.2 v1.37 审批裁决四选项（hitl-OQ 裁决值域）；v1.66 起 +approve|adjust|cancel 三值——travel trip_approval 门专用〔REQ-079：仅 gate_kind=trip_approval 轮合法，跨模式混用〔KB 门轮提交 travel 三值、travel 门轮提交 B22 四值〕一律 400001；判别键 gate_kind 携带于同门 approval_requested 帧〕 */
+export type ApprovalChoice = 'kb_only' | 'web_only' | 'both' | 'custom' | 'approve' | 'adjust' | 'cancel'
 
-/** §2.13 请求体：choice 必填枚举（缺失/非法→400001）；note 可选 ≤500 字（任意 choice 可附带——协议面无 choice 限制；服务端过 query 同款 sanitize 管道〔R35〕后落库，不改检索范围） */
+/** §2.13 请求体：choice 必填枚举（缺失/非法→400001）；note 可选 ≤500 字（任意 choice 可附带——协议面无 choice 限制；服务端过 query 同款 sanitize 管道〔R35〕后落库，不改检索范围）。v1.66 travel trip_approval 门形态（REQ-079；实施归批次 5）+selection?：仅 choice="adjust" 时必填，值=gate_payload.transport_options[].option_id；其余 choice 携带或取值不在 transport_options 域→400001；B22 KB 门轮请求体形状逐字节不变〔G3〕 */
 export interface ApprovalDecisionRequest {
   choice: ApprovalChoice
   note?: string
+  /** v1.66 增（travel trip_approval 门）——键可省沿 v1.12 images 先例 */
+  selection?: string
 }
 
 /** §2.13 响应 data：202=首次成功（阶段 2 已调度）/ 200=幂等重复（返回已记录裁决，不重复触发阶段 2）；信封 code 恒 "0"、status 恒 "running" */
@@ -595,15 +649,37 @@ export type TurnApproval =
   | { status: 'no_hit'; verdict: 'no_hit' }
   | { status: 'shadow'; verdict: 'has_hit' | 'no_hit' }
 
-/** §7.2 approval_requested（审批请求，B22 HITL 门——仅 enforce 弹窗形态；阶段 1 门判定落库后发布，入 turn_events 落库子集可重放；受 seq 幂等门保护） */
+/** §7.2/§2.13 gate_payload travel 形态 conflicts[] 条目（v1.66 增，REQ-079；conflict_check 冲突规则产出——severity=soft 只产建议不进 trip_approval 触发条件、hard 触发行程确认门〔含 hard 冲突 ≤3 轮未解〕；实施归批次 4 规则注册表） */
+export interface ConflictItem {
+  rule_id: string
+  severity: 'soft' | 'hard'
+  /** 涉及实体（元素形状契约未钉——批次 4 TripPlan 契约落地随批钉字；宽松 string[] 同 query_lang 宽松先例，消费前按值收窄） */
+  entities: string[]
+  /** 可自动修复建议（缺则省略该键，沿 v1.12 先例） */
+  suggestion?: string
+}
+
+/** §7.2/§2.13 gate_payload travel 形态 transport_options[] 条目（v1.66 增，REQ-079；option_id=§2.13 selection 取值域；其余键上游自定放行〔契约「…」开放形态，同 StageExtra docstring 注记先例〕——批次 4 TripPlan 契约落地随批扩型，本批不发明字段） */
+export interface TransportOption {
+  option_id: string
+  summary: string
+}
+
+/** §7.2 approval_requested（审批请求，B22 HITL 门——仅 enforce 弹窗形态；阶段 1 门判定落库后发布，入 turn_events 落库子集可重放；受 seq 幂等门保护）。v1.66 travel trip_approval 门复用本帧承载（**零新事件类型**；发射时机/落库/重放/seq 幂等门语义沿既有条目）：+可选判别键 gate_kind:"trip_approval" 与 conflicts?[]/budget_overage?/transport_options?[] 三可选键——**B22 KB 门轮四键全部省略=缺省形态**（payload 逐字节现状 G3；键可省沿 v1.12 images/v1.57 origin 先例），travel 门轮恒带 gate_kind、其余三键按触发源（verdict=budget|transport|conflict）携带；实施归批次 5 */
 export interface SseApprovalRequestedEvent extends SseBase {
   verdict: 'has_hit'
   /** 等待窗截止（服务端超时判据 expires_at；前端倒计时仅消费做展示，不做本地超时动作） */
   expires_at: IsoTimestamp
   previews: ApprovalPreview[]
+  /** v1.66 travel 门判别键（仅 travel 门轮携带；前端 ==='trip_approval' 收窄分派 TripApprovalSheet、键省略走既有 ApprovalSheet 路径——frontend-api.md §3 v1.60 生命周期 17） */
+  gate_kind?: 'trip_approval'
+  conflicts?: ConflictItem[]
+  /** 预算超支百分比（触发源=budget 时携带） */
+  budget_overage?: number
+  transport_options?: TransportOption[]
 }
 
-/** §7.2 approval_resolved（审批收口——裁决提交/超时收口/用户取消/interrupt·rollback 四路径；与 approval_requested 成对可重放） */
+/** §7.2 approval_resolved（审批收口——裁决提交/超时收口/用户取消/interrupt·rollback 四路径；与 approval_requested 成对可重放）。v1.66 travel trip_approval 门轮**载体零新键**、choice 值域=approve|adjust|cancel（超时收口 choice=cancel、decided_by=timeout——§2.13 travel 形态；**红线钉字：裁决门禁止静默放行**；超时后再到的人为裁决→409008 沿既有竞态口径） */
 export interface SseApprovalResolvedEvent extends SseBase {
   /** timeout 收口=缺省策略值 hybrid 对应 both；cancel 收口无 choice——键省略 */
   choice?: ApprovalChoice
@@ -611,6 +687,103 @@ export interface SseApprovalResolvedEvent extends SseBase {
   /** 收口路径留痕：submit=裁决提交 | timeout=超时收口 | cancel=用户取消 | conflict=interrupt/rollback 直接收尾 */
   resolved_by: 'submit' | 'timeout' | 'cancel' | 'conflict'
   next_stage?: 'search'
+}
+
+/* -------------------------------------------------------------
+ * 2.15/2.16 —— intake 问询门（travel 旅游规划轮，REQ-079，v1.66 增；实施归批次 5——
+ * 本文件为契约先行镜像，消费面归批次 6）
+ * ----------------------------------------------------------- */
+
+/** §2.15 answers 值域 / brief.fields[].value（string | number | string[]——类型不合 400001） */
+export type IntakeAnswerValue = string | number | string[]
+
+/** intake brief 字段来源（extracted=解析抽取 | user=用户表单提交 | assist=「帮我建议」假设模式〔OQ-14——走假设并在 assumptions[] 醒目标注〕） */
+export type IntakeFieldSource = 'extracted' | 'user' | 'assist'
+
+/** §7.2 intake_requested.fields[] 条目（key/tier/type/required 的权威=Nacos travel.intake.fields 20 项三档注册表——档位/类型字面值不在契约钉、宽松 string；value?/source? 仅已解析字段携带〔source='extracted'〕，缺项条目省略两键——键可省沿 v1.12 先例） */
+export interface IntakeFormField {
+  key: string
+  tier: string
+  type: string
+  required: boolean
+  value?: IntakeAnswerValue
+  source?: IntakeFieldSource
+}
+
+/** brief.fields 条目值（与 turn_intakes.brief 列同形） */
+export interface IntakeFieldValue {
+  value: IntakeAnswerValue
+  source: IntakeFieldSource
+}
+
+/** 合并后 intake brief（§2.5/§2.16/§7.2 intake_resolved 与 turn_intakes.brief 列同形；assumptions=假设显式标注〔OQ-14〕、registry_version=注册表版本标识〔审计/评测判读该次解析对所属注册表代次〕） */
+export interface IntakeBrief {
+  fields: Record<string, IntakeFieldValue>
+  assumptions: string[]
+  registry_version: string
+}
+
+/**
+ * §2.5 intake 投影两形态（v1.66 增，travel intake 问询门；实施归批次 5）：pending=待作答
+ * （轮 status=awaiting_approval 且载体=turn_intakes 行；expires_at 仅「提问后继续」偏好开启时
+ * 携带〔关闭〔缺省〕=一直挂起、键省略，OQ-14——沿 v1.12 键可省先例〕）；answered/assisted/
+ * passthrough/canceled=已收口四态（turn_intakes 行列投影）+ intent 解析四态〔解析留痕，评测/
+ * 审计承载 OQ-10〕。判别：status==='pending' 收窄 pending 形态（禁 as 断言）。
+ */
+export type TurnIntake =
+  | {
+      status: 'pending'
+      brief: IntakeBrief
+      missing_fields: string[]
+      expires_at?: IsoTimestamp
+      requested_at: IsoTimestamp
+    }
+  | {
+      status: 'answered' | 'assisted' | 'passthrough' | 'canceled'
+      intent: 'new_trip' | 'correction_explicit' | 'correction_ambiguous' | 'non_travel'
+      brief: IntakeBrief
+      resolved_at: IsoTimestamp
+    }
+
+/** §2.15 请求体（POST /api/v1/turns/{turn_id}/intake，#49；answers/assist_fields 两键可省——两键皆缺按零答案提交处理；answers 键须 ∈ 注册表〔非法键 400001〕；assist_fields ∩ answers 键交集必须为空〔交集非空 400001〕；实施归批次 5） */
+export interface IntakeSubmitRequest {
+  answers?: Record<string, IntakeAnswerValue>
+  assist_fields?: string[]
+}
+
+/** §2.15 响应 data（202=首次成功〔沿 §2.13 形态同构〕/200=幂等同载荷重复；status 恒为 running〔复检已过门续跑〕或仍挂起态〔缺项复检未过——再次 intake_requested〕） */
+export interface IntakeSubmitData {
+  turn_id: Uuid
+  status: 'running' | 'awaiting_approval'
+}
+
+/** §2.16 响应 data（GET /api/v1/threads/{thread_id}/intake，#50）：线程最近有效 brief（turn_intakes.status∈{answered,assisted} 中 resolved_at 最新一行；pending/passthrough/canceled 行不入选）——纠错通道 B 继承与 IntakeSheet 预填复开唯一数据源。**消费形态=data 可为 null**：无记录返回 data:null（非 404——线程存在尚无 intake 属正常初态）；线程不存在/越权 404001 */
+export interface ThreadIntakeData {
+  turn_id: Uuid
+  status: 'answered' | 'assisted'
+  intent: 'new_trip' | 'correction_explicit' | 'correction_ambiguous' | 'non_travel'
+  brief: IntakeBrief
+  missing_fields: string[]
+  requested_at: IsoTimestamp
+  resolved_at: IsoTimestamp
+}
+
+/** §7.2 intake_requested（intake 问询门挂起帧——travel 子图第一挂起点）：发射后轮置 awaiting_approval（载体=turn_intakes 行）、连接仅心跳〔挂起期心跳照常 §7.1〕；入 turn_events 落库子集可重放、受 seq 幂等门保护——**§2.5 intake 投影为事实源，本事件为通知通道**（IntakeSheet 断线重连/刷新恢复依据）；实施归批次 5 */
+export interface SseIntakeRequestedEvent extends SseBase {
+  fields: IntakeFormField[]
+  /** 缺项键清单（挂起判据投影——硬必答缺项必在列） */
+  missing_fields: string[]
+  /** 「提问后继续」偏好开启时携带（=now+travel.intake.ask_continue_timeout_s 缺省 300s，OQ-14）；关闭〔缺省〕键省略=一直挂起（键可省沿 v1.12 先例；计时权威在服务端——前端倒计时纯展示，零本地超时动作〔HitlSheet 壳既有形态〕） */
+  expires_at?: IsoTimestamp
+  registry_version: string
+}
+
+/** §7.2 intake_resolved（intake 收口帧）：§2.15 提交/超时收口/用户取消三路径，TurnRunner 在轮置 running/canceled 后发布——与 approval_resolved 成对语义同构；入 turn_events 落库子集可重放（多标签页收敛通知）；随后 stage(intake,done) 与后续事件流照常〔canceled 路径 done(finish=canceled, cancel_reason=user)〕；实施归批次 5 */
+export interface SseIntakeResolvedEvent extends SseBase {
+  /** submitted=用户表单提交（§2.15）| timeout_assist=「提问后继续」超时自动关闭〔空字段走「帮我建议」假设模式继续、未填字段不阻塞不重问，OQ-14；目的地为空不可假设→轮以「缺目的地未规划」说明收尾——不重问不死循环不置 degraded〕| canceled=用户关闭 sheet/显式取消轮 */
+  resolution: 'submitted' | 'timeout_assist' | 'canceled'
+  /** 合并后 brief（timeout_assist 收口含 assist 补齐字段与 assumptions[] 醒目标注）；canceled 收口无 brief——键省略（沿 approval_resolved cancel 收口无 choice 键省略先例） */
+  brief?: IntakeBrief
 }
 
 /* -------------------------------------------------------------
@@ -624,8 +797,23 @@ export interface CancelTurnData {
 }
 
 /* -------------------------------------------------------------
- * 2.12 POST /api/v1/turns/{turn_id}/regenerate —— degraded 轮仅重新生成（v1.19 增）
+ * 2.12 POST /api/v1/turns/{turn_id}/regenerate —— degraded 轮仅重新生成（v1.19 增；v1.66 +travel 分支）
  * ----------------------------------------------------------- */
+
+/**
+ * §2.12 请求体（v1.66 增，REQ-079 travel 分支；实施归批次 5）：fast/deep 分支**恒为空请求体**
+ * （不带本键——既有前置四条与行为逐字节不动 G3）；键出现即入 travel 分支（分支前置=mode=travel ∧
+ * status∈{completed,degraded,failed}〔completed 为 travel 常态入口——行程视图「调整需求重选」；
+ * sources 非空判据对 travel 轮不适用〕∧ 同线程无进行中/排队轮〔第 4 条不变〕，任一不满足 409006
+ * 单码覆盖零新错误码）；语义=overrides 与该轮 turn_intakes 最近 brief 合并成新 brief 后**同轮
+ * 全量重规划**（四域专家重跑——与 fast/deep「重放起点=write」显式不同；同轮 EventBus reopen+
+ * 409006 先例、非新轮）；合并后仍缺硬必答项→travel_intake 复检再走 intake 门挂起（§2.15）。
+ * 内层值形状契约未钉（仅钉 object、非对象形态 400001）——按合并目标 brief.fields 值域沿 §2.15
+ * answers 落型，批次 5 实批评审钉字可收紧。
+ */
+export interface RegenerateTurnRequest {
+  intake_overrides?: Record<string, IntakeAnswerValue>
+}
 
 /**
  * §2.12 响应 data（v1.19 增，REQ-063/A47；v1.28 前置放开 mode∈{fast,deep}）：degraded/
@@ -662,10 +850,14 @@ export interface Artifact {
  * M4；api.md §5.2 v1.36 实装状态钉注——后端列表端点未实装，本 schema 冻结为实装依据）。
  * 八键逐字镜像 api.md §5.2 冻结 schema；与 §2.8 export 响应型（上方 Artifact）**不同构**
  * （本型带 turn_id、无 thread_id）——:552-556 docstring 明令另立本型，不共用不互指。
+ * v1.66（travel 批次 1，REQ-079）：artifact_type +'trip'——travel TripPlan JSON
+ * （content_type="application/json"、轮级归属 turn_id 恒非空）；前端线程级 ArtifactPanel 渲染集
+ * 不含 trip（过滤在前端、本端点响应形状零变更）；trip 条目消费=TripItineraryView 轮终态经本端点
+ * 列表（type=trip 过滤）+§5.3 下载拉取渲染（归批次 6）；实施归批次 4。
  */
 export interface ArtifactListItem {
   artifact_id: Uuid
-  artifact_type: 'report' | 'code_output' | 'file_gen'
+  artifact_type: 'report' | 'code_output' | 'file_gen' | 'trip'
   filename: string
   size_bytes: number
   content_type: string
@@ -681,10 +873,10 @@ export interface ArtifactListData {
   items: ArtifactListItem[]
 }
 
-/** §7.2/§2.5 v1.63（M7，REQ-075）轮级生成文件条目——仅 artifact_type=file_gen；键集冻结五键，与 §5.2 列表条目不同构（无 created_at/download_path，下载经 §5.2 或同轮列表） */
+/** §7.2/§2.5 v1.63（M7，REQ-075）轮级生成文件条目——键集冻结五键，与 §5.2 列表条目不同构（无 created_at/download_path，下载经 §5.2 或同轮列表）。v1.66（travel 批次 1，REQ-079）：artifact_type 联合 +'trip'——done.artifacts 既有键携带 travel TripPlan 行（**done 零新键**，TripPlan 经 artifacts 通道；§7.4 travel 序列 done(completed, artifacts=[{artifact_type:"trip",…}])；实施归批次 4，TripItineraryView 渲染消费归批次 6） */
 export interface ArtifactBrief {
   artifact_id: Uuid
-  artifact_type: 'file_gen'
+  artifact_type: 'file_gen' | 'trip'
   filename: string
   content_type: string
   size_bytes: number
@@ -1139,6 +1331,25 @@ export interface ResolveConflictData {
 }
 
 /* =============================================================
+ * 9. 用户偏好（api.md §9——travel intake 问询门「提问后继续」，REQ-079/OQ-14，v1.66 增；
+ *    §6 总表 #51/#52；实施归批次 5〔端点〕、设置页消费归批次 6）
+ * =========================================================== */
+
+/**
+ * §9.1/§9.2 GET|PUT /api/v1/preferences/travel-intake data：GET 无行返回缺省
+ * `{ask_continue_enabled: false}` **不建行**（读不写，沿 GET 无副作用惯例）；PUT upsert 必填、
+ * 非布尔 400001，响应=写入后现值。语义：开启=intake sheet 挂起 travel.intake.ask_continue_timeout_s
+ * （缺省 300s，Nacos 热更键）无作答自动收口 timeout_assist；关闭〔缺省〕=一直挂起直到作答。
+ * **作用域仅 intake 问询门**——trip_approval 裁决门不受本开关影响（超时策略独立键族
+ * travel.approval.on_timeout 值域 {cancel}；**裁决门禁静默放行红线**）。REST 键
+ * ask_continue_enabled 与存储键 enabled（pref_key=travel.intake.ask_continue，user_preferences
+ * 表 UNIQUE(user_id, pref_key)）的映射为服务端固定转换、前端只见本契约键面。
+ */
+export interface TravelIntakePreference {
+  ask_continue_enabled: boolean
+}
+
+/* =============================================================
  * 7. SSE 事件协议（api.md §7 独立冻结节）
  * =========================================================== */
 
@@ -1242,7 +1453,7 @@ export interface SseErrorEvent extends SseBase {
   stage_key?: StageKey
 }
 
-/** SSE 事件类型枚举（§7.2 全集：stage/token/thinking/sources/images/context_compact/memory/done/followups/approval_requested/approval_resolved/error） */
+/** SSE 事件类型枚举（§7.2 全集：stage/token/thinking/sources/images/context_compact/memory/done/followups/approval_requested/approval_resolved/intake_requested/intake_resolved/error；v1.66 起 +intake 两帧——travel 子图第一挂起点/收口帧，REQ-079；实施归批次 5，前端派发消费归批次 6） */
 export type SseEventName =
   | 'stage'
   | 'token'
@@ -1255,6 +1466,8 @@ export type SseEventName =
   | 'followups'
   | 'approval_requested'
   | 'approval_resolved'
+  | 'intake_requested'
+  | 'intake_resolved'
   | 'error'
 
 /** SSE data payload 按事件名的映射（turnStream.ts 解析时按 event 收窄的依据） */
@@ -1270,6 +1483,8 @@ export interface SseDataMap {
   followups: SseFollowupsEvent
   approval_requested: SseApprovalRequestedEvent
   approval_resolved: SseApprovalResolvedEvent
+  intake_requested: SseIntakeRequestedEvent
+  intake_resolved: SseIntakeResolvedEvent
   error: SseErrorEvent
 }
 

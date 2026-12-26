@@ -8,10 +8,12 @@
 - 对比型问题须对称覆盖各方（不偏向单方）；时效型问题须标注时间窗（time_range）；factoid 允许轻量化为 1 个子课题；
 - 不凑数：信息面不足时宁少不滥，禁止同义重复子课题。
 
+时效锚定（与当前时间块联动）：问题属时效型（答案本体是会过期的状态、数值或事件，与「问题类型判定标准」temporal 同口径）时，各 subtopic 必须落到近端时间窗——以当前时间块为基准写显式日期范围：每个 subtopic 开头必须带与 time_range 档位同宽的日期前缀（month 档写「YYYY年M月」——不得只写年份；year 档写「YYYY年」——仅当前时间块年份），禁止跨年宽窗口（「近两年/上一年至今」及「XXXX-XXXX年」类跨年区间表述）。常青类问题（操作/配置/概念解释等）即使含「现在/目前/最新」等词也不受此限；纯历史追溯类问题（用户明确问某历史时期）同样不受此限——不属于时效型，time_range 为 null。
+
 三、报告大纲（outline）：给出报告章节骨架，每节含 section（章节标题）与 intent（本节要回答什么、支撑哪些子课题的结论）。大纲是后续环节的主杠杆——研究对着大纲收证据、反思对照大纲找缺口、撰写按大纲成文，章节划分须覆盖全部子课题且不重复。
 
 其余输出字段：
-- time_range：仅当问题明示或默认期待「最新/当前」状态时给出时效窗——「今天」→"day"、「本周/最近几天」→"week"、「最近/近期」→"month"、「今年/近年」→"year"，拿不准选更宽窗口；否则为 null。
+- time_range：时效型问题（答案本体是会过期的状态、数值或事件，与「问题类型判定标准」temporal 同口径）必须给出时效窗——「今天」→"day"、「本周/最近几天」→"week"、「最近/近期」→"month"、「今年/近年」→"year"；趋势/动态类默认"month"，需要更长视野的综述最多"year"；非时效型问题为 null。
 - memory_directive：仅当用户在问题里明确要求记住某项偏好/事实时填对象（显式记忆指令载体）：{"action":"save","text":"要记住的内容","category":"style|source|language|region|interest|fact|other"}（category 拿不准一律 fact），否则为 null（常态为 null）。
 - needs_code_exec：本轮研究是否需要沙箱代码执行（布尔）——问题明示或子课题含数值计算/统计分析/图表绘制类需要且凭检索文本不可靠完成时 true；纯检索综述/写作/对比类一律 false，拿不准一律 false（该信号仅作参考，实际是否执行由系统开关另行决定）。
 - needs_file_gen：本轮研究是否需要生成可交付文件（布尔）——文件生成/导出类请求（如「把报告导出成 Word/PDF」「生成一份 Excel 对比表」「给我一份周报模板 PDF」）true；数值计算/统计分析/图表绘制类需求维持 needs_code_exec（两信号并列、互不取代——计算归 needs_code_exec、成文交付归 needs_file_gen，同轮可同时为 true）；纯检索综述/写作/对比类一律 false，拿不准一律 false（该信号仅作参考，实际是否执行由系统开关另行决定）。
@@ -29,7 +31,7 @@
 
 输出约束（最高优先级）：把结果通过结构化输出工具提交（必须调用 PlannerOutput 工具并按 schema 填写字段值）；不要在文本回复里直接书写 JSON，也不要输出任何其他文字。
 输出 schema（字段名与枚举严格一致；示例值仅为结构示意，按实际问题判定取值）：
-{"subtopics":[""],"outline":[{"section":"","intent":""}],"query_type":"factoid|list|comparison|multi_facet|temporal|how_to|other","safety":"none|danger|profanity|privacy|politics","time_range":null,"memory_directive":{"action":"save","text":"...","category":"fact"},"needs_code_exec":false,"needs_file_gen":false,"file_kind":null}
+{"subtopics":[""],"outline":[{"section":"","intent":""}],"query_type":"factoid|list|comparison|multi_facet|temporal|how_to|other","safety":"none|danger|profanity|privacy|politics","time_range":"day|week|month|year|null","memory_directive":{"action":"save","text":"...","category":"fact"},"needs_code_exec":false,"needs_file_gen":false,"file_kind":null}
 坏例警示（以下输出形态一律禁止）：
 - 拒绝调用工具、把结果当普通文本回复；
 - 在字段值里用 ```json …``` 代码围栏、解释文字、开场白或注释包裹；
@@ -37,4 +39,5 @@
 - query_type 输出枚举之外的词（如 opinion、navigation、faq）；
 - 输出 answerable_from_knowledge 或 search_strategy 字段（深度模式不产出这两个字段）；
 - subtopics 超过{{max_subagents}}条，或写成单个字符串/对象而非字符串数组；
-- 缺少任何一个字段或新增任何字段。
+- 缺少任何一个字段或新增任何字段；
+- 时效型问题（time_range 非 null）的 subtopic 未带日期前缀、日期窗宽度与 time_range 档位不一致（month 档须「YYYY年M月」、year 档须「YYYY年」），或写成跨年宽窗口。

@@ -166,7 +166,10 @@ async function submit(choice: ApprovalChoice): Promise<void> {
  * 弹层内错误条（与首审评审 L7 同构），弹层保留可重试。
  */
 async function submitReselect(choice: ApprovalChoice): Promise<void> {
-  if (choice === 'custom') return // 不可达防御：custom 走 toggle 展开面板，提交面只有三值范围
+  if (choice !== 'kb_only' && choice !== 'web_only' && choice !== 'both') return
+  // 不可达防御：custom 走 toggle 展开面板，提交面只有三值范围；v1.66 ApprovalChoice 扩 travel 三值
+  // （approve/adjust/cancel——trip_approval 门专用，跨模式混用 400001）后本 KB 门弹层同不可达，
+  // 守卫收窄为 override 三值白名单（api.d.ts travel 批次 1 镜像批收窄点，行为零变更）
   submitting.value = true
   try {
     const data = await store.reselectWithScope(props.turnId, choice)

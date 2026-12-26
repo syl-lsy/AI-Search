@@ -5,13 +5,15 @@
 键位与变量集不再动——需新占位符须走契约增量）：
 - 五键注册进 BUILTIN_PROMPT_FILES（键 → prompts/deep/ 同名 .txt）；
 - 占位符并集恰为契约集（单测锁死惯例，同 test_prompts.py fast 形态）：
-  deep.planner         = {type_rules, max_subagents, memory_hints, query, history}
+  deep.planner         = {type_rules, max_subagents, memory_hints, time_block, query, history}
   （query/history 为 M2 批次 2 增量：planner 接收问题与历史做指代消解——ARCH §4.2
-  冻结要求；形态对仗 fast.rewrite 示例尾部「历史：{{history}} / 问题：{{query}}」）
+  冻结要求；形态对仗 fast.rewrite 示例尾部「历史：{{history}} / 问题：{{query}}」；
+  time_block 为 REQ-078 实时时间锚 v1.74 增量）
   deep.subagent.system = {subtopic, summary_max_tokens}
   deep.reflect         = set()（零占位符——大纲/已收集信息由节点代码在模板外追加，批次 3 接线）
   deep.report_writer   = {sections_hint, query_lang, memory_block, subagent_reports_block,
-                          sources_block, cite_rules}
+                          sources_block, cite_rules, code_exec_block, time_block}
+  （code_exec_block 为 M4 批次 1 段 2 增量；time_block 为 REQ-078 实时时间锚 v1.74 增量）
   （cite_rules 承载 common.citation_rules 注入——契约 §1「引用规则公共片段（被上述模板
   {{cite_rules}} 引用）」；fast.synthesis 同款先例）
   deep.degraded_writer = {reason_note, query_lang, memory_block, subagent_reports_block,
@@ -326,3 +328,69 @@ def test_deep_subagent_system_calibration_anchor() -> None:
         assert "不散布全篇" in text
         # 免责校准须落在「摘要纪律」段内（段标签先于锚点出现）
         assert text.index("摘要纪律：") < text.index("免责校准：")
+
+
+# ==== REQ-078 L3 深检索时效锚定（2026-12-26 追加：deep.planner 引导 + writer 信息截止声明）====
+
+#: deep.planner 时效锚定引导核心锚点（双源断言——防漂移；评审措辞精修后形态：
+#: 语义判据触发 + 常青豁免 + 去字面日期 + 窗宽与 time_range 档位自洽）
+_PLANNER_TIME_ANCHOR_ANCHORS = (
+    "时效锚定（与当前时间块联动）",
+    "问题属时效型（答案本体是会过期的状态、数值或事件，与「问题类型判定标准」temporal 同口径）",
+    "各 subtopic 必须落到近端时间窗",
+    "以当前时间块为基准写显式日期范围",
+    "每个 subtopic 开头必须带与 time_range 档位同宽的日期前缀",
+    "month 档写「YYYY年M月」——不得只写年份；year 档写「YYYY年」——仅当前时间块年份",
+    "禁止跨年宽窗口（「近两年/上一年至今」及「XXXX-XXXX年」类跨年区间表述）",
+    "常青类问题（操作/配置/概念解释等）即使含「现在/目前/最新」等词也不受此限",
+    "纯历史追溯类问题（用户明确问某历史时期）同样不受此限——不属于时效型，time_range 为 null",
+)
+
+
+def test_deep_planner_time_anchor_guidance_present() -> None:
+    """deep.planner 深检索时效锚定引导（REQ-078 L3 追加 + 评审措辞精修）：
+    语义判据触发（与 type_rules temporal 同口径，非法面词面误伤）+ 显式日期范围 +
+    窗宽与 time_range 档位自洽 + 禁跨年宽窗 + 常青/纯历史双豁免；**无字面年份示例**
+    （防跨年过期 + 探针不能照抄示例）；落在「二、子课题拆分」段内（三、报告大纲之前）。"""
+    for text in (
+        PROMPTS_CONFIG["prompts"]["deep.planner"],
+        load_builtin_prompt("deep.planner"),
+    ):
+        for anchor in _PLANNER_TIME_ANCHOR_ANCHORS:
+            assert anchor in text, f"缺 planner 时效锚定锚点：{anchor}"
+        assert (
+            text.index("二、子课题拆分")
+            < text.index("时效锚定（与当前时间块联动）")
+            < text.index("三、报告大纲")
+        )
+        # 去字面日期（常青/防过期）
+        assert "2026年" not in text
+        assert "2025-2026" not in text
+        # P2-1 时间窗规则单点收敛于字段说明行（旧「拿不准选更宽窗口」废止）
+        assert "拿不准选更宽窗口" not in text
+        assert "必须给出时效窗" in text
+        assert '趋势/动态类默认"month"，需要更长视野的综述最多"year"' in text
+        # P3 ① schema 串与 query_type 同款枚举写法（非 null 单值）
+        assert '"time_range":"day|week|month|year|null"' in text
+
+
+def test_deep_report_writer_info_cutoff_note_present() -> None:
+    """deep.report_writer 信息截止声明指令（REQ-078 L3 追加 + 评审落位精修）：
+    摘要之前单独一行 + 与开场白/免责/四段顺序三纪律显式豁免衔接 + 非中文按报告语言；
+    写作纪律段内（免责校准之后、知识库条目边界之前）。"""
+    for text in (
+        PROMPTS_CONFIG["prompts"]["deep.report_writer"],
+        load_builtin_prompt("deep.report_writer"),
+    ):
+        assert "信息截止标注：" in text
+        assert "在摘要之前单独一行写「信息检索截至 YYYY-MM-DD」" in text
+        assert "日期取自当前时间块" in text
+        assert "不属于开场白或免责声明" in text
+        assert "不触发开场白/例行免责纪律" in text
+        assert "非中文报告按报告语言表述" in text
+        assert (
+            text.index("写作纪律：")
+            < text.index("免责校准：")
+            < text.index("信息截止标注：")
+            < text.index("知识库条目边界")
+        )
