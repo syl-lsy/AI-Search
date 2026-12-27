@@ -78,7 +78,7 @@ async def score_row(chain: Any, row: dict, timeout_s: float, retries: int) -> di
         try:
             async with asyncio.timeout(timeout_s):
                 raw = await chain.ainvoke(prompt)
-            parsed = _extract(raw)
+            parsed = _extract(raw, query=query)
             latency_ms = round((time.monotonic() - started) * 1000)
             pred = {
                 "query_type": parsed.query_type,

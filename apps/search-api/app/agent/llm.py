@@ -41,15 +41,17 @@ __all__ = [
 THINKING_MODES: tuple[str, ...] = ("on", "off", "low")
 
 #: 按模式允许的档位（v1.58：仅 fast 扩 `low`；deep 维持 on|off——validator 侧
-#: DeepSpec 同口径拒收 low，此处为第二道防线）
+#: DeepSpec 同口径拒收 low，此处为第二道防线）；travel 同 deep 维持 on|off
+#: （travel 批次 2 第一段——档位取值探针归实施批，镜像 deep 档位域）
 _MODE_THINKING_VALUES: dict[str, tuple[str, ...]] = {
     "fast": ("on", "off", "low"),
     "deep": ("on", "off"),
+    "travel": ("on", "off"),
 }
 
 #: 键缺失/非法的档位回落（裁决值：快速模式低深度思考〔v1.58 种子翻值 off→low〕/
-#: 深度模式开思考——ARCH §6.7 v1.98）
-_DEFAULT_THINKING: dict[str, str] = {"fast": "low", "deep": "on"}
+#: 深度模式开思考——ARCH §6.7 v1.98）；travel 镜像 deep=on（批次 4 真件探针后调）
+_DEFAULT_THINKING: dict[str, str] = {"fast": "low", "deep": "on", "travel": "on"}
 
 #: **off 档禁用键组**（三模型腿逐腿形态，2026-11-18 网关探针钉死——
 #: `scripts/probe_thinking_mode_params.py` 实测留档）：

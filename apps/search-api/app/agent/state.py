@@ -137,7 +137,8 @@ class MainState(TypedDict, total=False):
     - 产出键（answer_md 等）经顶层 updates 同名回填，TurnRunner 落库。
     """
 
-    # 路由（route_by_mode 消费）
+    # 路由（route_by_mode 消费；api.md §2.1 v1.66 枚举三值 fast|deep|travel——
+    # travel 关闸期 API 边界 400001 不达图内，G3 现状零变化）
     mode: str
     spec: dict[str, Any]
     # 子图输入投影（FastState/DeepState 输入字段同构）
@@ -236,6 +237,17 @@ class MainState(TypedDict, total=False):
     report_md: str
     usage_total: int
     degraded_reason: str | None  # "timeout" | "budget" | "source_failure"（api.md §7.2 枚举）
+    # travel 产出回填（travel 批次 2 第一段——TravelState 产出同名回填 R14①；真件：
+    # intake 真件批次 2 后半/专家·统筹·冲突批次 4/双门+端点批次 5，桩轮只写四键+answer_md）
+    travel_brief: dict[str, Any]  # travel_intake 产出 brief（批次 2 桩=齐备直通空壳；
+    #                              真件形态=turn_intakes 行投影，批次 5 落库；批次 5
+    #                              落库形态须携带 registry_version 键——ARCH §4.4
+    #                              「字段注册表版本化随 Nacos（brief 携带 registry_
+    #                              version）」+ api.md intake_requested 必带键，显式
+    #                              登记防批次 5 遗漏）
+    travel_domain_cards: list[dict[str, Any]]  # travel_orchestrate 四域卡片（批次 4 真件）
+    travel_conflicts: list[dict[str, Any]]  # conflict_check 产出（批次 4 冲突引擎）
+    travel_fixed: int  # conflict_resolve 回路 auto-fix 修复处数（stage(conflict,done).extra.fixed 同源）
     # 横切（批次 2a ADR-M3 落型：**MainState 侧改普通类型**——checkpointer 挂根图后
     # 全通道跨轮持久，add/or_ 无法经输入重置，前轮 errors/degraded 会污染后轮图内判据
     # （merge_dedupe _has_real_source_failure 等）与 done.diagnostics 聚合；普通
@@ -418,3 +430,58 @@ class DeepState(TypedDict, total=False):
     degraded_reason: str | None  # "timeout" | "budget" | "source_failure"（api.md §7.2 枚举）
     errors: Annotated[list[dict[str, Any]], add]  # M2 批次 2 reducer 改造：扇出合流
     #   （注解与 MainState 既有横切声明同型——两侧自此一致，R14① 对齐域内）
+
+
+class TravelState(TypedDict, total=False):
+    """travel 模式子图态（travel 批次 2 第一段——仿 DeepState 建模：输入同构 + 产出
+    预声明；ADR-012 registry+routing 两步接入第四例，REQ-079/M8/ADR-026）。
+
+    - 输入字段与 FastState/DeepState 同构（mode="travel"；TurnRunner 注入面——
+      query_lang 前置判定/memory 注入/safety pre_route 全沿主图壳既有管线零特例）；
+    - 产出字段按 api.md §7.4 travel 序列预声明（travel_intake → travel_orchestrate →
+      conflict_check → conflict_resolve → travel_writer 逐节点实装时消费；批次 2 桩
+      只写 travel_brief/travel_domain_cards/travel_conflicts/travel_fixed/answer_md）；
+    - TurnRunner initial_state 逐轮重置全部产出键（跨轮持久面防前轮 travel 产物
+      泄漏后轮——MainState 重置面注释同款纪律）；
+    - travel 轮零 sources/images 帧（api.md §7.4 :1444 结构性抑制——来源经 TripPlan
+      artifacts 通道，批次 4 落地）。
+    """
+
+    # 输入（与 FastState/DeepState 同构）
+    turn_id: str
+    thread_id: str
+    user_id: str
+    query: str
+    mode: Literal["travel"]
+    chat_model_key: str
+    # ADR-M3：messages/summary 与 MainState 同名投影（R14②）——批次 2 桩零消费，
+    # 声明保「输入同构」（checkpointer 跨轮通道对三态一致）
+    messages: Annotated[list[AnyMessage], add_messages]
+    summary: str
+    parent_turn_id: str  # REQ-017 声明保「输入字段同构」（parented 只挂 fast 轮——§2.4）
+    parent_sources: list[Candidate]  # REQ-017 声明保「输入字段同构」（travel 零消费）
+    parent_block: str  # REQ-017 声明保「输入字段同构」（travel 零消费）
+    images: list[str]  # M4 批次 3 同构声明：附图走 vision_note 文字通道，本键恒空
+    vision_note: str  # M4 批次 3 同构声明（travel 附图消费面随批次 4 真件另批裁决）
+    # M5 批次 2b：与 MainState 同名投影（R14②——travel 轮记忆面零特例，nacos-config
+    # §3 v1.77 注；批次 2 桩零消费，真件消费面随批次 4）
+    memory_hints: list[str]
+    memory_block: str
+    memory_inventory_block: str
+    memory_inventory_hits: list[dict[str, Any]]
+    memory_directive: dict[str, Any] | None
+    spec: dict[str, Any]
+    query_lang: Literal["zh", "en"]
+    # travel 产出（api.md §7.4 travel 序列预声明——批次 2 桩写入面）
+    travel_brief: dict[str, Any]  # intake 产出 brief（桩=齐备直通空壳；真件批次 2 后半；
+    #                              registry_version 键归批次 5 落库形态——ARCH §4.4
+    #                              brief 携带注册表版本，显式登记防遗漏）
+    travel_domain_cards: list[dict[str, Any]]  # 四域卡片（transport|hotel|attraction|dining）
+    travel_conflicts: list[dict[str, Any]]  # 冲突清单（批次 4 冲突引擎产出）
+    travel_fixed: int  # conflict_resolve auto-fix 修复处数（extra.fixed 同源；桩恒 0）
+    answer_md: str  # TurnRunner 终态落库统一读该键（travel_writer 产出——行程报告）
+    # 横切（与 DeepState 同形——批次 4/5 消费面预声明，桩轮零写入）
+    usage_total: int
+    degraded: bool
+    degraded_reason: str | None
+    errors: Annotated[list[dict[str, Any]], add]

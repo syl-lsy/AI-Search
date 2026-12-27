@@ -63,6 +63,25 @@ ContentRejectedError。**机制兜底/传输兜底路径与 decision direct/reca
 判读面）不判 safety**：Layer 1（主图壳 pre_route 词表硬命中 / grey LLM 复核）已对该
 query 前置覆盖；decision 的 safety_shadow 仅观测记录、不参与拦截（契约保守口径）。
 
+**谓词化路由（REQ-080 Phase 1，ADR-027 / nacos-config.md v1.82 / api.md v1.70）**：
+LLM 面谓词承载=**单管道枚举字段 `utterance_type`**（`question|request|statement|
+statement_claim`，schema 首位、缺省 `question`=让权 LLM→派生 `(True, False)`，旧
+教形无字段时行为逐字节现状 G3）；两谓词 `has_request`/`external_claim` 由纯函数
+`derive_predicates` 代码派生（`decision_client` 单一事实源，light/decision 两路
+共用——请求句 `external_claim` 恒 False）。策略唯一权威出口=纯函数
+`resolve_search_strategy`（签名/真值表本批零变更；`fast.predicate_routing_enabled`
+门控，**缺省 false = 仲裁旁路**〔谓词与候选照常留痕=shadow 观测载体〕）：
+`!has_request ∧ !external_claim → direct`；`!has_request ∧ external_claim →
+grounded`（`grounded.enabled=true`，否则 direct+候选留痕）；`has_request → LLM
+strategy`（既有判定不动）。`grounded` 仅代码派生（Phase 1 闸恒 false 不可达、映射
+direct）——LLM 面 `SearchStrategy` 四值 Literal 不动（state.py 同源）。三出口
+（`_success_update` / `_decision_update` / `_decision_slim_update`）统一经
+`_apply_search_strategy_arbitration`；留痕=五可省键（`has_request`/`external_claim`
+为派生值、仅 LLM 输出含 `utterance_type` 字段时携带、`grounded_candidate`/
+`claim_query` 候选轮携带、`llm_strategy` 仅翻键态且仲裁改写策略时携带）；谓词
+定义唯一落点=Nacos `common.type_rules`（内置全量模板 `rewrite_full.txt` 内嵌
+schema 串改单枚举键首位、零教学）。
+
 纯函数边界：节点无 DB/EventBus；提示词经 AssetCenter 内存快照解析（未启动回落内置
 默认）；LLM 工厂（`build_light_model`）与 decision 调用（`run_decision`）可注入可
 mock——单测全 mock 零网络。
@@ -91,7 +110,9 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.agent.decision_client import (
+    UtteranceType,
     align_answerable,
+    derive_predicates,
     resolve_decision_params,
     run_decision,
 )
@@ -127,11 +148,15 @@ __all__ = [
     "MECHANISM_FALLBACK_QUERY_TYPE",
     "FALLBACK_SEARCH_STRATEGY",
     "TRANSPORT_FALLBACK_QUERY_TYPE",
+    "ResolvedSearchStrategy",
     "RewriteOutput",
     "RewriteSlimOutput",
     "SafetyFlag",
     "SearchStrategy",
+    "UtteranceType",
     "build_light_model",
+    "derive_predicates",
+    "resolve_search_strategy",
     "rewrite",
 ]
 
@@ -167,6 +192,12 @@ QueryType = Literal[
 #: - verify ≡ answerable=true；web 默认全管道。
 SearchStrategy = Literal["direct", "verify", "web", "recall"]
 
+#: 仲裁出口五值（REQ-080 Phase 1，ADR-027 / api.md v1.69——LLM 面四值 / state 面五值
+#: 双口径的局部类型）：`grounded` 仅代码在 `!has_request ∧ external_claim ∧ 两闸开`
+#: 时派生，LLM 永不可直接输出（`RewriteOutput` / decision choice 选项仍四值 Literal）。
+#: Phase 1 grounded 闸恒 false 不可达；state.SearchStrategy 四值本段不动（Phase 2 扩）。
+ResolvedSearchStrategy = Literal["direct", "verify", "web", "recall", "grounded"]
+
 #: KB 检索档位三值（B19 plan §4.4 / nacos-config §3 kb.route v1.46——与
 #: kb_route.KB_ROUTE_VALUES 同域；hybrid 缺省灰度=存量轮零行为变化）
 KbRoute = Literal["kb_only", "kb_first", "hybrid"]
@@ -197,8 +228,16 @@ class RewriteOutput(BaseModel):
     兜底态）的输出契约——三分类字段（query_type/answerable/search_strategy）在
     decision 生效轮由 decision 回填、在本路径仍由 light 判定（判据 = questions_json
     附录，见 `_classification_appendix`）。
+
+    REQ-080 Phase 1（nacos-config §1 v1.82 谓词承载形态修订）：`utterance_type` 为
+    意图路由单枚举字段（四值，schema 首位——生成序即判序），缺省 `question`=让权
+    LLM（旧教形无字段 → 派生 has_request=True/external_claim=False，行为逐字节现状
+    G3）；两谓词由 `derive_predicates` 代码派生。谓词定义唯一落点=Nacos
+    `common.type_rules`（内置全量模板零教学）。留痕口径：仅字段在场
+    （model_fields_set）才落 stage extra（缺字段=零键，不置 null）。
     """
 
+    utterance_type: UtteranceType = "question"
     queries: list[str] = Field(min_length=1)
     query_type: QueryType
     answerable_from_knowledge: bool
@@ -261,6 +300,199 @@ class RewriteSlimOutput(BaseModel):
 class _LightPhaseFailure(Exception):
     """瘦身调用终局失败信号（校验回喂仍败/传输耗尽）——rewrite 捕获后回退 light
     全职责路径（decision_source=light_fallback），不抛穿节点。"""
+
+
+# ---- 检索策略谓词化仲裁 + 留痕（REQ-080 Phase 1，ADR-027 / PRD §14.2.1）----
+
+
+def _normalize_llm_strategy(value: Any) -> SearchStrategy:
+    """LLM 面 `search_strategy` 归一（nacos-config §1 v1.20 回落规则）：四值内原样，
+    非法值/`grounded`（非 LLM 可输出值）一律回落 web——再进仲裁。"""
+    if value == "direct":
+        return "direct"
+    if value == "verify":
+        return "verify"
+    if value == "recall":
+        return "recall"
+    return "web"
+
+
+def resolve_search_strategy(
+    has_request: bool,
+    external_claim: bool,
+    llm_strategy: str,
+    *,
+    predicate_routing_enabled: bool,
+    grounded_enabled: bool,
+) -> ResolvedSearchStrategy:
+    """策略唯一权威出口（REQ-080 Phase 1，ADR-027；PRD §14.2.1 路由表，表驱动单测逐格）。
+
+    - `predicate_routing_enabled=false`（缺省）→ **仲裁旁路**：策略=LLM 值（谓词与候选
+      留痕照常，shadow 观测载体；LLM strategy 重新权威）；
+    - `has_request=true` → LLM 值（既有 recall/verify/web/direct 判定不动）；
+    - `!has_request ∧ !external_claim` → `direct`（纯社交/共情/建议，只允许稳定知识）；
+    - `!has_request ∧ external_claim` → `grounded`（`grounded_enabled=true`）｜`direct`
+      （闸关缺省，候选降级）；
+    `!has_request` 轮在结构上不可达 web/verify 全量扇出（三亚案级联根治）。
+    LLM 输出非法值/`grounded` 一律先按既有回落规则（web）归一；谓词与 LLM 矛盾
+    （如 `has_request=false ∧ strategy=web`）以谓词为准。
+    """
+    normalized = _normalize_llm_strategy(llm_strategy)
+    if not predicate_routing_enabled:
+        return normalized
+    if has_request:
+        return normalized
+    if not external_claim:
+        return "direct"
+    return "grounded" if grounded_enabled else "direct"
+
+
+def _fast_section_of(spec: Any) -> Any:
+    """`spec.fast` 节取值（兼容 Mapping 快照与属性载体对象）。"""
+    if isinstance(spec, Mapping):
+        return spec.get("fast")
+    return getattr(spec, "fast", None)
+
+
+def _predicate_routing_enabled(spec: Any) -> bool:
+    """`spec.fast.predicate_routing_enabled` 读取（REQ-080 Phase 1，缺省 false）。
+
+    防御式缺省：spec/fast 节缺失、键缺失、非严格布尔 True 一律 False（缺省 false
+    灰度安全 G3 = 仲裁旁路）；兼容 Mapping（生产 spec 快照 dict）与属性载体对象。
+    Phase 2 换 FastSpec 强类型后此处为直读接缝（保留 `is True` 严格布尔口径）。
+    """
+    fast_section = _fast_section_of(spec)
+    if isinstance(fast_section, Mapping):
+        return fast_section.get("predicate_routing_enabled") is True
+    if fast_section is not None:
+        return getattr(fast_section, "predicate_routing_enabled", False) is True
+    return False
+
+
+def _grounded_enabled(spec: Any) -> bool:
+    """`spec.grounded.enabled` 灰度闸读取——**Phase 1 恒 False**（`spec.grounded` 节
+    Phase 2 才存在）。Phase 2 替换点：改读 `spec.grounded.enabled`（节缺失/非严格
+    True → False，节缺失=合法回落关闭态）。"""
+    return False
+
+
+def _apply_search_strategy_arbitration(
+    *,
+    has_request: bool,
+    external_claim: bool,
+    llm_strategy: str,
+    spec: Any,
+) -> SearchStrategy:
+    """三出口共享接线（`_success_update` / `_decision_update` / `_decision_slim_update`）：
+    调 `resolve_search_strategy` 产终态策略；Phase 1 grounded 映射 direct（state 面
+    四值 Literal 本段不动）。"""
+    resolved = resolve_search_strategy(
+        has_request,
+        external_claim,
+        llm_strategy,
+        predicate_routing_enabled=_predicate_routing_enabled(spec),
+        grounded_enabled=_grounded_enabled(spec),
+    )
+    if resolved == "grounded":
+        # Phase 2 state Literal +grounded 后移除本映射（本段 grounded 恒不可达——
+        # grounded 闸恒 False；留痕候选由 _predicate_trace_extra 承载）。
+        return "direct"
+    return resolved
+
+
+def _arbitration_trace_extra(
+    update: Mapping[str, Any], *, llm_strategy: str, spec: Any
+) -> dict[str, Any]:
+    """仲裁修正观测可省键 `llm_strategy`（api.md §7.2 v1.69 同日评审钉正）：
+    **仅翻键态（`predicate_routing_enabled=true`）且仲裁改写了策略（LLM 原始 ≠ 最终）
+    的轮次携带** LLM 原始 `search_strategy` 值；缺省关态/未改写轮零键（不置 null
+    不伪造——G3 存量轮逐字节不变）；A78「仲裁修正率」重建载体。"""
+    if not _predicate_routing_enabled(spec):
+        return {}
+    llm_value = _normalize_llm_strategy(llm_strategy)
+    if update.get("search_strategy") == llm_value:
+        return {}
+    return {"llm_strategy": llm_value}
+
+
+def _predicate_trace_extra(
+    update: Mapping[str, Any],
+    *,
+    has_request: bool | None,
+    external_claim: bool | None,
+) -> dict[str, Any]:
+    """谓词与 grounded 候选留痕四可省键（api.md §7.2 v1.69 / PRD §14.2.5）。
+
+    - `has_request` / `external_claim`：`None` = LLM 输出缺字段 → **零键**（不置
+      null 不伪造——旧教形零键，与 pydantic 缺省值区分）；
+    - `grounded_candidate` / `claim_query`：候选轮（`!has_request ∧ external_claim
+      ∧ claim_query 非空`；`claim_query = rewritten_queries[0]`）携带；非候选零键；
+      仲裁开关与 grounded 闸各两态均判定并留痕（shadow 观测载体）。
+    """
+    trace: dict[str, Any] = {}
+    if has_request is not None:
+        trace["has_request"] = has_request
+    if external_claim is not None:
+        trace["external_claim"] = external_claim
+    # 候选判定用生效值（缺字段 = pydantic 缺省：has_request=True / external_claim=False）
+    effective_has_request = has_request if has_request is not None else True
+    effective_external_claim = (
+        external_claim if external_claim is not None else False
+    )
+    queries = update.get("rewritten_queries")
+    claim_query = ""
+    if isinstance(queries, (list, tuple)) and queries:
+        first = queries[0]
+        claim_query = first.strip() if isinstance(first, str) else ""
+    if not effective_has_request and effective_external_claim and claim_query:
+        trace["grounded_candidate"] = True
+        trace["claim_query"] = claim_query
+    return trace
+
+
+def _rewrite_output_predicate_trace(
+    parsed: RewriteOutput, update: Mapping[str, Any], spec: Any = None
+) -> dict[str, Any]:
+    """light 全职责成功路径留痕：`utterance_type` 字段在场（model_fields_set）判定
+    ——旧教形零键；在场时落 `derive_predicates` 派生两值；另含仲裁修正观测键
+    （仅翻键态且仲裁改写策略时携带）。"""
+    fields_set = parsed.model_fields_set
+    if "utterance_type" in fields_set:
+        has_request, external_claim = derive_predicates(parsed.utterance_type)
+    else:
+        has_request = external_claim = None
+    trace = _predicate_trace_extra(
+        update, has_request=has_request, external_claim=external_claim
+    )
+    trace.update(
+        _arbitration_trace_extra(
+            update, llm_strategy=parsed.search_strategy, spec=spec
+        )
+    )
+    return trace
+
+
+def _decision_predicate_trace(
+    outcome: Any, update: Mapping[str, Any], spec: Any = None
+) -> dict[str, Any]:
+    """decision 路径留痕：仅 LLM 实际作答（`utterance_type_source=decision`）的
+    谓词进 extra（派生值）——题缺失/低置信→保守缺省不伪造为 LLM 输出（旧教题面
+    零键口径）；另含仲裁修正观测键（仅翻键态且仲裁改写策略时携带）。"""
+    if getattr(outcome, "utterance_type_source", "conservative") == "decision":
+        has_request, external_claim = derive_predicates(
+            getattr(outcome, "utterance_type", None)
+        )
+    else:
+        has_request = external_claim = None
+    trace = _predicate_trace_extra(
+        update, has_request=has_request, external_claim=external_claim
+    )
+    trace.update(
+        _arbitration_trace_extra(
+            update, llm_strategy=outcome.search_strategy, spec=spec
+        )
+    )
+    return trace
 
 
 def build_light_model(mapping: Mapping[str, Any] | None = None) -> Any:
@@ -487,25 +719,78 @@ def _with_directive_note(state: Mapping[str, Any], prompt: str) -> str:
     return prompt + DIRECTIVE_OVERFLOW_NOTE
 
 
-def _extract_slim(raw: Any) -> RewriteSlimOutput:
+def _backfill_empty_queries(raw: Any, query: str) -> Any:
+    """旧教形兼容垫片（REQ-080 pivot 修复轮）：`queries` 键缺失或为空列表时补
+    `[原始用户 query]`。
+
+    根因：`queries min_length=1` 约束 HEAD 两 schema 皆已有（非新 schema 新增）；
+    准确根因=旧教形（新 schema 发布前的 type_rules）缺乏 queries 填充教学，在新
+    schema 对照（R4 部署安全探针）中显形——零事实面直答轮（如「谢谢你，帮了大忙！」）
+    输出 `queries=[]` → 校验拒收 → 修复回喂失败 → 机制兜底 `search_strategy=web`
+    （白搜）。垫片修的是整个类。垫片只做「校验前置最小补全」：不改 pydantic 模型
+    字段/约束、不碰 strategy/utterance_type 等其余字段，其余校验违例（枚举外值、
+    缺必填字段等）照旧进修复回喂→机制兜底。
+    与新教形教学一致（statement 时 queries 填原句 1 条），新教形正常非空输出下
+    no-op（G3 零影响）。原句取 state.query（必填 kwarg——缺省静默关闭垫片无信号；
+    指代消解前原文即可——direct 轮不消费 queries 路由；web/verify 轮模型本就会填）。
+    覆盖形态：垫片仅覆盖文本 JSON 形态（结构化输出 disable_streaming 后的钉死形态，
+    R4 实证 44/44）；原生工具调用信封形态不可达（parsed 非空直通），已登记为后续
+    观察项。
+    留痕只落 AgentLog INFO（`queries_backfilled=true`，不进 SSE `stage(rewrite,done)
+    .extra` 契约键集——零契约面新增）。
+    """
+    if not isinstance(raw, Mapping):
+        return raw
+    if not isinstance(query, str) or not query.strip():
+        return raw
+    source: str | None = None
+    if "queries" not in raw:
+        source = "missing"
+    elif raw.get("queries") == []:
+        source = "empty"
+    if source is None:
+        return raw
+    AgentLog(
+        message=(
+            "rewrite 旧教形输出 queries 空缺——兼容垫片补原句 1 条"
+            f"（queries_backfilled=true, source={source}）"
+        ),
+        graph="fast",
+        node="rewrite",
+    ).info()
+    return {**raw, "queries": [query]}
+
+
+def _extract_slim(raw: Any, *, query: str) -> RewriteSlimOutput:
     """瘦身输出归一校验：结构化输出（pydantic 实例）或裸 dict → RewriteSlimOutput；
-    全空白 queries 视为解析失败（与 RewriteOutput 同判）。"""
+    全空白 queries 视为解析失败（与 RewriteOutput 同判）。校验前置经
+    `_backfill_empty_queries`（旧教形兼容垫片——queries 缺失/空列表补原句）。"""
     raw = _unwrap_structured(raw)
+    raw = _backfill_empty_queries(raw, query)
     parsed = raw if isinstance(raw, RewriteSlimOutput) else RewriteSlimOutput.model_validate(raw)
     if not _dedupe_queries(parsed.queries):
         raise OutputParserException("queries 全为空白——视同结构化输出校验失败")
     return parsed
 
 
-def _decision_update(outcome: Any) -> dict[str, Any]:
+def _decision_update(
+    outcome: Any, spec: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """decision 生效 direct/recall 轮的 state 增量（跳过 light——ADR-016②）。
 
     rewritten_queries 固定空表：零检索轮 queries 不参与路由（search_fanout 判定
     先于空 queries）；answerable 经 `_aligned_answerable` 对齐（direct/recall →
     False——历史 ≠ 知识纪律，decision 误判 true 亦被修正）；safety 不写 state
     （decision 的 safety_shadow 仅观测不参与拦截，Layer 1 已前置覆盖）。
+    REQ-080 Phase 1：策略经 `_apply_search_strategy_arbitration`（decision 谓词喂进
+    同一仲裁函数；题缺失保守缺省 true/false；`decision_source` 留痕口径不变）。
     """
-    strategy = outcome.search_strategy
+    strategy = _apply_search_strategy_arbitration(
+        has_request=bool(getattr(outcome, "has_request", True)),
+        external_claim=bool(getattr(outcome, "external_claim", False)),
+        llm_strategy=outcome.search_strategy,
+        spec=spec,
+    )
     return {
         "rewritten_queries": [],
         "query_type": outcome.query_type,
@@ -520,8 +805,14 @@ def _decision_update(outcome: Any) -> dict[str, Any]:
 def _decision_slim_update(outcome: Any, slim: RewriteSlimOutput, spec: Mapping[str, Any]) -> dict[str, Any]:
     """decision 生效 verify/web 轮的 state 增量：decision 回填三分类字段 + light
     瘦身字段合并；queries 经 type_query_map 夹取（夹取键 = decision 的 query_type，
-    下游读取点零变化）。"""
-    strategy = outcome.search_strategy
+    下游读取点零变化）。REQ-080 Phase 1：策略经 `_apply_search_strategy_arbitration`
+    （decision 谓词喂进同一仲裁函数；grounded 闸关→候选降级 direct）。"""
+    strategy = _apply_search_strategy_arbitration(
+        has_request=bool(getattr(outcome, "has_request", True)),
+        external_claim=bool(getattr(outcome, "external_claim", False)),
+        llm_strategy=outcome.search_strategy,
+        spec=spec,
+    )
     update: dict[str, Any] = {
         "query_type": outcome.query_type,
         "answerable_from_knowledge": _aligned_answerable(strategy, outcome.answerable),
@@ -621,11 +912,13 @@ def _backoff_delay(policy: Any, attempt_index: int) -> float:
     return random.uniform(0, base) if policy.jitter else base
 
 
-def _extract(raw: Any) -> RewriteOutput:
+def _extract(raw: Any, *, query: str) -> RewriteOutput:
     """归一校验：结构化输出（pydantic 实例）或裸 dict → RewriteOutput；全空白 queries 视为解析失败。
 
-    输入可为 include_raw 信封（`_unwrap_structured` 解包——文本 JSON 形态同 schema 承接）。"""
+    输入可为 include_raw 信封（`_unwrap_structured` 解包——文本 JSON 形态同 schema 承接）。
+    校验前置经 `_backfill_empty_queries`（旧教形兼容垫片——queries 缺失/空列表补原句）。"""
     raw = _unwrap_structured(raw)
+    raw = _backfill_empty_queries(raw, query)
     parsed = raw if isinstance(raw, RewriteOutput) else RewriteOutput.model_validate(raw)
     if not _dedupe_queries(parsed.queries):
         raise OutputParserException("queries 全为空白——视同结构化输出校验失败")
@@ -717,13 +1010,25 @@ def _aligned_answerable(strategy: str, answerable: bool) -> bool:
 
 
 def _success_update(parsed: RewriteOutput, spec: Mapping[str, Any]) -> dict[str, Any]:
-    """合法输出 → state 增量（strategy 透传 + answerable 对齐 + query 夹取）。"""
+    """合法输出 → state 增量（策略仲裁 + answerable 对齐 + query 夹取）。
+
+    REQ-080 Phase 1：策略唯一权威出口=`_apply_search_strategy_arbitration`（谓词仲裁；
+    仲裁开关缺省关=LLM 策略权威，G3 零行为）——answerable 按**最终策略**对齐。
+    谓词由 `derive_predicates(utterance_type)` 派生（v1.82 单枚举承载）。
+    """
+    has_request, external_claim = derive_predicates(parsed.utterance_type)
+    strategy = _apply_search_strategy_arbitration(
+        has_request=has_request,
+        external_claim=external_claim,
+        llm_strategy=parsed.search_strategy,
+        spec=spec,
+    )
     update: dict[str, Any] = {
         "query_type": parsed.query_type,
         "answerable_from_knowledge": _aligned_answerable(
-            parsed.search_strategy, parsed.answerable_from_knowledge
+            strategy, parsed.answerable_from_knowledge
         ),
-        "search_strategy": parsed.search_strategy,
+        "search_strategy": strategy,
         "kb_route": parsed.kb_route,  # B19：合法输出路径透传（缺省 hybrid）
         "time_range": parsed.time_range,
         "rewritten_queries": _clamp_queries(parsed.queries, spec, parsed.query_type),
@@ -852,18 +1157,27 @@ async def rewrite(state: Any, config: RunnableConfig | None = None) -> dict[str,
             decision_source = "shadow"
             extra_parts["decision_shadow"] = outcome.extra_observation
             outcome = None
+        # 已知偏差（code-reviewer P2-1 挂账，Phase 1 不改行为）：decision 分派仍用原始
+        # `outcome.search_strategy` 先于仲裁——decision=web 但谓词判 direct 时多一次
+        # 无用 light 调用；decision=direct 且闸关候选时无 claim_query 留痕。挂账
+        # decision 转正前清偿（含 ARCH §4.1⑤「仲裁后 direct 免 light」与候选需瘦身
+        # 调用产出 claim_query 的张力裁决）；Phase 2 分支重排一并处理。
         elif outcome.search_strategy in ("direct", "recall"):
             # decision 判免检索轮 → 跳过 light 调用直达 synthesis（省 1.5~6s）；
             # safety 不判读（零 light 判读面——Layer 1 已前置覆盖，safety_shadow 仅观测）
             # 注：override 轮本分支可达时（decision 启用）扇出仍按 override 直跑
             # （search_fanout 在 recall 判定之前分流）——留痕帧照发不漏。
-            update = _decision_update(outcome)
+            update = _decision_update(outcome, spec)
             if override_errors:
                 update["errors"] = [*(update.get("errors") or []), *override_errors]
             emit_stage(
                 "rewrite",
                 "done",
-                extra={"strategy": outcome.search_strategy, "decision_source": "decision"},
+                extra={
+                    "strategy": update["search_strategy"],
+                    "decision_source": "decision",
+                    **_decision_predicate_trace(outcome, update, spec),
+                },
             )
             emit_override_trace(state, "rewrite")
             return update
@@ -1019,7 +1333,7 @@ async def _light_slim_phase(
             budget=budget,
             config=config,
         )
-        slim = _extract_slim(raw)
+        slim = _extract_slim(raw, query=query)
     except (OutputParserException, ValidationError) as exc:
         # 修复回喂 1 次（§6.2 P1）：校验错误文本回喂 LLM 修复 → 仍失败回退全职责
         AgentLog(
@@ -1037,7 +1351,8 @@ async def _light_slim_phase(
         )
         try:
             slim = _extract_slim(
-                await _invoke(chain, repair_prompt, timeout_s=llm_timeout, config=config)
+                await _invoke(chain, repair_prompt, timeout_s=llm_timeout, config=config),
+                query=query,
             )
         except Exception as repair_exc:
             AgentLog(
@@ -1065,7 +1380,8 @@ async def _light_slim_phase(
     # M5 批次 2b：显式指令改走 state.memory_directive（TurnRunner 消费 save_explicit）
     # ——不再入 stage done.extra（契约未钉键；deep_planner 批次 2 修复轮同口径先例，
     # 反馈载体=done.memory_saved，§5.1）。
-    return update, slim, {}
+    # REQ-080 Phase 1：谓词与候选留痕经既有 stage extra 发布路径（api.md §7.2 v1.69）。
+    return update, slim, _decision_predicate_trace(outcome, update, spec)
 
 
 async def _light_full_phase(
@@ -1108,8 +1424,10 @@ async def _light_full_phase(
             budget=budget,
             config=config,
         )
-        parsed = _extract(raw)
+        parsed = _extract(raw, query=query)
         update = _success_update(parsed, spec)
+        # REQ-080 Phase 1：谓词与候选留痕（四可省键——旧教形零键）
+        parts.update(_rewrite_output_predicate_trace(parsed, update, spec))
         # M5 批次 2b：指令随 _success_update 进 state（extra 留档通道废止——同上注）
         return update, parsed, parts
     except (OutputParserException, ValidationError) as exc:
@@ -1130,7 +1448,8 @@ async def _light_full_phase(
         repaired: RewriteOutput | None
         try:
             repaired = _extract(
-                await _invoke(chain, repair_prompt, timeout_s=llm_timeout, config=config)
+                await _invoke(chain, repair_prompt, timeout_s=llm_timeout, config=config),
+                query=query,
             )
         except Exception as repair_exc:
             repaired = None
@@ -1146,6 +1465,8 @@ async def _light_full_phase(
             ).warning()
         if repaired is not None:
             update = _success_update(repaired, spec)
+            # REQ-080 Phase 1：修复回喂成功路径同样留痕（旧教形零键）
+            parts.update(_rewrite_output_predicate_trace(repaired, update, spec))
             # M5 批次 2b：修复回喂成功路径同样经 _success_update 进 state（同上注）
             return update, repaired, parts
         # 机制兜底：factoid 档 / 3 query 固定（显式常量，不经夹取，不终止）

@@ -16,11 +16,24 @@
 strategy_probe` 显式启用后执行，输出逐条判定表（`-rP` 可见）。确定性门禁（三值
 解析/回落/对齐/路由）在 unit 层锁死，不依赖本探针。Nacos 尚未发布 v1.20 时若显式
 启用，探针按内置 v1.20 文本判定并在报告首行标注实际消费的文本来源。
+
+**R2/R4 注入口**（REQ-080 谓词化 pivot 重验；P2-2 双态执法）：
+- 真模型探针按 `arbitration_mode` 参数化**双态各跑一遍**（off=`SPEC_CONFIG` 原样 /
+  on=深拷贝置 `fast.predicate_routing_enabled=True`），逐态独立断言；报告行标注
+  `arbitration=`。`STRATEGY_PROBE_ARBITRATION=off|on|both` 保留为可选单态过滤器
+  （缺省 both=双态全跑；非法值显式断言防拼错静默假绿）。桶阈值维持 ≥80% 地板
+  （「不低于改前基线」的对照由主会话在 R2/R4 结果间人工比对，不进断言）；B12 recall
+  判例集不扩入（zoo rec- 子集 + 既有 `test_recall_round.py` 已承载）。
+- `STRATEGY_PROBE_TYPE_RULES_FILE=<path>`：monkeypatch `resolve_prompt`，仅
+  `common.type_rules` 返回该文件内容（旧教形 × 新代码 = R4 部署安全探针；与既有
+  `emit_stage` 替换同位置追加）。
 """
 
+import copy
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -30,6 +43,12 @@ pytestmark = pytest.mark.requires_llm
 
 #: 探针显式启用开关（默认零执行：模型判定质量属抽样实验，不进确定性门禁）
 PROBE_ENV = "RUN_STRATEGY_PROBE"
+#: R2 双态过滤器：off|on|both（缺省 both=双态各跑一遍；off/on=单态过滤）
+ARBITRATION_ENV = "STRATEGY_PROBE_ARBITRATION"
+#: R4 旧教形覆盖：路径 → resolve_prompt("common.type_rules") 返回该文件内容
+TYPE_RULES_FILE_ENV = "STRATEGY_PROBE_TYPE_RULES_FILE"
+#: 双态枚举（P2-2：真模型探针参数化 off/on 各跑一遍）
+ARBITRATION_MODES: tuple[str, ...] = ("off", "on")
 
 #: 判定正文标记（缺失即说明消费的不是 v1.20 文本——探针结论不可用于 direct 上线判断）
 POLICY_MARKER = "检索策略判定标准"
@@ -126,13 +145,15 @@ def test_probe_policy_text_present_in_judgment_prompt() -> None:
     assert POLICY_MARKER in resolve_prompt("common.type_rules")
 
 
-def _prompt_text_source() -> str:
-    """标注本探针**实际消费**的判定正文来源（Nacos 快照 / 内置默认）。
+def _prompt_text_source(type_rules_override: str | None = None) -> str:
+    """标注本探针**实际消费**的判定正文来源（文件覆盖 / Nacos 快照 / 内置默认）。
 
     模块 docstring 承诺：报告首行标注文本来源（探针结论只在消费 v1.20 正文时有效）。
     解析路径与 `resolve_prompt` 一致（AssetCenter 内存快照 → 键缺失回落内置默认），
     此处只复刻**判定来源**、不重复取文本；不打印任何凭据（版本号可打印）。
     """
+    if type_rules_override:
+        return f"教形文件覆盖（{TYPE_RULES_FILE_ENV}={type_rules_override}）"
     from app.agent.prompts import PROMPTS_DATA_ID
     from app.config_center import get_asset_center
 
@@ -142,16 +163,69 @@ def _prompt_text_source() -> str:
         return f"内置默认（agent/prompts/common/type_rules.txt；资产中心未启动：{type(exc).__name__}）"
     prompts = snapshot.payload.get("prompts") if snapshot is not None else None
     value = prompts.get("common.type_rules") if isinstance(prompts, Mapping) else None
-    if isinstance(value, str) and value:
+    if snapshot is not None and isinstance(value, str) and value:
         return f"Nacos 快照 ai_search.agent.prompts.json（version={snapshot.version}）"
     return "内置默认（agent/prompts/common/type_rules.txt；快照无该键）"
 
 
+def _apply_type_rules_override(
+    monkeypatch: pytest.MonkeyPatch, rewrite_module: Any
+) -> str | None:
+    """R4 旧教形注入口：monkeypatch `resolve_prompt` 仅替 `common.type_rules`。"""
+    path = os.environ.get(TYPE_RULES_FILE_ENV)
+    if not path:
+        return None
+    text = Path(path).read_text(encoding="utf-8")
+    original = rewrite_module.resolve_prompt
+
+    def _resolve(key: str, *args: Any, **kwargs: Any) -> str:
+        if key == "common.type_rules":
+            return text
+        return original(key, *args, **kwargs)
+
+    monkeypatch.setattr(rewrite_module, "resolve_prompt", _resolve)
+    return path
+
+
+def _selected_arbitration_modes() -> tuple[str, ...]:
+    """双态选择（P2-2）：缺省 both=off/on 各跑一遍；off/on=单态过滤器。
+
+    非法值显式断言（如拼错成 "ON"），防过滤不匹配导致双态静默 skip 假绿。
+    """
+    raw = os.environ.get(ARBITRATION_ENV, "both")
+    assert raw in {"off", "on", "both"}, (
+        f"{ARBITRATION_ENV} 非法：{raw!r}（允许 off|on|both）"
+    )
+    if raw == "both":
+        return ARBITRATION_MODES
+    return (raw,)
+
+
+def _probe_spec(arbitration_mode: str | None = None) -> dict[str, Any]:
+    """R2 翻键态注入口：on → 深拷贝 SPEC_CONFIG 置 fast.predicate_routing_enabled=True。
+
+    off → 原样返回 SPEC_CONFIG（关态共享本体，P3-6 留档不动）；mode 缺省时读
+    env（兼容单态过滤器/既有调用点）。
+    """
+    from app.config_center.defaults import SPEC_CONFIG
+
+    if arbitration_mode is None:
+        arbitration_mode = "on" if os.environ.get(ARBITRATION_ENV) == "on" else "off"
+    if arbitration_mode != "on":
+        return SPEC_CONFIG
+    spec = copy.deepcopy(SPEC_CONFIG)
+    spec.setdefault("fast", {})["predicate_routing_enabled"] = True
+    return spec
+
+
+@pytest.mark.parametrize("arbitration_mode", list(ARBITRATION_MODES))
 async def test_search_strategy_probe_real_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, arbitration_mode: str
 ) -> None:
     """真模型三分判定探针：合法率 ≥90% + 三桶准确率 ≥80% + 非 direct 样本不得判 direct。
 
+    P2-2 双态执法：`arbitration_mode` 参数化 off/on 各跑一遍、逐态独立断言；
+    `STRATEGY_PROBE_ARBITRATION` 仅作单态过滤器（缺省 both）。
     节点直调（非图内运行）：`emit_stage` 依赖 runnable context（get_stream_writer），
     探针目标只是判定质量——stage 信号面在 unit 层锁死，故此处以 no-op 替换发射器。
     """
@@ -159,11 +233,19 @@ async def test_search_strategy_probe_real_model(
     if skip_reason:
         pytest.skip(skip_reason)
 
+    selected_modes = _selected_arbitration_modes()
+    if arbitration_mode not in selected_modes:
+        pytest.skip(
+            f"{ARBITRATION_ENV}={os.environ.get(ARBITRATION_ENV)} "
+            f"过滤跳过 arbitration={arbitration_mode}"
+        )
+
     from app.agent.nodes import fast_rewrite as rewrite_module
     from app.agent.nodes.fast_rewrite import rewrite
-    from app.config_center.defaults import SPEC_CONFIG
 
     monkeypatch.setattr(rewrite_module, "emit_stage", lambda *a, **kw: None)
+    type_rules_override = _apply_type_rules_override(monkeypatch, rewrite_module)
+    spec = _probe_spec(arbitration_mode)
 
     config = {
         "configurable": {
@@ -179,7 +261,7 @@ async def test_search_strategy_probe_real_model(
             "query": case.query,
             "query_lang": "zh",
             "history": [],
-            "spec": SPEC_CONFIG,
+            "spec": spec,
         }
         try:
             update = await rewrite(state, config)  # type: ignore[arg-type]
@@ -207,11 +289,15 @@ async def test_search_strategy_probe_real_model(
     }
     report = [
         "",
-        f"[strategy-probe] 文本来源={_prompt_text_source()}",  # 首行：实际消费正文来源
-        f"[strategy-probe] 合法率={legal_rate:.1%}（阈值 ≥90%） "
-        + " ".join(
-            f"{name} 准确率={bucket_rates[name]:.1%}({bucket_hits[name]}/{bucket_sizes[name]}，阈值 ≥80%)"
-            for name in ("direct", "verify", "web")
+        f"[strategy-probe] 文本来源={_prompt_text_source(type_rules_override)}",  # 首行：实际消费正文来源
+        (
+            f"[strategy-probe] arbitration={arbitration_mode} "
+            f"合法率={legal_rate:.1%}（阈值 ≥90%） "
+            + " ".join(
+                f"{name} 准确率={bucket_rates[name]:.1%}({bucket_hits[name]}/{bucket_sizes[name]}，阈值 ≥80%)"
+                for name in ("direct", "verify", "web")
+            )
+            + f" verify 桶命中={bucket_hits['verify']}/{bucket_sizes['verify']}"
         ),
     ]
     for case, predicted, status in rows:

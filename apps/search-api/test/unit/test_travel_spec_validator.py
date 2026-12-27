@@ -1,0 +1,201 @@
+"""unit 层：TravelSpec 校验（nacos-config.md §3 v1.77/v1.78 travel 节）+ 三源种子 parity。
+
+契约锚点（nacos-config.md :571/:575-613）：
+- `travel.enabled` 严格布尔（字符串/数字形态拒收——kill switch 防形态漂移）；
+- `travel.approval.on_timeout` 枚举 {cancel} 单值域（枚举外拒收；新值须契约增量批扩域）；
+- `travel.intake.fields` ≤20 项，逐项 key 非空且唯一 / tier ∈ {1,2,3}；
+- `travel.conflict.weather_rule_enabled` / `child_rest_enabled` 严格布尔；
+- `travel` 节整节缺失=合法（回落代码缺省 enabled=false——灰度安全）；
+- routing.modes +`"travel": "travel"` 行（v1.77；生效前置=批次 2 子图注册）；
+- 三源同步：defaults.py SPEC_CONFIG ≡ scripts/nacos_init.py（TestNacosInitScriptParity
+  整份 equality 兜底；本文件补 travel 节显式 parity + 契约规则逐条拒收面）。
+"""
+
+import copy
+from typing import Any
+
+import pytest
+
+from app.config_center.defaults import BUILTIN_DEFAULTS
+from app.config_center.validator import AssetValidationError, validate_asset
+
+SPEC_DATA_ID = "ai_search.agent.spec.json"
+
+
+def _mutated(mutate) -> dict:
+    payload = copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID])
+    mutate(payload)
+    return payload
+
+
+def _travel_section() -> dict[str, Any]:
+    return copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID]["travel"])
+
+
+class TestTravelSeedDefaults:
+    def test_seed_travel_section_exists_and_disabled(self) -> None:
+        """批次 2 前置：三源种子落 spec.travel 全节；enabled 缺省 false=G3 现状逐字节。"""
+        travel = _travel_section()
+        assert travel["enabled"] is False
+        assert travel["turn_timeout_s"] == 600
+        assert travel["intake"]["confidence_floor"] == 0.70
+        assert travel["intake"]["ask_continue_timeout_s"] == 300
+        assert travel["approval"] == {"on_timeout": "cancel", "timeout_s": 600}
+
+    def test_seed_intake_fields_twenty_items_three_tiers(self) -> None:
+        """字段注册表 20 项三档（6+6+8——契约 §3 v1.77 表逐项）。"""
+        fields = _travel_section()["intake"]["fields"]
+        assert len(fields) == 20
+        tiers = [f["tier"] for f in fields]
+        assert tiers.count(1) == 6 and tiers.count(2) == 6 and tiers.count(3) == 8
+        keys = [f["key"] for f in fields]
+        assert len(set(keys)) == 20
+        assert keys[:6] == [
+            "origin",
+            "destination",
+            "travel_dates",
+            "duration_days",
+            "party_size",
+            "budget",
+        ]
+
+    def test_seed_intake_rules_four_components_finalized(self) -> None:
+        """L0 抽取规则四组件种子定稿（批次 2 真件批落定——与
+        nodes/travel_intake.DEFAULT_INTAKE_RULES 逐字同源〔单测锁在 intake 节点测〕；
+        条目形态 `<field_key>::<payload>`；运行态持续热更累积）。"""
+        rules = _travel_section()["intake"]["rules"]
+        assert set(rules) == {"regexes", "date_rules", "city_lexicon", "synonyms"}
+        assert all(isinstance(v, list) for v in rules.values())
+        assert any(entry.startswith("travel_dates::") for entry in rules["date_rules"])
+        assert any("::destination" in entry for entry in rules["city_lexicon"])
+
+    def test_seed_conflict_weather_soft_rules_disabled(self) -> None:
+        conflict = _travel_section()["conflict"]
+        assert conflict["density_limits"] == {"leisurely": 3, "standard": 4, "compact": 5}
+        assert conflict["min_transfer_buffer_min"] == 15
+        assert conflict["weather_rule_enabled"] is False
+        assert conflict["weather_pp_threshold"] == 60
+        assert conflict["child_rest_enabled"] is False
+        assert conflict["child_rest_outdoor_max_min"] == 120
+
+    def test_seed_weather_channel_disabled(self) -> None:
+        weather = _travel_section()["weather"]
+        assert weather == {"enabled": False, "cache_ttl_s": 600, "forecast_days": 7}
+
+    def test_seed_expert_five_keys_v178(self) -> None:
+        """v1.78 expert 子节五键（全部提案值、缺省=灰度安全；实施归批次 4 装配）。"""
+        expert = _travel_section()["expert"]
+        assert expert["model_retry_max"] == 2
+        assert expert["model_fallback_chain"] == []
+        assert expert["max_model_calls"] == 25
+        assert expert["pii_guard_enabled"] is True
+        assert expert["pii_guard_strategy"] == "mask"
+
+    def test_seed_routing_modes_travel_row(self) -> None:
+        """routing.modes +travel 行（v1.77；未注册期层②兜底+400001 灰度闸=行为零变化）。"""
+        routing = copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID])["routing"]
+        assert routing["modes"] == {"fast": "fast", "deep": "deep", "travel": "travel"}
+
+    def test_seed_spec_still_validates(self) -> None:
+        assert validate_asset(SPEC_DATA_ID, BUILTIN_DEFAULTS[SPEC_DATA_ID]) == (
+            BUILTIN_DEFAULTS[SPEC_DATA_ID]
+        )
+
+    def test_nacos_init_seed_travel_parity(self) -> None:
+        """scripts/nacos_init.py 双投影 parity（TestNacosInitScriptParity 整份 equality
+        的 travel 节显式定位版——单侧漂移时给出可读失败）。"""
+        import importlib.util
+        from pathlib import Path
+
+        script_path = (
+            Path(__file__).resolve().parents[4] / "scripts" / "nacos_init.py"
+        )
+        spec = importlib.util.spec_from_file_location("nacos_init_travel_parity", script_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)  # type: ignore[arg-type]
+        script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
+        assert script_spec["travel"] == _travel_section()
+        assert script_spec["routing"] == copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID])["routing"]
+
+
+class TestTravelSpecValidation:
+    def test_section_missing_is_legal(self) -> None:
+        """travel 节整节缺失=合法（回落代码缺省 enabled=false——灰度安全）。"""
+        payload = _mutated(lambda p: p.pop("travel"))
+        assert validate_asset(SPEC_DATA_ID, payload) == payload
+
+    def test_enabled_strict_bool(self) -> None:
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, _mutated(lambda p: p["travel"].update({"enabled": "true"})))
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, _mutated(lambda p: p["travel"].update({"enabled": 1})))
+
+    def test_approval_on_timeout_single_value_domain(self) -> None:
+        """on_timeout ∈ {cancel} 单值域（枚举外拒收——裁决门禁止静默放行红线）。"""
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["approval"].update({"on_timeout": "hybrid"})),
+            )
+
+    def test_intake_fields_over_twenty_rejected(self) -> None:
+        def _overflow(p: dict) -> None:
+            p["travel"]["intake"]["fields"] = p["travel"]["intake"]["fields"] + [
+                {"key": f"extra_{i}", "tier": 3} for i in range(3)
+            ]
+
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, _mutated(_overflow))
+
+    def test_intake_field_tier_out_of_domain_rejected(self) -> None:
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["intake"]["fields"][0].update({"tier": 4})),
+            )
+
+    def test_intake_field_key_empty_rejected(self) -> None:
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["intake"]["fields"][0].update({"key": ""})),
+            )
+
+    def test_intake_field_key_duplicate_rejected(self) -> None:
+        def _dup(p: dict) -> None:
+            p["travel"]["intake"]["fields"][1]["key"] = p["travel"]["intake"]["fields"][0]["key"]
+
+        with pytest.raises(AssetValidationError):
+            validate_asset(SPEC_DATA_ID, _mutated(_dup))
+
+    def test_intake_rules_regex_redos_rejected(self) -> None:
+        """rules.regexes 逐条 check_regex_rule（B15 同族第五处——compile 失败与灾难性
+        回溯（ReDoS）形态静态拒收；评审 P2 清偿：条目形态 `<field_key>::<pattern>`
+        取 payload 段校验，键段不参与正则校验；合法种子逐条过校验零误拒）。"""
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["intake"]["rules"].update(
+                    {"regexes": ["origin::(a+)+$"]})),
+            )
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["intake"]["rules"].update(
+                    {"regexes": ["origin::[未闭合"]})),
+            )
+        # 合法种子整份过校验（零误拒负向锁）
+        assert validate_asset(SPEC_DATA_ID, _mutated(lambda p: None)) is not None
+
+    def test_conflict_soft_rules_strict_bool(self) -> None:
+        """conflict 两 soft 规则开关严格布尔（字符串/数字形态拒收——kill switch）。"""
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["conflict"].update({"weather_rule_enabled": "true"})),
+            )
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["conflict"].update({"child_rest_enabled": 0})),
+            )

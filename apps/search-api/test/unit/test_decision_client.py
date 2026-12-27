@@ -145,6 +145,15 @@ def test_builtin_questions_carry_dialect_contract() -> None:
     }
     assert questions["answerable"]["type"] == "noul"
     assert isinstance(questions["answerable"]["instructions"], str)
+    # v1.82 承载形态修订：utterance_type 单枚举 choice 题（合流项——依赖教形线 Q1）
+    assert questions["utterance_type"]["type"] == "choice"
+    assert isinstance(questions["utterance_type"]["criteria"], dict)
+    assert set(questions["utterance_type"]["options"]) == {
+        "question",
+        "request",
+        "statement",
+        "statement_claim",
+    }
 
 
 # ---- 输入装配（变量集单测锁死，ARCH §6.5 v1.62）----
@@ -239,6 +248,7 @@ def test_parse_answers_full_effective() -> None:
         "query_type": "decision",
         "search_strategy": "decision",
         "answerable": "decision",
+        "utterance_type": "conservative",  # v1.82：题缺失 → conservative（派生保守侧）
     }
 
 
@@ -658,6 +668,78 @@ def test_observe_decision_metadata_carries_answerable_source(
     )
     assert recorded["metadata"]["answerable_source"] == "guard"
     assert recorded["metadata"]["answerable"] is True
+
+
+def _record_observe_decision(
+    monkeypatch: pytest.MonkeyPatch, outcome: DecisionOutcome
+) -> dict[str, Any]:
+    recorded: dict[str, Any] = {}
+
+    class _FakeSpan:
+        def __init__(self, **kwargs: Any) -> None:
+            recorded.update(kwargs)
+
+        def end(self) -> None:
+            recorded["ended"] = True
+
+    class _FakeClient:
+        def start_observation(self, **kwargs: Any) -> _FakeSpan:
+            recorded["started"] = True
+            return _FakeSpan(**kwargs)
+
+    monkeypatch.setattr(decision_client, "_langfuse_configured", lambda: True)
+    monkeypatch.setattr(decision_client, "_langfuse_client", lambda: _FakeClient())
+    decision_client.observe_decision(
+        turn_id="2b5e1f0a-0000-0000-0000-000000000004",
+        alias="decision-model",
+        state_text="q",
+        raw=_systemone_response({}),
+        outcome=outcome,
+        latency_ms=10.0,
+        error=None,
+    )
+    return recorded
+
+
+def test_observe_decision_metadata_carries_utterance_type_flat_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-080 Phase 1：utterance_type / utterance_type_source 平铺进 generation
+    metadata（shadow 观测窗按谓词分桶的 Langfuse 可达面——语义与
+    decision_source_fields 内同键一致）。"""
+    outcome = DecisionOutcome(
+        query_type="factoid",
+        query_type_source="decision",
+        search_strategy="direct",
+        search_strategy_source="decision",
+        answerable=False,
+        answerable_source="guard",
+        safety_shadow=None,
+        utterance_type="statement_claim",
+        utterance_type_source="decision",
+    )
+    metadata = _record_observe_decision(monkeypatch, outcome)["metadata"]
+    assert metadata["utterance_type"] == "statement_claim"
+    assert metadata["utterance_type_source"] == "decision"
+
+
+def test_observe_decision_metadata_utterance_type_absent_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """题缺失保守缺省：utterance_type=None + source=conservative（沿安全字段
+    safety_shadow None 直接落键的既有平铺惯例——不省略键）。"""
+    outcome = DecisionOutcome(
+        query_type="factoid",
+        query_type_source="decision",
+        search_strategy="web",
+        search_strategy_source="decision",
+        answerable=False,
+        answerable_source="decision",
+        safety_shadow=None,
+    )
+    metadata = _record_observe_decision(monkeypatch, outcome)["metadata"]
+    assert "utterance_type" in metadata and metadata["utterance_type"] is None
+    assert metadata["utterance_type_source"] == "conservative"
 
 
 def test_observe_decision_reuses_same_client_across_calls(

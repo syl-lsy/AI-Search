@@ -382,7 +382,9 @@ def test_turn_detail_error_and_kb_source_payloads():
 
 
 def test_shared_literal_enums():
-    assert SearchMode.__args__ == ("fast", "deep")  # type: ignore[attr-defined]
+    # SearchMode 三值（api.md §2.1 v1.66 增 travel 第三值——REQ-079，travel 批次 2
+    # 第一段任务 mandated 扩员同批更新本钉；灰度总闸关闸期行为零变化）
+    assert SearchMode.__args__ == ("fast", "deep", "travel")  # type: ignore[attr-defined]
     assert OnConflict.__args__ == ("reject", "enqueue", "interrupt", "rollback")  # type: ignore[attr-defined]
     # TurnStatus 八值（api.md §2.5 v1.37/data-model §1.3 v1.23——B22 awaiting_approval
     # 第 8 值随 0014 落地；本钉同步契约扩员，非放宽）

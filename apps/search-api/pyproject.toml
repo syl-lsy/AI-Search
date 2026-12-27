@@ -171,4 +171,5 @@ markers = [
     "requires_llm: 需要 LiteLLM 网关与本地 light 模型（读 .env LITELLM_ 组；网关/别名不可达时 skip）",
     "requires_search: 需要搜索源凭证（读 .env MCP 凭证组；缺凭证逐源 skip）",
     "requires_es: 需要真实 Elasticsearch（core/config es_settings 缺省 127.0.0.1:19200；ES 不可达时 skip——make infra-up 起 elasticsearch）",
+    "real_emit: 测试内部控制标记——该用例用真信号发射通道（不套 _patch_emit 节点级 emit_stage 假体；travel 批次 2 第二段注册，消 PytestUnknownMarkWarning）",
 ]

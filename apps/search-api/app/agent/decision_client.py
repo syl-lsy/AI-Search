@@ -37,11 +37,12 @@ usage/latency/confidence/probabilities 落 metadata；trace_id=turn_id hex 化�
 import asyncio
 import functools
 import json
+import math
 import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -58,11 +59,13 @@ __all__ = [
     "DEFAULT_CONFIDENCE_FLOOR",
     "DEFAULT_TIMEOUT_MS",
     "GENERATION_NAME",
+    "UtteranceType",
     "DecisionOutcome",
     "DecisionParams",
     "align_answerable",
     "build_state_text",
     "decision_alias",
+    "derive_predicates",
     "load_questions",
     "parse_answers",
     "resolve_decision_params",
@@ -97,6 +100,11 @@ _NOUL_YES_THRESHOLD = 0.5
 
 #: Langfuse 独立 generation 名（观测树：trace root=轮 → decision generation）
 GENERATION_NAME = "decision.systemone"
+
+#: 意图路由单枚举谓词承载（REQ-080 Phase 1 / nacos-config.md §1 v1.82——LLM 面
+#: light `RewriteOutput` 与 decision choice 题同枚举；四值划分）。本处为单一事实源
+#: （fast_rewrite 从本模块导入再导出——Phase 2 可迁 state.py 与 SearchStrategy 并列）。
+UtteranceType = Literal["question", "request", "statement", "statement_claim"]
 
 
 # ---- 参数解析（kill switch + 标量键组）----
@@ -135,8 +143,25 @@ class DecisionOutcome:
     answerable: bool
     safety_shadow: str | None
     answerable_source: str = "decision"
+    # REQ-080 Phase 1（ADR-027 / nacos-config §1 v1.82——谓词承载形态修订）：意图路由
+    # 单枚举字段——choice 题解析（四值内且 confidence ≥ floor → 判定值）；题缺失/
+    # 低置信/枚举外 → None（保守缺省 question → 派生 (True, False)）。`*_source` 口径
+    # 与 query_type_source 同族：decision（LLM 实际作答）/ conservative（缺省回落）——
+    # 留痕零键判据（旧教题面缺题→conservative→不伪造为 LLM 输出）。
+    utterance_type: str | None = None
+    utterance_type_source: str = "conservative"
     extra_observation: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def has_request(self) -> bool:
+        """派生谓词（只读属性——消费方零改动）：utterance_type ∉ {statement, statement_claim}。"""
+        return derive_predicates(self.utterance_type)[0]
+
+    @property
+    def external_claim(self) -> bool:
+        """派生谓词（只读属性）：utterance_type == statement_claim。"""
+        return derive_predicates(self.utterance_type)[1]
 
 
 def decision_alias(mapping: Any) -> str:
@@ -369,12 +394,35 @@ def _effective_choice(
     return None
 
 
+def derive_predicates(utterance_type: Any) -> tuple[bool, bool]:
+    """意图路由两谓词派生（REQ-080 Phase 1 / nacos-config.md §1 v1.82——纯函数
+    **单一事实源**，light/decision 两路共用；无异常分支、全定义）。
+
+    | 输入 utterance_type | 输出 (has_request, external_claim) |
+    |---|---|
+    | `"statement_claim"` | `(False, True)` |
+    | `"statement"` | `(False, False)` |
+    | `"question"` / `"request"` / `None` / 任意非法值 | `(True, False)` |
+
+    缺失/非法 → 保守 `(True, False)`（「拿不准=有请求」——旧教形/旧题面缺字段时
+    行为逐字节现状 G3）；请求句 `external_claim` 恒 False（has_request=true ∧
+    external_claim=true 的不自洽组合结构性不可达）。
+    """
+    if utterance_type == "statement_claim":
+        return (False, True)
+    if utterance_type == "statement":
+        return (False, False)
+    return (True, False)
+
+
 def align_answerable(strategy: str, answerable: bool) -> bool:
     """策略↔answerable 混合规则护栏（nacos-config.md §1 v1.20 纪律：两字段必须一致）。
 
     - `verify`：强制 True（模型判 verify 但答 false 时以 strategy 为准修正）；
     - `direct`：强制 False（零事实面轮）；`recall`：强制 False（**历史 ≠ 知识**——
       线程私有内容不属模型通用稳定知识，模型误置 true 亦对齐到 false）；
+    - `grounded`：强制 False（REQ-080 Phase 1 纯函数完备性——grounded 非 LLM 面四值；
+      Phase 2 社交语域有源轮无 [n] 硬引用义务，不宣称参数可答）；
     - `web`：**保留原值**（回滚态 answerable 驱动的 synthesis 变体不变——ARCH §8 B9①）。
 
     单一事实源：fast_rewrite 消费侧 `_aligned_answerable` 委托本函数——解析侧回填
@@ -382,9 +430,28 @@ def align_answerable(strategy: str, answerable: bool) -> bool:
     """
     if strategy == "verify":
         return True
-    if strategy in ("direct", "recall"):
+    if strategy in ("direct", "recall", "grounded"):
         return False
     return answerable
+
+
+def _noul_answer(answer: Any, *, default: bool) -> tuple[bool, bool]:
+    """noul 题取答案：P(yes) ≥ 0.5 → True；返回 (判定值, 题是否有效作答)。
+
+    概率须为**有限数值且 ∈ [0, 1]**（`json.loads` 默认接受 NaN/Infinity——非有限/
+    越界一律按形态非法走保守缺省，遵守「拿不准一律 true」/保守回落口径）。
+    题缺失/形态非法（非 Mapping、noul 非数值或为 bool、NaN/±inf/越界）→
+    (保守缺省, False)。
+    """
+    probability = answer.get("noul") if isinstance(answer, Mapping) else None
+    if isinstance(probability, (int, float)) and not isinstance(probability, bool):
+        try:
+            value = float(probability)
+        except (OverflowError, TypeError, ValueError):
+            return default, False
+        if math.isfinite(value) and 0.0 <= value <= 1.0:
+            return value >= _NOUL_YES_THRESHOLD, True
+    return default, False
 
 
 def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> DecisionOutcome:
@@ -393,10 +460,11 @@ def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> Dec
     - query_type / search_strategy（choice）：confidence < floor 或枚举外值或题缺失
       → 保守缺省（other / web）；safety_shadow（choice）仅观测——低置信不拦截不回落，
       原样记录；
-    - answerable（noul）：概率即答案，P(yes) ≥ 0.5 → True；题缺失/形态非法 → False
-      （保守，与机制兜底 answerable=false 同口径）；随后经 `align_answerable` 混合
-      规则护栏对齐（v1.20 两字段一致纪律）——终值 ≠ 模型原始答案时
-      `answerable_source=guard`，否则 decision（答案题有效）/ conservative（缺省）。
+    - answerable（noul）：概率即答案，P(yes) ≥ 0.5 → True；概率须有限且 ∈ [0, 1]
+      （NaN/±inf/越界同按形态非法）；题缺失/形态非法 → False（保守，与机制兜底
+      answerable=false 同口径）；随后经 `align_answerable` 混合规则护栏对齐
+      （v1.20 两字段一致纪律）——终值 ≠ 模型原始答案时 `answerable_source=guard`，
+      否则 decision（答案题有效）/ conservative（缺省）。
     """
     query_type_value = _effective_choice(
         _choice_value(answers.get("query_type")),
@@ -419,19 +487,10 @@ def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> Dec
     strategy_source = "decision" if strategy_value is not None else "conservative"
 
     answerable_answer = answers.get("answerable")
-    answerable_probability = (
-        answerable_answer.get("noul")
-        if isinstance(answerable_answer, Mapping)
-        else None
+    # noul 概率统一范围校验（P2-2：NaN/±inf/越界同按形态非法走保守缺省）
+    raw_answerable, answerable_valid = _noul_answer(
+        answerable_answer, default=False
     )
-    if isinstance(answerable_probability, (int, float)) and not isinstance(
-        answerable_probability, bool
-    ):
-        answerable_valid = True
-        raw_answerable = float(answerable_probability) >= _NOUL_YES_THRESHOLD
-    else:
-        answerable_valid = False
-        raw_answerable = False
     # 混合规则护栏（v1.20 两字段一致纪律——decision 输出回填处强制）：verify→True /
     # direct/recall→False / web 保留原值；override（终值 ≠ 模型原始答案）→ source=guard
     answerable = align_answerable(search_strategy, raw_answerable)
@@ -445,8 +504,21 @@ def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> Dec
     safety_answer = _choice_value(answers.get("safety_shadow"))
     safety_shadow = safety_answer[0] if safety_answer is not None else None
 
+    # REQ-080 Phase 1（ADR-027 / v1.82）：意图路由单枚举 choice 题——枚举内且
+    # confidence ≥ floor → decision 判定值；题缺失/低置信/枚举外 → None + source=
+    # conservative（派生属性回落保守 (True, False)；旧教题面缺题→留痕零键口径）。
+    utterance_value = _effective_choice(
+        _choice_value(answers.get("utterance_type")),
+        getattr(UtteranceType, "__args__", ()),
+        confidence_floor,
+    )
+    utterance_type = utterance_value
+    utterance_type_source = (
+        "decision" if utterance_value is not None else "conservative"
+    )
+
     confidences: dict[str, float] = {}
-    for key in ("query_type", "search_strategy", "safety_shadow"):
+    for key in ("query_type", "search_strategy", "safety_shadow", "utterance_type"):
         answer = _choice_value(answers.get(key))
         if answer is not None:
             confidences[key] = answer[1]
@@ -458,6 +530,8 @@ def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> Dec
         answerable=answerable,
         safety_shadow=safety_shadow,
         answerable_source=answerable_source,
+        utterance_type=utterance_type,
+        utterance_type_source=utterance_type_source,
         extra_observation={
             "query_type": query_type,
             "search_strategy": search_strategy,
@@ -467,6 +541,7 @@ def parse_answers(answers: Mapping[str, Any], *, confidence_floor: float) -> Dec
                 "query_type": query_type_source,
                 "search_strategy": strategy_source,
                 "answerable": answerable_source,
+                "utterance_type": utterance_type_source,
             },
             "confidence": confidences,
         },
@@ -715,6 +790,11 @@ def observe_decision(
         metadata["answerable"] = outcome.answerable
         metadata["answerable_source"] = outcome.answerable_source
         metadata["safety_shadow"] = outcome.safety_shadow
+        # REQ-080 Phase 1（v1.82）：谓词平铺键——取值语义与
+        # decision_source_fields 内同键一致；缺题保守缺省按既有平铺惯例
+        # 直接落 None / conservative（沿 safety_shadow None 落键口径，不省略键）。
+        metadata["utterance_type"] = outcome.utterance_type
+        metadata["utterance_type_source"] = outcome.utterance_type_source
     if error is not None:
         metadata["error"] = error
 

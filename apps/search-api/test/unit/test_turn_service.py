@@ -1272,7 +1272,9 @@ def test_turn_timeout_fallback_defaults_are_per_mode() -> None:
         session_factory=_FakeSessionFactory(_FakeSession()),
         graph=_FakeGraph([]),
     )
-    assert turn_service._DEFAULT_TURN_TIMEOUT_S == {"fast": 120.0, "deep": 600.0}
+    # travel=600 行随批次 2 第一段任务 mandated 字典加行同批更新（nacos-config §3
+    # v1.77 travel.turn_timeout_s 钉值；关闸期 travel 轮不达此字典，行为零变化 G3）
+    assert turn_service._DEFAULT_TURN_TIMEOUT_S == {"fast": 120.0, "deep": 600.0, "travel": 600.0}
     assert runner._turn_timeout_s({"fast": {}}, "fast") == 120.0
     assert runner._turn_timeout_s({}, "fast") == 120.0
     assert runner._turn_timeout_s({"deep": {}}, "deep") == 600.0
@@ -2585,6 +2587,30 @@ async def test_content_rejected_stage_key_derivation_matrix() -> None:
             layer,
             mode,
         )
+
+
+async def test_content_rejected_travel_pre_route_stage_key_intake() -> None:
+    """travel 轮 403002 pre_route 拒答 stage_key=intake（travel 批次 2 残雷收敛——
+    travel 批次 2 第一段把 safety_check._reject 首帧收敛到 first_stage_key_for_mode
+    （travel=intake），本测锁 _fail_turn 归档面同键：SSE error 与 turns.error 两处
+    stage_key 均=intake，与图内 failed 帧合档一致（api.md §7.4 v1.66 travel 序列
+    首段；:1226 v1.68 钉注「travel 轮 pre_route 拒答 stage_key=intake」）。关闸期
+    travel 轮不存在=纯休眠面，fast/deep 派生行为零变化（G3——存量矩阵测零改动）。"""
+    bus = _bus()
+    turn = _TurnRow(status="running", mode="travel")
+    session = _FakeSession(turn=turn)
+    scheduler = _scheduler(bus, _FakeSessionFactory(session), _RejectGraph(layer="pre_route"))
+
+    await scheduler._execute_turn(turn)
+
+    published = await _drain_all(bus, str(turn.id))
+    first_stage = published[0]
+    assert first_stage.event_type == "stage"
+    assert first_stage.data["stage_key"] == "intake"  # 图前首 stage=travel=intake
+    error_event = next(e for e in published if e.event_type == "error")
+    assert error_event.data["code"] == "403002"
+    assert error_event.data["stage_key"] == "intake"
+    assert turn.error is not None and turn.error["stage_key"] == "intake"
 
 
 async def test_content_rejected_empty_reply_falls_back_to_default_message() -> None:

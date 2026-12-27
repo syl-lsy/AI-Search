@@ -1170,6 +1170,33 @@ def test_rewrite_full_inventory_clause_present() -> None:
     assert "需历史非空" in text
 
 
+_MEMORY_DIRECTIVE_GUARD_LINE = (
+    "（注意：schema 中 memory_directive 的示例对象仅为字段结构示意，不要照抄——"
+    "仅当用户明确说「记住…」要求记住时才填该对象；分享经历/情绪/观点的陈述句、"
+    "提问（含自我盘点/画像/回顾类问句）、寒暄一律填 null，不要替用户保存。）"
+)
+
+
+def test_rewrite_full_memory_directive_guard_line_locked() -> None:
+    """rewrite_full.txt memory_directive 防照抄 W 线（REQ-080 pivot 修复轮）：
+    schema 示例行紧后逐字节锁死该行 + 三行窗口序（schema 行 → W 线 → 坏例警示头），
+    防示例值照抄幻觉 save 回归（预检 exp-01/inv-01/inv-05 幻觉缓解；真模型 A/B
+    探针留档 docs/research/predicate-pivot-20261227/wline_ab_probe_20261227.json）。
+    schema 行本身逐字节不动（W3 同形锁）。"""
+    from app.agent.nodes.fast_rewrite import _load_full_rewrite_template
+
+    lines = _load_full_rewrite_template().split("\n")
+    schema_idx = next(
+        i for i, ln in enumerate(lines) if ln.startswith('{"utterance_type"')
+    )
+    assert lines[schema_idx + 1] == _MEMORY_DIRECTIVE_GUARD_LINE, (
+        "memory_directive 防照抄 W 线缺失或漂移（schema 行紧后须逐字节一致）"
+    )
+    assert lines[schema_idx + 2].startswith("坏例警示"), (
+        "W 线与坏例警示头的紧邻序被破坏"
+    )
+
+
 def test_inventory_rule_placeholder_sets_unchanged() -> None:
     """占位符集零变更显式断言（占位符变更=渲染面契约破坏，须显式复核）：
     common.type_rules 零占位符（图中立公共片段）、fast.decision.questions_json

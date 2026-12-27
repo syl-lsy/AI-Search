@@ -45,6 +45,7 @@ from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel
 
 from app.agent.graphs.signals import emit_stage
+from app.agent.mode import first_stage_key_for_mode
 from app.agent.guards import ContentRejectedError, TurnCanceledSignal, ensure_not_canceled
 from app.agent.nodes.fast_rewrite import build_light_model
 from app.agent.prompts import render_prompt, resolve_prompt
@@ -111,7 +112,7 @@ async def _reject(
     reply = await generate_rejection_reply(
         category, query_lang, safety, runnable_config=config
     )
-    first_stage_key = "plan" if str(state.get("mode")) == "deep" else "rewrite"
+    first_stage_key = first_stage_key_for_mode(state.get("mode"))
     emit_stage(
         first_stage_key,
         "failed",

@@ -2,7 +2,9 @@
 
 分页统一 limit（默认 50，上限 200）+ offset（默认 0），列表响应含 total（api.md §0）。
 枚举口径为 api.md §0/§2.3/§2.5 与 data-model.md §1.3 的冻结值：
-- SearchMode：搜索模式 fast|deep（REQ-007：前端点模式仅为本地状态）；
+- SearchMode：搜索模式 fast|deep|travel（v1.66 增第三值 REQ-079——travel=旅游规划
+  轮；灰度总闸 spec.travel.enabled 缺省 false，关闸期 mode=travel 服务端一律
+  400001，api.md §2.1；REQ-007：前端点模式仅为本地状态）；
 - OnConflict：同线程并发策略四枚举（REQ-042，对齐 LangGraph Agent Server
   multitask_strategy；官方枚举无 fallback——口语 fallback 即 rollback）；
 - TurnStatus：轮次状态七枚举（data-model.md §1.3；pending 为「创建→启动」毫秒级
@@ -15,7 +17,7 @@ from pydantic import BaseModel, Field
 
 T = TypeVar("T")
 
-SearchMode = Literal["fast", "deep"]
+SearchMode = Literal["fast", "deep", "travel"]
 OnConflict = Literal["reject", "enqueue", "interrupt", "rollback"]
 TurnStatus = Literal[
     "pending",

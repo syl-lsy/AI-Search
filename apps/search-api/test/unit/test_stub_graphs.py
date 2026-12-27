@@ -339,8 +339,12 @@ def _fast_expected(registry: _FakeRegistry) -> list[dict[str, Any]]:
 
 
 def test_registry_exposes_two_stub_graphs() -> None:
-    """GRAPH_REGISTRY 注册 fast/deep 两张编译图（langgraph.json 三入口的子图键）。"""
-    assert set(GRAPH_REGISTRY) == {"fast", "deep"}
+    """GRAPH_REGISTRY 注册编译图（langgraph.json 入口的子图键）。
+
+    travel 批次 2 第一段扩 third 子图（ADR-012 registry+routing 两步接入第四例——
+    REQ-079/M8，批次 2 任务 mandated 注册；关闸期 spec.travel.enabled=false 行为零
+    变化，断言随 mandate 同批更新）。"""
+    assert set(GRAPH_REGISTRY) == {"fast", "deep", "travel"}
 
 
 # ---- 主图拓扑契约（B13：START→safety_check→条件边后移）----

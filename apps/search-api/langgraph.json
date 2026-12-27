@@ -4,6 +4,7 @@
   "graphs": {
     "main": "app.agent.graphs.main:graph",
     "fast": "app.agent.graphs.fast:graph",
-    "deep": "app.agent.graphs.deep:graph"
+    "deep": "app.agent.graphs.deep:graph",
+    "travel": "app.agent.graphs.travel:graph"
   }
 }

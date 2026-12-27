@@ -80,6 +80,10 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     "file_gen.guide_pdf": "file_gen/guide_pdf.txt",
     "file_gen.guide_docx": "file_gen/guide_docx.txt",
     "file_gen.guide_xlsx": "file_gen/guide_xlsx.txt",
+    # travel 批次 2 第二段（v1.77 §1 六键之一——intake 结构化解析；占位符集契约钉死
+    # {query, fields_registry, l0_extracted, pending_fields, confidence_floor}，单测
+    # 锁死；消费方=nodes/travel_intake.py；expert 五键批次 4 实装批随批注册）
+    "travel.intake.parse": "travel/intake_parse.txt",
 }
 
 _BUILTIN_DIR = Path(__file__).resolve().parent

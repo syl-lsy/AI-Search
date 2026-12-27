@@ -23,8 +23,21 @@ from app.schemas.thread import ThreadCreate
 # §2.5 stage_key 枚举 +file_gen（api.md v1.63，REQ-075——批次 2 图/State 面已接、本
 # DTO 投影面批次 3 补齐；缺该值会让 §2.5 终态对账端点对文件生成轮整体 500，
 # e2e test_fast_filegen_contract 真跑实证；frontend api.d.ts StageKey 镜像已含）
+# +intake|orchestrate|conflict 三值（api.md v1.66，REQ-079——travel 子图专用：
+# travel_writer 复用既有 write，label 区分；批次 2 后端补齐消除批次 1 前端镜像
+# 临时漂移——关闸期 travel 轮不存在，本枚举扩值零行为变化 G3）
 StageKey = Literal[
-    "rewrite", "search", "read", "reflect", "plan", "write", "code_exec", "file_gen"
+    "rewrite",
+    "search",
+    "read",
+    "reflect",
+    "plan",
+    "write",
+    "code_exec",
+    "file_gen",
+    "intake",
+    "orchestrate",
+    "conflict",
 ]
 StageStatus = Literal["running", "done", "failed"]
 SourceType = Literal["web", "kb"]

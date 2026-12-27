@@ -25,6 +25,9 @@ _TITLE_PATCH_MAX_CHARS = 120  # api.md §2.10：重命名 1~120 字符（对齐 
 _Q_MAX_CHARS = 200  # api.md §2.2：标题搜索 1~200 字符（超长 → 400001）
 
 SummaryMode = Literal["fast", "deep", "mixed"]  # 线程模式聚合值（§2.2：写入时计算）
+# travel 批次 2 第一段注：mode=travel 轮入聚合落 mixed（_summary_mode 子集判断现状）——
+# travel 单独聚合值 or 沿 mixed 归用户裁决（api.md/dto/api.d.ts 三处均无 travel 聚合值，
+# 契约未钉；三值面不动防镜像漂移，裁决后走增量批两侧同批）
 
 #: HITL 手动重选范围覆盖值域（api.md §2.1 v1.46——custom 不是 override 值：弹窗
 #: custom 选项的实际范围经范围三值传递；非法枚举 400001 经 Literal 校验）

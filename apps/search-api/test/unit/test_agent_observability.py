@@ -25,8 +25,14 @@ from app.agent.observability import (
 
 _NODES_DIR = Path(__file__).resolve().parents[2] / "app" / "agent" / "nodes"
 
-#: 评估声明键装配 helper 名（synthesis 薄别名 + 共享 helper——AST 哨兵白名单）
-_WIRED_HELPERS: frozenset[str] = frozenset({"with_eval_metadata", "_with_strategy_metadata"})
+#: 评估声明键装配 helper 名（synthesis 薄别名 + 共享 helper——AST 哨兵白名单）。
+#: travel 批次 2 第二段增 `merge_config_metadata`：travel_intake 的 intake GENERATION
+#: 投影形态=metadata 根键 `mode=travel` + `intake_brief_compact`（PRD A73——intake
+#: 投影归批次 2），**不发 eval_* 键**（eval_answer/eval_plan 归 travel_writer/
+#: orchestrate 批次 4）——故经共享浅拷贝 helper 挂 metadata 即算 wired。
+_WIRED_HELPERS: frozenset[str] = frozenset(
+    {"with_eval_metadata", "_with_strategy_metadata", "merge_config_metadata"}
+)
 
 #: 豁免清单（**模块+函数作用域粒度**）：模块名 → {作用域点路径: 不挂评估键的理由}。
 #: 整模块豁免已收窄：豁免模块内新增节点的未挂 helper 调用点同样会被哨兵报出。

@@ -46,6 +46,7 @@ from typing import Any, Callable
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 
+from app.agent.mode import is_deep_mode
 from app.core.config import minio_settings, sandbox_settings
 from app.db.models import Artifact, Snapshot, Source, Thread, Turn
 from app.exception import ExportNotAvailableException, NotFoundException, SnapshotNotFoundException
@@ -71,8 +72,12 @@ def _report_filename(now: datetime) -> str:
 
 def _export_gate(mode: Any, status: Any, answer_md: Any) -> bool:
     """导出门禁（409003 判据——§2.5 export_available 同源）：mode=deep ∧ answer_md
-    非空 ∧ status∈{completed,degraded}。"""
-    return bool(mode == "deep" and answer_md and status in _EXPORT_STATUSES)
+    非空 ∧ status∈{completed,degraded}。
+
+    travel 显式排除（travel 批次 2 第一段——`is_deep_mode` 收敛 `== "deep"` 字面）：
+    travel 的 artifact_type=trip 不进 deep 导出门禁语义，trip 导出（下载/预签名）
+    归批次 4/5 实装批另议；fast/deep 判定现状逐字节。"""
+    return bool(is_deep_mode(mode) and answer_md and status in _EXPORT_STATUSES)
 
 
 def _excerpt_of(content: str, limit: int = _EXCERPT_MAX_CHARS) -> str:

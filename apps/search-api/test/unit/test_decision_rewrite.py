@@ -32,6 +32,7 @@ api.md v1.26 stage extra `decision_source` / nacos-config.md §1 v1.33 `fast.dec
 `build_light_model` 打桩。
 """
 
+import json
 from typing import Any
 
 import pytest
@@ -482,6 +483,117 @@ async def test_decision_web_round_merges_slim_fields(
     }
 
 
+# ---- 旧教形兼容垫片：瘦身 schema 路径（REQ-080 pivot 修复轮）----
+
+
+async def test_decision_slim_empty_queries_backfilled(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """瘦身路径 queries=[]（旧教形输出）→ 垫片补原句 1 条，零修复回喂零全职责回退；
+    decision 三分类字段与策略判定不受垫片影响。"""
+    chain = _FakeChain([{**_SLIM_OK, "queries": []}])
+    model, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert model.schema_seen is RewriteSlimOutput
+    assert len(chain.prompts) == 1  # 零修复回喂
+    assert update["rewritten_queries"] == [_STATE["query"]]  # 补原句 1 条
+    assert update["search_strategy"] == "verify"
+    assert update["query_type"] == "comparison"  # decision 回填不受影响
+    assert emitted[-1][2]["extra"] == {"strategy": "verify", "decision_source": "decision"}
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_decision_slim_missing_queries_key_backfilled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """瘦身路径 queries 键缺失 → 垫片补原句 1 条（其余缺省字段走 pydantic 缺省）。"""
+    chain = _FakeChain([{"safety": "none"}])
+    _, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1
+    assert update["rewritten_queries"] == [_STATE["query"]]
+    assert emitted[-1][2]["extra"] == {"strategy": "verify", "decision_source": "decision"}
+
+
+async def test_decision_slim_nonempty_queries_unchanged_no_backfill(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """瘦身路径新教形正常输出（queries 非空）→ 垫片 no-op、零垫片留痕。"""
+    chain = _FakeChain([_SLIM_OK])
+    _, _, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert update["rewritten_queries"] == _SLIM_OK["queries"]
+    assert all(
+        "queries_backfilled" not in str(record.get("message"))
+        for record in log_records
+    )
+
+
+def _text_json_envelope(content: str) -> dict[str, Any]:
+    """`with_structured_output(..., include_raw=True)` 在「模型未调用工具」时的返回形态：
+    parsed=None、raw=模型原始消息（content=文本）。"""
+    return {"raw": AIMessage(content=content), "parsed": None}
+
+
+def test_decision_slim_envelope_legacy_empty_queries_backfilled(
+    log_records: list[dict],
+) -> None:
+    """瘦身路径信封全链（生产必经）：`_text_json_envelope` 包裹的 queries=[] 文本 JSON
+    → `_unwrap_structured` 解包 → `_extract_slim` 垫片回填。"""
+    envelope = _text_json_envelope(
+        json.dumps({**_SLIM_OK, "queries": []}, ensure_ascii=False)
+    )
+
+    slim = fast_rewrite._extract_slim(envelope, query=_STATE["query"])
+
+    assert isinstance(slim, RewriteSlimOutput)
+    assert slim.queries == [_STATE["query"]]
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_decision_slim_repair_feedback_empty_queries_backfilled(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """瘦身路径修复回喂接线点 `_light_slim_phase`：首次输出枚举外值校验失败 →
+    回喂第二次输出 queries=[] → 垫片承接补原句、轮终态 decision 生效零全职责回退。"""
+    bad = {**_SLIM_OK, "safety": "nope"}  # 枚举外值 → 校验失败
+    chain = _FakeChain([bad, {**_SLIM_OK, "queries": []}])
+    model, emitted, _ = _install(
+        monkeypatch, chain, decision_outcome=_DECISION_VERIFY, decision_params=_enabled_params()
+    )
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert model.schema_seen is RewriteSlimOutput
+    assert len(chain.prompts) == 2  # 首调失败 + 修复回喂 1 次（零全职责回退）
+    assert update["rewritten_queries"] == [_STATE["query"]]
+    assert update["search_strategy"] == "verify"
+    assert update["query_type"] == "comparison"  # decision 回填不受影响
+    assert emitted[-1][2]["extra"] == {"strategy": "verify", "decision_source": "decision"}
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
 async def test_decision_slim_backfills_file_gen_signal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -602,7 +714,7 @@ async def test_decision_slim_failure_falls_back_to_light_full(
 ) -> None:
     """瘦身调用失败（校验失败且修复回喂仍败）→ light 全职责路径（decision 字段弃用），
     decision_source=light_fallback。"""
-    bad = {"queries": [], "safety": "none"}  # queries 空 → 校验失败
+    bad = {"queries": ["q1"], "safety": "nope"}  # safety 非法枚举 → 校验失败（queries 空已有垫片承接）
     chain = _FakeChain([
         bad,
         bad,  # 修复回喂仍败

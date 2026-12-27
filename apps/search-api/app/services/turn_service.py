@@ -63,6 +63,7 @@ from app.agent.graphs.deep_regenerate import (
 from app.agent.graphs.main import graph as main_graph
 from app.agent.graphs.regenerate import graph as regenerate_graph
 from app.agent.guards import ContentRejectedError, TurnCanceledSignal, TurnDeadline
+from app.agent.mode import first_stage_key_for_mode, is_deep_mode, is_fast_mode, is_travel_mode
 from app.agent.nodes.synthesis import SynthesisError, SynthesisFallback
 from app.agent.decision_client import resolve_shadow_collect
 from app.agent.safety import SafetyConfig, detect_pii, load_safety_config, sanitize
@@ -261,7 +262,7 @@ def _merge_gate_hitl_extra(
         "subqueries": final_state.get("kb_gate_subqueries") or [],
         "gate_ms": final_state.get("kb_gate_ms"),
     }
-    stage_key = "rewrite" if str(getattr(ctx, "mode", "") or "") != "deep" else "plan"
+    stage_key = first_stage_key_for_mode(str(getattr(ctx, "mode", "") or ""))
     for entry in ctx.stages:
         if (
             isinstance(entry, dict)
@@ -306,7 +307,7 @@ def _merge_override_hitl_extra(ctx: "_RunContext") -> None:
     reselect_of = override.get("reselect_of")
     if reselect_of:
         hitl_extra["reselect_of"] = str(reselect_of)
-    stage_key = "rewrite" if str(getattr(ctx, "mode", "") or "") != "deep" else "plan"
+    stage_key = first_stage_key_for_mode(str(getattr(ctx, "mode", "") or ""))
     for entry in ctx.stages:
         if (
             isinstance(entry, dict)
@@ -411,8 +412,9 @@ _DEFAULT_POLICY = "reject"
 # 字慢侧留余量）/ deep 300→600（2026-11-21 用户裁决——批次 6 探针 completed 轮
 # 239.6s 距 guards 熔断点〔预算−45s≈255s〕仅 ~15s 余量，真深度研究贴顶；token_budget
 # =500k 仍是独立成本硬护栏）；快照给值者优先，mode 未知回落 fast（与 guards
-# _DEFAULT_LLM_TIMEOUT_S 同款回落口径）。
-_DEFAULT_TURN_TIMEOUT_S: dict[str, float] = {"fast": 120.0, "deep": 600.0}
+# _DEFAULT_LLM_TIMEOUT_S 同款回落口径）。travel=600（nacos-config.md §3 v1.77
+# travel.turn_timeout_s 钉值——travel 批次 2 第一段字典前置行；关闸期轮不达此处）。
+_DEFAULT_TURN_TIMEOUT_S: dict[str, float] = {"fast": 120.0, "deep": 600.0, "travel": 600.0}
 
 # 历史装配窗口常量（HISTORY_WINDOW_TURNS=6 / HISTORY_ANSWER_HEAD_CHARS=200）已随
 # M5 批次 2a ADR-M3 history 注入下线而废除：短期记忆改由 checkpointer messages 通道
@@ -649,9 +651,9 @@ def _messages_gate(
     """messages 帧放行门控（mode 感知，§6.1）：fast 仅 synthesis（口径不变零回退）；
     deep 仅 writer 顶层帧（writer 形态基线，M2 批次 1）；deep regenerate 微图直跑
     零段 namespace 的 writer 帧（regenerate 微图专用——常规 deep 门控段数判据不适用）。"""
-    if regenerate and mode == "deep":
+    if regenerate and is_deep_mode(mode):
         return _is_regenerate_writer_messages(namespace, chunk_pair)
-    if mode == "deep":
+    if is_deep_mode(mode):
         return _is_deep_writer_messages(namespace, chunk_pair)
     return _is_fast_synthesis_messages(namespace, chunk_pair)
 
@@ -2983,7 +2985,7 @@ class ThreadScheduler:
         chat_model_key, _ = resolve_chat_model(
             str(turn.chat_model_key), ctx.mapping_payload
         )
-        if mode == "deep":
+        if is_deep_mode(mode):
             initial_state: dict[str, Any] = {
                 "turn_id": turn_id,
                 "thread_id": thread_id,
@@ -3747,7 +3749,7 @@ class ThreadScheduler:
         # snapshot_id，research 读后回写经 record_snapshot 落 state）→ sources
         # .snapshot_id（只补空——ref_no 账本/其余列零触碰；§2.5 snapshot_available
         # 推导翻真、§5.1 快照查看可达）。短事务（TurnRunner 例外先例同款）。
-        if ctx.mode == "deep":
+        if is_deep_mode(ctx.mode):
             snapshots = final_state.get("snapshots")
             if isinstance(snapshots, list) and snapshots:
                 await backfill_source_snapshot_ids(
@@ -4660,7 +4662,7 @@ class ThreadScheduler:
         # 不付全量读取、不写 sidecar（常规 pack 不受影响；ctx.spec_payload 原快照
         # 不被改动）
         spec_payload = dict(ctx.spec_payload)
-        if str(getattr(turn, "mode", "")) == "deep":
+        if is_deep_mode(getattr(turn, "mode", "")):
             memory_node = spec_payload.get("memory")
             if isinstance(memory_node, Mapping) and "inventory" in memory_node:
                 sanitized_memory = dict(memory_node)
@@ -4948,10 +4950,12 @@ class ThreadScheduler:
         elif outcome.status == "pii_rejected":
             ctx.memory_pii_rejected = True
             # errors[] 图内诊断（{stage, reason} 零 payload——§3.1；非 API 面，
-            # 用户可见痕=done.memory_pii_rejected）
+            # 用户可见痕=done.memory_pii_rejected）。stage=图前首 stage（fast=rewrite/
+            # deep=plan/travel=intake——first_stage_key_for_mode 单点，travel 批次 2
+            # 残雷收敛：显式写入消费面非 mode 门控，travel 轮 PII 拒写不再误标 rewrite）
             ctx.memory_diagnostics.append(
                 {
-                    "stage": "plan" if ctx.mode == "deep" else "rewrite",
+                    "stage": first_stage_key_for_mode(ctx.mode),
                     "reason": "pii_rejected",
                 }
             )
@@ -5291,7 +5295,7 @@ class ThreadScheduler:
             vision_pending = bool(image_rows) and not (
                 getattr(turn, "vision_note", None) or ""
             )
-            is_fast_mode = str(turn.mode) != "deep"
+            fast_mode = is_fast_mode(turn.mode)
             # 逐轮通道重置（批次 2a ADR-M3——checkpointer 挂根图后 MainState 全通道
             # 跨轮持久）：LastValue 通道由本 dict 显式覆写回每轮初值，等价于旧
             # 「每轮 fresh channels」语义（漏重置的键会把前轮终值带入后轮——START
@@ -5351,6 +5355,12 @@ class ThreadScheduler:
                 "gaps": [],
                 "report_md": "",
                 "usage_total": 0,
+                # travel 产出四键逐轮重置（TravelState 跨轮持久面——防前轮 travel
+                # 产物泄漏后轮；关闸期 travel 轮不存在=零行为变化 G3）
+                "travel_brief": {},
+                "travel_domain_cards": [],
+                "travel_conflicts": [],
+                "travel_fixed": 0,
                 "degraded": False,
                 "degraded_reason": None,
                 "errors": [],
@@ -5375,7 +5385,7 @@ class ThreadScheduler:
             # REQ-017 父轮块注入（仅 parented fast 轮）：parent_block=父轮摘要块+URL 表
             # （已脱敏）；parent_turn_id=synthesis {{history_block}} 渲染条件判定键；
             # parent_sources=引用映射供给面（[N+1..] 编号稳定语义零回归——v1.70 供给面注）。
-            if is_fast_mode and parent_ctx is not None:
+            if fast_mode and parent_ctx is not None:
                 initial_state["parent_turn_id"] = str(turn.parent_turn_id)
                 initial_state["parent_block"] = parent_block
                 if parent_ctx["sources"]:
@@ -5385,7 +5395,7 @@ class ThreadScheduler:
             # 源=checkpointer messages 通道）。常规轮零 checkpoint 读（采集面
             # shadow_collect 缺省关）；采样开启轮经 _load_prior_messages 读回持久通道
             # 窗口（增强层——读回失败/无 checkpoint 回落空窗口，不影响主链路）。
-            if is_fast_mode and resolve_shadow_collect():
+            if fast_mode and resolve_shadow_collect():
                 ctx.history = history_window_from_messages(
                     await self._load_prior_messages(thread_id),
                     window_turns_from_spec(ctx.spec_payload),
@@ -5408,7 +5418,12 @@ class ThreadScheduler:
                 # 两图 START 条件入口；query_type/time_range 两模式同源载荷恢复
                 # （deep 侧供 research 子代理 time_range 透传）。
                 gate_payload = resume.get("gate_payload") or {}
-                if is_fast_mode:
+                if is_travel_mode(turn.mode):
+                    # travel 轮恢复显式钉分支（批次 2 雷区⑥——`!= "deep"` 形态曾把
+                    # travel 误吞进下方 deep 的 planner 产物恢复）：批次 2 桩零挂起
+                    # 零恢复注入；intake/trip_approval 两挂起恢复归批次 5 双门实装
+                    pass
+                elif fast_mode:
                     initial_state["rewritten_queries"] = list(gate_payload.get("rewritten_queries") or [])
                     initial_state["query_type"] = str(gate_payload.get("query_type") or "other")
                     initial_state["time_range"] = gate_payload.get("time_range")
@@ -5448,7 +5463,7 @@ class ThreadScheduler:
             # 图首帧——rewrite/plan 节点内不再发 running，避免重复 seq）。M2 批次 1：
             # 首 stage 按 mode——deep=plan（api.md §7.4 深度序列首事件 + §7.4 v1.4 注
             # 「首个 stage 事件即执行开始（fast=rewrite、deep=plan）」），fast 维持 rewrite。
-            first_stage_key = "plan" if str(turn.mode) == "deep" else "rewrite"
+            first_stage_key = first_stage_key_for_mode(turn.mode)
             if resume is not None:
                 # 阶段 2 首 stage（api.md §7.2:845 归属注）：kb_only 无 web Send——
                 # stage(search,running,label=检索知识库) 由恢复入口发布（不重复发
@@ -5456,7 +5471,7 @@ class ThreadScheduler:
                 # 帧形态不变、恢复入口零发射。B22 批次 4：**fast 专属**——deep 阶段 2
                 # research 入口自发 stage(search,running,extra.subagents)（§7.4 深度
                 # 主干），恢复入口不重复发（api.md §7.4:1723 deep 同构注）
-                if is_fast_mode and resume.get("approval_choice") == "kb_only":
+                if fast_mode and resume.get("approval_choice") == "kb_only":
                     first_stage = {
                         "stage_key": "search",
                         "status": "running",
@@ -5758,11 +5773,13 @@ class ThreadScheduler:
             # 拒绝非服务端故障：结构化留痕只记 layer/category（reply 仅记长度），不含
             # query 原文——被拒内容本身可能携带 PII/敏感词，日志面防二次泄漏；
             # error.message = 类别化拒答话术（AI 话术），reply 空时任默认文案兜底；
-            # stage_key 按契约钉死 rewrite|plan（api.md §7.2/§7.4 v1.23、data-model
-            # §1.3）：Layer 1 pre_route 按 mode 取首 stage（deep=plan / 其余=rewrite，
-            # 与 safety_check._reject 的 failed 帧合档键同源）、Layer 2 同名映射。
+            # stage_key 按契约钉死 rewrite|plan|intake（api.md §7.2/§7.4 v1.23、
+            # data-model §1.3；v1.68 travel 臂钉注——travel 轮 pre_route 拒答=intake）：
+            # Layer 1 pre_route 按 mode 取首 stage（first_stage_key_for_mode 单点：
+            # fast=rewrite / deep=plan / travel=intake，与 safety_check._reject 的
+            # failed 帧合档键同源——travel 批次 2 残雷收敛）、Layer 2 同名映射。
             stage_key = {"rewrite": "rewrite", "planner": "plan"}.get(exc.layer) or (
-                "plan" if ctx.mode == "deep" else "rewrite"
+                first_stage_key_for_mode(ctx.mode)
             )
             AgentLog(
                 message=(
@@ -5819,7 +5836,7 @@ class ThreadScheduler:
             # 通道（merge_dedupe/candidates 不存在于 deep 面），该 done 帧泄入 deep
             # 轮=无 running 配对的孤儿帧+fast 语义 detail——mode 门控与 :3654 running
             # 发射同款；deep 侧 search 事件面归 research/supplement 节点自持
-            if is_fast_mode:
+            if fast_mode:
                 search_done: dict[str, Any] = {
                     "stage_key": "search",
                     "status": "done",
@@ -5827,7 +5844,7 @@ class ThreadScheduler:
                 }
                 await self._publish_and_persist(ctx, "stage", search_done)
                 self._absorb_stage(ctx, search_done)
-        elif final_state.get("kb_gate_action") == "pure_kb" and is_fast_mode:
+        elif final_state.get("kb_gate_action") == "pure_kb" and fast_mode:
             # REQ-073/A59 门三段置信带 pure 直答（zone-OQ-08）：门节点已发
             # stage(search,running,label=检索知识库)、零 web/kb Send——流收尾在此配对
             # done（与 kb_only 阶段 2 恢复同形）。fast 专属（deep 无 candidates 注入面）。

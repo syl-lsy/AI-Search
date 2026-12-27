@@ -3,6 +3,13 @@
  * 未镜像——M5 开工前同步）字段/枚举的静态镜像（冻结）
  *
  * 镜像基准：
+ *   - api.md v1.69（意图路由谓词化 + 落地寒暄 grounded 两阶段工单契约先行批——本批日期 2026-12-26；REQ-080/ADR-027；
+ *     形状变更批=仅 StageExtra 四可省键；同批面=frontend-api.md v1.62 前端消费面登记）：StageExtra +has_request?: boolean /
+ *     external_claim?: boolean（谓词判定留痕，仅 stage(rewrite,done) 携带、仅 LLM 输出含字段时携带——旧教形零键；
+ *     实施归 Phase 1）/ +grounded_candidate?: boolean / claim_query?: string（grounded 候选留痕，仲裁开关与 grounded 闸
+ *     各两态均携带、非候选轮零键）；StageExtra.strategy 值域注 +grounded（state 面五值；类型保持宽松 string 零形状变更）；
+ *     零新事件类型 / 零端点 / 零请求响应字段 / ErrorCode 零新增；全部新面「实施归实现批」分期钉注（Phase 1=谓词与留痕键 /
+ *     Phase 2=grounded 形态），零摘牌字样；前端零逻辑变更（留痕键不消费不展示）。
  *   - api.md v1.67（travel T3 批次 1 契约先行批·评审修复第 1 轮〔本批日期 2026-12-25〕：api.md §7.2
  *     补 `extra.fixed` per-key 随批扩型钉注 + §7.4 travel 序列注行补镜像交叉引用——契约语义零变更、
  *     本文件零类型形状变更，仅本登记行 hygiene〔v1.65/v1.64 零类型变更版次留行先例〕；★欠账登记
@@ -233,7 +240,7 @@ export interface StageExtra {
   subagents?: SubAgent[]
   subtopics?: number
   sections?: number
-  /** api.md §7.4 v1.14 direct / v1.22 recall 形态留痕：rewrite 输出 search_strategy=direct|recall 时携带（前端不消费不展示；类型保持宽松 string——B9 先例，枚举扩容零类型形状变更） */
+  /** api.md §7.4 v1.14 direct / v1.22 recall 形态留痕：rewrite 输出 search_strategy=direct|recall 时携带（前端不消费不展示；类型保持宽松 string——B9 先例，枚举扩容零类型形状变更）【v1.69】值域 +grounded（REQ-080 落地寒暄轮，api.md §7.4 grounded 形态；state 面五值、LLM 面四值不动） */
   strategy?: string
   /** api.md §7.2/§2.5 v1.19 P1b 留痕：源名→同源延迟重试次数映射（stage(search,done) extra，形如 {"tavily": 1}；无重试零键，前端零渲染义务） */
   source_retries?: Record<string, number>
@@ -258,6 +265,14 @@ export interface StageExtra {
   /** api.md §7.2/§2.5 v1.63（M7 文件生成，REQ-076 shadow 留痕）：仅 stage(rewrite,done)〔fast〕/stage(plan,done)〔deep〕携带 { needs: boolean; kind: string | null; mode?: 'shadow' | 'enforce' }（v1.64：kind 开放字符串，见下行注；mode 键可省——终审 #12 落痕保真：灰度关闭〔fast_enabled/deep_enabled=false 或 file_gen 节缺失〕=路由不可达时省 mode 键，shadow=true→'shadow'、灰度全开→'enforce'）；前端零渲染义务（GeneratedFileZone 互斥判定的双保险读点） */
   /** v1.64（OQ-74）：kind=用户请求的目标类型提示（开放字符串，≤32，非枚举）；null=needs 但未给出类型。不代表已过白名单——真实校验在服务端收集层。前端勿对 kind 做 switch 穷举 */
   file_gen_intent?: { needs: boolean; kind: string | null; mode?: 'shadow' | 'enforce' }
+  /** api.md §7.2/§2.5 v1.69（REQ-080 Phase 1，ADR-027）：rewrite 两谓词判定留痕——has_request=言语行为判定（有无疑问/请求/指令；true=请求句）/ external_claim=陈述句内嵌外部可核查断言判定；仅 stage(rewrite,done) 携带且仅 LLM 输出含该字段时携带（旧教形无字段=零键，键可省不置 null，沿 v1.12 images 先例）；仲裁开关两态均留痕；前端零渲染义务（观测/评测判读键） */
+  has_request?: boolean
+  external_claim?: boolean
+  /** api.md §7.2/§2.5 v1.69（REQ-080）：grounded 候选留痕——rewrite 判定 !has_request ∧ external_claim 且核查 query 可得时携带 {grounded_candidate:true, claim_query}；仲裁开关与 grounded 闸各两态均携带（闸关轮实际为 direct 形态）；非候选轮零键；前端零渲染义务 */
+  grounded_candidate?: boolean
+  claim_query?: string
+  /** api.md §7.2 v1.69（REQ-080，同日评审钉正）：仲裁修正观测——仅翻键态且仲裁改写策略时携带（LLM 原始 search_strategy 原值）；缺省关态/未改写轮零键；前端零渲染义务（PRD A78 仲裁修正率载体） */
+  llm_strategy?: string
 }
 
 /** §2.5 usage（turns.usage jsonb：与 LiteLLM 用量列风格一致） */

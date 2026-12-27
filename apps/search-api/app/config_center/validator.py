@@ -25,6 +25,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -47,6 +48,15 @@ class AssetValidationError(ValueError):
 SECRET_PREFIX_RE = re.compile(r"^(sk-|tvly-|fc-|as_sk-)")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 SENSITIVE_FIELD_RE = re.compile(r"key|secret|token|password", re.IGNORECASE)
+#: 小写标识符形态（travel intake 字段注册表 key 豁免判据——非 env 名〔env 须大写
+#: 开头〕、不含连字符〔sk-/tvly-/fc-/as_sk- 密钥前缀均含连字符不可匹配〕）
+_LOWERCASE_IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: 嗅探豁免窄域（契约 §3 v1.77 裁决面）：`travel.intake.fields` 条目成员名 `key` 为
+#: 字段注册表契约钉定形态（「逐项 `key` 非空且唯一」——nacos-config.md §3），与 §2
+#: 「节内键名严禁含 key/secret/token/password」的节级键名纪律分属两层；仅豁免该
+#: 路径下**值为小写标识符形态**的 key 成员（密钥前缀值仍被前缀规则兜住、其他字段名
+#: password/secret/token 一律不豁免）。
+_SNIFF_EXEMPT_KEY_PATH_PREFIX = "travel.intake.fields["
 
 
 def sniff_secret_violations(payload: Any) -> list[str]:
@@ -56,6 +66,9 @@ def sniff_secret_violations(payload: Any) -> list[str]:
     1. 任何字符串值以疑似密钥前缀开头（sk-/tvly-/fc-/as_sk-）→ 违规；
     2. 字段名含 key/secret/token/password 且值为字符串 → 值必须为空或 env 变量名
        形态（UPPER_SNAKE）——mcp 条目的指针语义（§2「值只能是指针」）由此统一兜住。
+       **窄域豁免（§3 v1.77 契约裁决面）**：`travel.intake.fields[*].key`（字段注册表
+       条目成员，契约钉定名 `key`）值为小写标识符形态时豁免规则 2——注册表键名为
+       标识符语义非指针语义；密钥前缀规则与豁免外路径行为零变化。
     """
     violations: list[str] = []
 
@@ -69,6 +82,11 @@ def sniff_secret_violations(payload: Any) -> list[str]:
                     and isinstance(value, str)
                     and value
                     and not ENV_NAME_RE.fullmatch(value)
+                    and not (
+                        path.startswith(_SNIFF_EXEMPT_KEY_PATH_PREFIX)
+                        and key == "key"
+                        and _LOWERCASE_IDENTIFIER_RE.fullmatch(value)
+                    )
                 ):
                     violations.append(f"{field_path}：敏感字段名携带非 env 名值")
                 _walk(value, field_path)
@@ -170,12 +188,25 @@ DECISION_SCALAR_KEYS: tuple[str, ...] = (
 #: SystemOne 方言题型枚举（R19 探针实证——litellm box 等方言上游 400 拒收）
 DECISION_QUESTION_TYPES: tuple[str, ...] = ("noul", "choice", "score")
 
-#: 四约定题键（decision_client 按题键取结果；软校验齐备性）
+#: v1.82 utterance_type choice 题 options 四值（REQ-080 谓词承载形态修订）——
+#: 软校验防漂移检查用；与 agent 层 UtteranceType Literal 的 parity 由单测锁死
+#: （validator 本体不反向 import agent 层）。
+DECISION_UTTERANCE_TYPE_OPTIONS: tuple[str, ...] = (
+    "question",
+    "request",
+    "statement",
+    "statement_claim",
+)
+
+#: 约定题键（decision_client 按题键取结果；软校验齐备性）。v1.82（REQ-080
+#: Phase 1 谓词承载形态修订）软校验集 +`utterance_type`（单枚举 choice 题——
+#: 缺失告警不拒收，decision 侧保守缺省 question→派生有请求/无外部断言）。
 DECISION_CONTRACT_QUESTION_KEYS: tuple[str, ...] = (
     "query_type",
     "search_strategy",
     "answerable",
     "safety_shadow",
+    "utterance_type",
 )
 
 #: 标量键边界（与 decision_client 代码侧守卫同口径）
@@ -219,7 +250,9 @@ def decision_questions_violations(value: Any) -> list[str]:
 
 
 def decision_prompts_warnings(prompts_section: Mapping[str, Any]) -> list[str]:
-    """四约定题键齐备与 query_type other 兜底软校验（§1 v1.33——**告警不拒收**）。
+    """约定题键齐备与 query_type other 兜底软校验（§1 v1.33，v1.82 软校验集
+    +`utterance_type`——**告警不拒收**；utterance_type options 缺四值任一→
+    同款防漂移软告警）。
 
     沿 safety_token_warnings 先例：返回告警文案列表（空 = 无告警），调用方
     （PromptsPayload 校验钩子）逐条落 ConfigLog WARNING。键缺失不告警（运行面
@@ -259,6 +292,23 @@ def decision_prompts_warnings(prompts_section: Mapping[str, Any]) -> list[str]:
             warnings.append(
                 f"{DECISION_QUESTIONS_KEY}.search_strategy：options 缺策略枚举值 {absent}"
                 "（v1.20/v1.27 防漂移检查迁移载体——软校验不拒收，缺值策略永不产出）"
+            )
+    # v1.82（REQ-080 谓词承载形态修订）：utterance_type choice options 须含四值
+    # （缺值类目永不产出→谓词派生面漂移）——沿 search_strategy options 防漂移检查同款
+    # 软告警不拒收。
+    utterance_question = questions.get("utterance_type")
+    if isinstance(utterance_question, dict) and utterance_question.get("type") == "choice":
+        options = utterance_question.get("options")
+        options_set = set(options) if isinstance(options, list) else set()
+        absent = [
+            value
+            for value in DECISION_UTTERANCE_TYPE_OPTIONS
+            if value not in options_set
+        ]
+        if absent:
+            warnings.append(
+                f"{DECISION_QUESTIONS_KEY}.utterance_type：options 缺枚举值 {absent}"
+                "（v1.82 谓词承载形态防漂移检查——软校验不拒收，缺值类目永不产出）"
             )
     # other 兜底建议仅 query_type 题（v1.33 原文形态——search_strategy/safety_shadow
     # 选项为契约原值不含 other，一刀切会对契约原文自身误报）
@@ -457,9 +507,9 @@ class PromptsPayload(_Envelope):
 
     @model_validator(mode="after")
     def _warn_decision_prompts(self) -> "PromptsPayload":
-        """§1 v1.33：fast.decision.questions_json 四约定题键齐备与 query_type other
+        """§1 v1.33：fast.decision.questions_json 约定题键齐备与 query_type other
         兜底软校验（decision_prompts_warnings——告警不拒收；键缺失零告警，运行面回落
-        内置默认）。"""
+        内置默认；v1.82 软校验集 +`utterance_type` 含选项四值防漂移软告警）。"""
         from app.core.logger import ConfigLog  # 局部导入：校验层不拖重启动链
 
         for message in decision_prompts_warnings(self.prompts):
@@ -687,8 +737,18 @@ class FastSpec(BaseModel):
     #: （默认值承载裁决值 fast=low〔v1.58 种子翻值〕/ deep=on），非法值拒收。
     #: fast 枚举 v1.58 扩 `low`（三腿低深度思考）；deep 不扩（见 DeepSpec）。
     thinking: Literal["on", "off", "low"] = "low"
+    #: §3 v1.81（REQ-080 Phase 1/ADR-027）：检索策略谓词仲裁开关——严格布尔，
+    #: 缺省 False=仲裁旁路即 shadow 观测态 G3；键缺失合法（pydantic 默认值承载
+    #: → False，旧 spec 无键可过校验）；字符串/数字形态拒收（kill switch 防
+    #: 形态漂移——vision.enabled 同款）。
+    predicate_routing_enabled: bool = False
     recursion_limit: int = Field(gt=0)
     retry: RetrySpec
+
+    @field_validator("predicate_routing_enabled", mode="before")
+    @classmethod
+    def _check_predicate_routing_enabled_strict_bool(cls, value: Any) -> Any:
+        return _strict_bool_or_raise(value)
 
     @field_validator("type_query_map")
     @classmethod
@@ -835,6 +895,125 @@ class RoutingSpec(BaseModel):
         if self.default_mode not in self.modes:
             raise ValueError("routing.default_mode 须存在于 routing.modes 键域")
         return self
+
+
+# ---- §3 travel 节（v1.77/v1.78 增，travel 旅游规划子图——REQ-079/M8/ADR-026）----
+
+class TravelOrchestrateSpec(BaseModel):
+    """§3 v1.77：统筹反思重派上限（redispatch_max——2026-12-25 裁决键，缺省 1）。"""
+
+    model_config = ConfigDict(extra="allow")
+    redispatch_max: int = Field(default=1, ge=0)
+
+
+class TravelApprovalSpec(BaseModel):
+    """§3 v1.77：trip_approval 行程确认门超时策略（复用 B22 两阶段挂起骨架，批次 5
+    实装）。`on_timeout` 枚举 **{cancel} 单值域**（枚举外拒收——MVP 唯一合法值、缺省
+    亦为 cancel；新值须契约增量批扩域；红线=裁决门禁止静默放行）。"""
+
+    model_config = ConfigDict(extra="allow")
+    on_timeout: Literal["cancel"] = "cancel"
+    timeout_s: int = Field(default=600, ge=1)
+
+
+class TravelIntakeFieldSpec(BaseModel):
+    """§3 v1.77：intake 字段注册表条目——key 非空唯一 / tier ∈ {1,2,3} 三档
+    （1=硬必答/2=条件必答/3=偏好必答；required 与相关性判定逻辑一律入代码——OQ-6）。"""
+
+    model_config = ConfigDict(extra="allow")
+    key: str = Field(min_length=1)
+    tier: Literal[1, 2, 3]
+
+
+class TravelIntakeSpec(BaseModel):
+    """§3 v1.77：intake 问询补全——fields ≤20 项 / L0 规则四组件 / L2 单阈值 0.70 /
+    「提问后继续」挂起窗 300s（OQ-14）。rules 内容批次 2 真件批种子定稿（非空——
+    4 regexes + 2 date_rules + 12 城市 + 7 同义词；nacos-config v1.80 钉正全文）。"""
+
+    model_config = ConfigDict(extra="allow")
+    fields: list[TravelIntakeFieldSpec] = Field(default_factory=list, max_length=20)
+    rules: dict[str, list[str]] = Field(default_factory=dict)
+    confidence_floor: float = Field(default=0.70, gt=0.0, le=1.0)
+    ask_continue_timeout_s: int = Field(default=300, ge=1)
+
+    @field_validator("rules")
+    @classmethod
+    def _regexes_check_regex_rule(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        """rules.regexes 逐条 check_regex_rule（B15 同族第五处——评审 P2 清偿①：
+        compile 失败与灾难性回溯（ReDoS）形态发布口静态拒收；条目形态
+        `<field_key>::<pattern>` 取 payload 段校验、键段不参与正则校验；
+        date_rules/city_lexicon/synonyms 非正则组件不校验）。运行面第二道防线=
+        extract_l0 的 to_thread+wait_for 超时包络（travel_intake._L0_EXTRACT_TIMEOUT_S）。"""
+        for entry in value.get("regexes") or []:
+            text = str(entry)
+            pattern = text.split("::", 1)[1] if "::" in text else text
+            check_regex_rule(pattern, label="travel.intake.rules.regexes", max_len=120)
+        return value
+
+    @model_validator(mode="after")
+    def _check_field_keys_unique(self) -> "TravelIntakeSpec":
+        keys = [field.key for field in self.fields]
+        if len(keys) != len(set(keys)):
+            raise ValueError("travel.intake.fields.key 须唯一（重复拒收）")
+        return self
+
+
+class TravelConflictSpec(BaseModel):
+    """§3 v1.77：确定性冲突规则引擎阈值（批次 4 实装；判定逻辑零 LLM 入代码、阈值
+    热更）。两 soft 规则开关**严格布尔**（字符串/数字形态拒收——kill switch 防形态
+    漂移；缺省 false 灰度、不扩硬门）。"""
+
+    model_config = ConfigDict(extra="allow")
+    density_limits: dict[str, int] = Field(default_factory=dict)
+    min_transfer_buffer_min: int = Field(default=15)
+    weather_rule_enabled: StrictBool = False
+    weather_pp_threshold: int = Field(default=60)
+    child_rest_enabled: StrictBool = False
+    child_rest_outdoor_max_min: int = Field(default=120)
+
+
+class TravelWeatherSpec(BaseModel):
+    """§3 v1.77：天气通道（OQ-13，批次 3 工具层实装；降级链钉字=和风→高德→
+    web_search→Tier「未验证」，链序不设热更键）。"""
+
+    model_config = ConfigDict(extra="allow")
+    enabled: bool = False
+    cache_ttl_s: int = Field(default=600, ge=1)
+    forecast_days: int = Field(default=7, ge=1)
+
+
+class TravelExpertSpec(BaseModel):
+    """§3 v1.78：travel 专家 middleware 栈五键（全部提案值、缺省=灰度安全；数值键
+    值域细化随批次 3/4 validator 落地钉定，本批宽类型不过度拒收）。"""
+
+    model_config = ConfigDict(extra="allow")
+    model_retry_max: int = Field(default=2, ge=0)
+    model_fallback_chain: list[str] = Field(default_factory=list)
+    max_model_calls: int = Field(default=25, ge=1)
+    pii_guard_enabled: bool = True
+    pii_guard_strategy: str = "mask"
+
+
+class TravelSpec(BaseModel):
+    """§3 v1.77/v1.78：Agent Spec `travel` 节（REQ-079/M8/ADR-026——travel 旅游规划
+    子图参数族）。**节整节缺失=合法**（回落代码内置缺省 enabled=false 并告警——灰度
+    安全，`hitl`/`vision` 节缺失回落惯例）；`enabled` **严格布尔**（灰度总闸——
+    false 期间 mode=travel 在 API 边界即 400001，api.md §2.1 v1.66）；校验规则同
+    契约 v1.77 段：approval.on_timeout 单值域 / intake.fields ≤20 项三档枚举+key 唯一 /
+    conflict 两 soft 规则严格布尔；节内键名严禁含 key/secret/token/password（§2
+    密钥嗅探自动覆盖）。"""
+
+    model_config = ConfigDict(extra="allow")
+    enabled: StrictBool = False
+    turn_timeout_s: int = Field(default=600, ge=1)
+    retry: RetrySpec | None = None
+    tool_limits: dict[str, int] = Field(default_factory=dict)
+    orchestrate: TravelOrchestrateSpec | None = None
+    approval: TravelApprovalSpec | None = None
+    intake: TravelIntakeSpec | None = None
+    conflict: TravelConflictSpec | None = None
+    weather: TravelWeatherSpec | None = None
+    expert: TravelExpertSpec | None = None
 
 
 class FollowupsSpec(BaseModel):
@@ -2082,7 +2261,8 @@ class SpecPayload(_Envelope):
     组装层按契约回落内置默认并告警（§3 各节注），校验层不拒收缺节（safety 节缺失=
     合法 fail-open 语义，B13；hitl 节缺失=合法回落 enabled=false 灰度安全，§3 v1.50；
     vision 节缺失=合法回落 enabled=False 灰度安全，§3 v1.55 M4 批次 3 F19；
-    file_gen 节缺失=合法回落双灰度键关=功能关闭，§3 v1.72 M7 批次 2）。"""
+    file_gen 节缺失=合法回落双灰度键关=功能关闭，§3 v1.72 M7 批次 2；
+    travel 节缺失=合法回落 enabled=false 灰度安全，§3 v1.77 travel 批次 1）。"""
 
     model_config = ConfigDict(extra="allow")
     fast: FastSpec
@@ -2097,6 +2277,7 @@ class SpecPayload(_Envelope):
     history: HistorySpec | None = None
     memory: MemorySpec | None = None
     file_gen: FileGenSpec | None = None  # §3 v1.72 M7：节缺失=合法（双灰度键关=功能关闭）
+    travel: TravelSpec | None = None  # §3 v1.77 travel 批次 1：节缺失=合法（回落 enabled=false 灰度）
 
 
 # ---- §4 skills ----

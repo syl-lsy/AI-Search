@@ -31,6 +31,7 @@ from langchain_core.exceptions import OutputParserException
 from pydantic import BaseModel, ValidationError
 
 from app.agent.external_content import external_content
+from app.agent.mode import is_fast_mode
 from app.agent.nodes.fast_rewrite import build_light_model
 from app.agent.prompts import resolve_prompt, render_prompt
 from app.core.logger import AgentLog
@@ -156,7 +157,7 @@ def should_generate_followups(
         return False
     if not settings.enabled:
         return False
-    if mode != "fast":
+    if not is_fast_mode(mode):
         return False
     if status != "completed":
         return False

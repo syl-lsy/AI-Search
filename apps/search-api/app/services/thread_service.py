@@ -22,9 +22,11 @@ from typing import cast
 from sqlalchemy import delete, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.mode import is_travel_mode, travel_enabled_from_spec
+from app.config_center import get_asset_center
 from app.core.logger import BusinessLog
 from app.db.models import Artifact, Thread, Turn
-from app.exception import NotFoundException, ThreadBusyException
+from app.exception import BadRequestException, NotFoundException, ThreadBusyException
 from app.schemas.common import PageResponse, SearchMode, TurnStatus
 from app.schemas.thread import (
     ThreadBrief,
@@ -55,6 +57,36 @@ _IN_FLIGHT_STATUSES = (*ACTIVE_STATUSES, QUEUED_STATUS)
 # LIKE 通配转义字符（§2.2 q：用户输入不得放大匹配面）
 _LIKE_ESCAPE = "\\"
 
+_SPEC_DATA_ID = "ai_search.agent.spec.json"
+
+# ---- travel 灰度总闸（api.md §2.1 v1.66——关闸期 mode=travel 一律 400001）----
+
+
+def _resolve_travel_enabled() -> bool:
+    """读资产中心快照判定 `spec.travel.enabled`（快照缺失/读取异常=关闭——fail-closed：
+    spec 不可读时 travel 恒拒，放量必须以 spec 在位为前提）。"""
+    try:
+        snapshot = get_asset_center().snapshot(_SPEC_DATA_ID)
+    except Exception:  # noqa: BLE001 —— 资产中心未启动（单测）属预期形态，按关闭处理
+        return False
+    if snapshot is None:
+        return False
+    return travel_enabled_from_spec(snapshot.payload)
+
+
+def _ensure_travel_gate_open(mode: str) -> None:
+    """travel 轮建轮灰度闸（api.md §2.1 v1.66）：mode=travel 而
+    `spec.travel.enabled=false`（灰度总闸关/子图未注册期）→ 400001；fast/deep
+    零触达（G3 现状逐字节）。拒绝先于任何查询/写库。"""
+    if not is_travel_mode(mode):
+        return
+    if _resolve_travel_enabled():
+        return
+    raise BadRequestException(
+        "mode=travel 暂未开放",
+        detail="travel 灰度总闸未开启（spec.travel.enabled=false 期间拒绝创建 travel 轮）",
+    )
+
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
@@ -70,7 +102,11 @@ def _as_uuid(value: str, *, label: str) -> uuid.UUID:
 
 def _summary_mode(modes: set[str]) -> SummaryMode:
     """线程模式聚合（api.md §2.2：按线程内轮次模式聚合，写入时计算）：全 fast→fast、
-    全 deep→deep、混合→mixed。"""
+    全 deep→deep、混合→mixed。
+
+    travel 批次 2 第一段注：mode=travel 轮入聚合落 mixed（含 travel 单独线程）——
+    travel 单独聚合值 or 沿 mixed 归用户裁决（api.md/dto/api.d.ts 三处契约均未钉
+    travel 聚合值；三值面不动防镜像漂移，裁决后走增量批两侧同批）。"""
     if modes <= {_MODE_FAST}:
         return "fast"
     if modes <= {_MODE_DEEP}:
@@ -146,6 +182,7 @@ class ThreadService(BaseService):
         返回 ThreadCreateResult（thread_id/turn_id/status）——status 为创建瞬时态
         pending；on_conflict 裁决与图运行由 ThreadScheduler/TurnRunner 接手（下游任务）。
         """
+        _ensure_travel_gate_open(payload.mode)
         user_uuid = _as_uuid(user_id, label="用户")
         thread = Thread(
             id=uuid.uuid4(),
@@ -203,6 +240,7 @@ class ThreadService(BaseService):
         的竞态（用户视角应是 404001 线程已删）。本路径在 resolve_conflict_on_submit
         本就要锁同一线程行裁决（同事务重复加锁为 no-op），锁前移不引入新的争用面。
         """
+        _ensure_travel_gate_open(payload.mode)
         thread = await self._get_owned_thread(thread_id, user_id, for_update=True)
         if thread.archived_at is not None:
             thread.archived_at = None

@@ -253,9 +253,19 @@ def test_report_writer_placeholder_set_invariant_vs_baseline() -> None:
 #: （头部清单扩自我盘点·画像 + 答案源声明扩用户记忆盘点块 + 盘点作答分支句——功能
 #: 缺陷修复：盘点轮答案源是 memory_block 盘点块非线程历史，旧行会引导空线程盘点答
 #: 「暂无记录」）；新形态由 test_prompts.py::test_synthesis_recall_section_carries_
-#: inventory_branch 锁（既有五要点锚点就地复核）。未登记的行仍受全量「只增不改」锁。
+#: inventory_branch 锁（既有五要点锚点就地复核）。
+#: REQ-080 Phase 1b（v1.81 谓词化，2026-12-27）显式替代登记：「免检索直答路径」行内
+#: 增陈述句纪律句（N4 契约钉定的行内修改——不为陈述句中的当前事实断言附和/补数/
+#: 具体化 + 递台阶提议核查 + 禁「建议联网搜索」式机械兜底句）；旧行因行内增句不再
+#: 逐字在场，按行内特征标记豁免；新形态由
+#: test_type_rules_predicate_teaching.py::test_synthesis_direct_line_carries_statement_
+#: discipline 锁（既有兜底句/篇幅句锚点就地复核）。未登记的行仍受全量「只增不改」锁。
 _SUPERSEDED_BASELINE_LINE_MARKERS: dict[str, tuple[str, ...]] = {
-    "fast.synthesis": ("全部事实句仍须逐句带 [n]", "不虚构回顾内容"),
+    "fast.synthesis": (
+        "全部事实句仍须逐句带 [n]",
+        "不虚构回顾内容",
+        "篇幅按请求类型组织（寒暄从简、创作按请求展开）",
+    ),
     "deep.report_writer": (),
 }
 

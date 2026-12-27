@@ -22,6 +22,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from app.agent.mode import is_fast_mode
 from app.agent.safety import detect_pii
 from app.agent.state import QueryType, SearchStrategy
 
@@ -215,7 +216,7 @@ def build_sample(
     """
     if not shadow_collect:
         return None
-    if mode != "fast":
+    if not is_fast_mode(mode):
         return None
     if not shadow_extra:
         return None

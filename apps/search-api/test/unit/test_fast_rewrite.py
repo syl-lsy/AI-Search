@@ -432,8 +432,11 @@ async def test_validation_failure_repairs_once_then_mechanism_fallback(
 async def test_validation_failure_repaired_successfully(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """修复回喂成功路径：第二次调用合法 → 正常产出（夹取照走），零兜底痕迹。"""
-    bad = {**_OK_OUTPUT, "queries": []}  # queries 空 → 校验失败
+    """修复回喂成功路径：第二次调用合法 → 正常产出（夹取照走），零兜底痕迹。
+
+    失败触发改用枚举外值（queries 空列表现由旧教形兼容垫片承接，不再触发校验失败
+    ——REQ-080 pivot 修复轮，见本文件「旧教形兼容垫片」段）。"""
+    bad = {**_OK_OUTPUT, "query_type": "opinion"}  # 枚举外值 → 校验失败
     chain = _FakeChain([bad, {**_OK_OUTPUT, "queries": ["修复后的检索 query 一", "修复后的检索 query 二"]}])
     _install(monkeypatch, chain)
 
@@ -442,6 +445,194 @@ async def test_validation_failure_repaired_successfully(
     assert update["rewritten_queries"] == ["修复后的检索 query 一", "修复后的检索 query 二"]
     assert update["degraded"] is False
     assert "errors" not in update
+
+
+# ---- 旧教形兼容垫片（REQ-080 pivot 修复轮）----
+# R4 部署安全探针稳态回归根因：`queries min_length=1` 约束 HEAD 两 schema 皆已有（非新
+# schema 新增）；准确根因=旧教形（新 schema 发布前的 type_rules）缺乏 queries 填充教学，
+# 在新 schema 对照（R4 部署安全探针）中显形——零事实面直答轮（如「谢谢你，帮了大忙！」）
+# 输出 queries=[] → RewriteOutput 校验拒收 → 修复回喂失败 → 机制兜底
+# search_strategy=web（白搜）。修复=解析站点校验前置垫片：queries 键缺失或为空列表
+# → 补原句 1 条（与新教形 statement 填原句 1 条的教法一致，新教形正常输出下 no-op）；
+# 其余校验违例不动（仍走修复回喂→机制兜底）。留痕只落 AgentLog INFO，零 SSE 契约键。
+# 覆盖形态：仅覆盖文本 JSON 形态（结构化输出 disable_streaming 后的钉死形态，R4 实证
+# 44/44）；原生工具调用信封形态不可达（parsed 非空直通），已登记为后续观察项。
+
+
+async def test_legacy_direct_round_empty_queries_backfilled_and_strategy_preserved(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """旧教形直答轮形态（无 utterance_type、queries=[]、search_strategy=direct）→
+    终态 direct + queries 补原句 + 不落 fallback（G3 语义只允许变好：拒收兜底→直答）。"""
+    legacy = {
+        "query_type": "other",
+        "answerable_from_knowledge": False,
+        "search_strategy": "direct",
+        "queries": [],
+    }
+    chain = _FakeChain([legacy])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1  # 零修复回喂
+    assert update["search_strategy"] == "direct"  # 策略判定不受垫片影响
+    assert update["answerable_from_knowledge"] is False
+    assert update["rewritten_queries"] == [_STATE["query"]]  # 补原句 1 条
+    assert update["degraded"] is False
+    assert "errors" not in update
+    # done.extra 零新键零 fallback（垫片留痕不进 SSE 契约键集）
+    assert emitted[-1][2] == {"extra": {"strategy": "direct"}}
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_queries_missing_key_backfilled_with_original_query(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """queries 键缺失（模型省略字段）→ 垫片补原句 1 条，零修复回喂零兜底。"""
+    payload = {k: v for k, v in _OK_OUTPUT.items() if k != "queries"}
+    chain = _FakeChain([payload])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1
+    assert update["rewritten_queries"] == [_STATE["query"]]
+    assert update["degraded"] is False
+    assert "errors" not in update
+    assert emitted[-1][2] == {"extra": {"strategy": "web"}}
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_queries_nonempty_normal_output_unchanged_no_backfill(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """新教形正常输出（queries 非空）→ 垫片 no-op（逐字节不变、零垫片留痕）。"""
+    chain = _FakeChain([_OK_OUTPUT])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 1
+    assert update["rewritten_queries"] == _OK_OUTPUT["queries"]
+    assert emitted[-1][2] == {"extra": {"strategy": "web"}}
+    assert all(
+        "queries_backfilled" not in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_queries_shim_does_not_mask_other_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """垫片只补 queries——其余校验违例（如缺必填 answerable_from_knowledge）照旧
+    修复回喂 → 机制兜底（校验口径零放宽）。"""
+    partial = {
+        k: v for k, v in _OK_OUTPUT.items() if k != "answerable_from_knowledge"
+    }
+    bad = {**partial, "queries": []}
+    chain = _FakeChain([bad, bad])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 2  # 修复回喂 1 次后仍败
+    assert update["rewritten_queries"] == [_STATE["query"]] * 3
+    assert emitted[-1][2] == {"extra": {"strategy": "web", "fallback": "mechanism"}}
+
+
+def test_envelope_legacy_empty_queries_backfilled_through_unwrap_and_extract(
+    log_records: list[dict],
+) -> None:
+    """信封路径（生产必经）：`_text_json_envelope` 包裹的旧教形文本 JSON →
+    `_unwrap_structured` 解包 → `_extract` 垫片回填全链（既有垫片用例全喂裸 dict，
+    绕过了生产必经的信封解包）。"""
+    legacy = {
+        "query_type": "other",
+        "answerable_from_knowledge": False,
+        "search_strategy": "direct",
+        "queries": [],
+    }
+    envelope = _text_json_envelope(json.dumps(legacy, ensure_ascii=False))
+
+    parsed = fast_rewrite._extract(envelope, query=_STATE["query"])
+
+    assert isinstance(parsed, fast_rewrite.RewriteOutput)
+    assert parsed.queries == [_STATE["query"]]
+    assert parsed.search_strategy == "direct"
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+async def test_repair_feedback_legacy_empty_queries_backfilled(
+    monkeypatch: pytest.MonkeyPatch, log_records: list[dict]
+) -> None:
+    """修复回喂路径（全职责接线点 `_light_full_phase`）：首次输出枚举外值校验失败 →
+    回喂第二次输出旧教形 queries=[] → 垫片承接补原句，轮终态 direct/无 fallback。"""
+    bad = {**_OK_OUTPUT, "query_type": "opinion"}  # 枚举外值 → 校验失败
+    legacy = {
+        "query_type": "other",
+        "answerable_from_knowledge": False,
+        "search_strategy": "direct",
+        "queries": [],
+    }
+    chain = _FakeChain([bad, legacy])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE}, _config())
+
+    assert len(chain.prompts) == 2  # 首调失败 + 修复回喂 1 次
+    assert update["search_strategy"] == "direct"  # 策略判定不受垫片影响
+    assert update["rewritten_queries"] == [_STATE["query"]]  # 回喂输出补原句 1 条
+    assert update["degraded"] is False
+    assert "errors" not in update
+    assert emitted[-1][2] == {"extra": {"strategy": "direct"}}
+    assert any(
+        "queries_backfilled=true" in str(record.get("message"))
+        for record in log_records
+    )
+
+
+@pytest.mark.parametrize(
+    ("state_query", "queries_value", "expected_queries"),
+    [
+        pytest.param("   ", [], ["   "] * 3, id="blank-state-query"),
+        pytest.param(_STATE["query"], None, [_STATE["query"]] * 3, id="queries-none"),
+        pytest.param(_STATE["query"], [""], [_STATE["query"]] * 3, id="queries-blank-item"),
+    ],
+)
+async def test_queries_shim_boundaries_fall_through_to_mechanism_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    log_records: list[dict],
+    state_query: str,
+    queries_value: Any,
+    expected_queries: list[str],
+) -> None:
+    """三边界不被垫片遮蔽：state.query 空白（垫片跳过）、queries=None（不触发垫片）、
+    queries=[""]（不触发垫片，全空白由既有判据拒收）——三者均沿既有修复回喂 1 次
+    → 机制兜底，零垫片留痕。"""
+    payload = {**_OK_OUTPUT, "queries": queries_value}
+    chain = _FakeChain([payload, payload])
+    _, emitted = _install(monkeypatch, chain)
+
+    update = await rewrite({**_STATE, "query": state_query}, _config())
+
+    assert len(chain.prompts) == 2  # 既有修复回喂 1 次后仍败
+    assert update["rewritten_queries"] == expected_queries
+    assert update["errors"] == [{"stage": "rewrite", "reason": "structured_output_invalid"}]
+    assert emitted[-1][2] == {"extra": {"strategy": "web", "fallback": "mechanism"}}
+    assert all(
+        "queries_backfilled" not in str(record.get("message"))
+        for record in log_records
+    )
 
 
 # ---- 文本 JSON 形态承接（fast-P50 基线回归修复，2026-12-06）----
@@ -579,7 +770,9 @@ def test_slim_text_json_recovered_through_same_schema() -> None:
         ensure_ascii=False,
     )
 
-    slim = fast_rewrite._extract_slim(_text_json_envelope(slim_text))
+    slim = fast_rewrite._extract_slim(
+        _text_json_envelope(slim_text), query=_STATE["query"]
+    )
 
     assert isinstance(slim, fast_rewrite.RewriteSlimOutput)
     assert slim.queries == ["k8s HPA 伸缩机制"]
@@ -590,7 +783,7 @@ def test_tool_call_result_still_preferred_over_text() -> None:
     parsed = fast_rewrite.RewriteOutput.model_validate({**_OK_OUTPUT})
     envelope = {"raw": AIMessage(content='{"queries": ["should-be-ignored"]}'), "parsed": parsed}
 
-    assert fast_rewrite._extract(envelope) is parsed
+    assert fast_rewrite._extract(envelope, query=_STATE["query"]) is parsed
 
 
 # ---- LLM 传输失败：spec RetryPolicy 重试 → 耗尽降级原始 query 单发 ----

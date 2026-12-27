@@ -250,6 +250,35 @@ class TestExplicitWriteAndDone:
         assert "memory_saved" not in done
         assert any(d["code"] == "pii_rejected" for d in done.get("diagnostics", []))
 
+    async def test_pii_rejected_diagnostic_stage_travel_intake(self) -> None:
+        """travel 轮 PII 拒写诊断 stage=intake（travel 批次 2 残雷收敛）：显式写入
+        消费面非 mode 门控（TurnRunner 逐 update 消费 directive），travel 轮 PII
+        命中时 errors[] 诊断条目 {stage, reason} 的 stage 应落 travel 图前首 stage
+        「intake」（first_stage_key_for_mode 同源）而非误标 rewrite；done.diagnostics
+        聚合条目 {code:"pii_rejected", stage:"intake"}。关闸期 travel 轮不存在=纯
+        休眠面，fast=rewrite / deep=plan 既有行为零变化（G3——上方存量测零改动）。"""
+        bus = _bus()
+        turn = _TurnRow(status="running", mode="travel")
+        service = _FakeMemoryService(
+            outcomes=[ExplicitSaveOutcome(status="pii_rejected", reason="pii:mobile")]
+        )
+        graph = _FakeGraph([
+            _updates({"intake": {"memory_directive": dict(_DIRECTIVE)}}),
+            _updates({"answer_md": "答案"}),
+        ])
+        scheduler, _ = _scheduler(bus, turn, graph, memory_service=service)
+
+        await scheduler._execute_turn(turn)
+        published = await _drain_all(scheduler._bus, str(turn.id))
+        done = next(e.data for e in published if e.event_type == "done")
+
+        assert done["memory_pii_rejected"] is True
+        matching = [
+            d for d in done.get("diagnostics", [])
+            if d["code"] == "pii_rejected"
+        ]
+        assert matching and all(d.get("stage") == "intake" for d in matching)
+
     async def test_incognito_directive_dropped_no_done_keys(self) -> None:
         """§0a 第 2 行：无痕轮指令丢弃——save_explicit 收到 incognito=True（service 层
         第 0 道门丢弃）；done 恒不含 memory_saved/memory_pii_rejected。"""
