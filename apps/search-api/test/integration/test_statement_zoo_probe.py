@@ -71,6 +71,10 @@
 - **改前基线/教形未落期**：`STATEMENT_ZOO_REPORT_ONLY=1` 只出回执与汇总、不做硬门断言
   （当前 4B 教形未热更/谓词键可能缺失——键缺失时谓词留痕键记 null，仍可采集
   strategy + 零白搜基线）。
+- **留出集参数化**：`STATEMENT_ZOO_DATASET=<path>` 覆盖数据集文件（缺省=statement_zoo_v1.json
+  现行为不变）；新集 meta.receipt_prefix 可覆盖回执文件名前缀（如 gen200_ 前缀）；既有门/
+  采集/汇总口径原样适用（泛化验证）。observed.utterance_type 为四值原始观测（报告用，不参与
+  任何硬门）。
 """
 
 from __future__ import annotations
@@ -100,11 +104,15 @@ OUT_DIR_ENV = "STATEMENT_ZOO_OUT_DIR"
 REPORT_ONLY_ENV = "STATEMENT_ZOO_REPORT_ONLY"
 #: R4 旧教形覆盖：路径 → resolve_prompt("common.type_rules") 返回该文件内容（旧教形 × 新代码）
 TYPE_RULES_FILE_ENV = "STATEMENT_ZOO_TYPE_RULES_FILE"
+#: 留出集/新集参数化：路径 → 数据集文件（缺省=statement_zoo_v1.json，现行为不变；
+#: 传 v2 路径即消费新集，既有门/采集逻辑原样适用）
+DATASET_ENV = "STATEMENT_ZOO_DATASET"
 
 SERVICE_ROOT = Path(__file__).resolve().parents[2]  # apps/search-api
 REPO_ROOT = SERVICE_ROOT.parents[1]  # 仓库根
 DATASET_PATH = SERVICE_ROOT / "resources" / "statement_zoo_v1.json"
 DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "research"
+DEFAULT_RECEIPT_PREFIX = "statement-zoo-probe-arbitration"
 
 ARBITRATION_MODES: tuple[str, ...] = ("off", "on")
 GROUNDED_GATES: tuple[str, ...] = ("closed", "open")
@@ -128,8 +136,40 @@ PREDICATE_KEYS: tuple[str, ...] = (
 )
 
 
+def _resolve_dataset_path() -> Path:
+    """数据集路径解析：`STATEMENT_ZOO_DATASET` 覆盖，缺省=v1 路径（现行为不变）。
+
+    相对路径先按当前工作目录解析、再回退仓库根（探针命令约定从仓库根跑）。
+    """
+    raw = os.environ.get(DATASET_ENV)
+    if not raw:
+        return DATASET_PATH
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    cwd_candidate = Path.cwd() / candidate
+    if cwd_candidate.exists():
+        return cwd_candidate
+    repo_candidate = REPO_ROOT / candidate
+    if repo_candidate.exists():
+        return repo_candidate
+    return cwd_candidate
+
+
 def _load_dataset() -> dict[str, Any]:
-    return json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    path = _resolve_dataset_path()
+    assert path.exists(), f"数据集文件缺失：{path}（{DATASET_ENV}）"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _receipt_prefix(dataset: Mapping[str, Any]) -> str:
+    """回执文件名前缀：数据集 meta.receipt_prefix 可覆盖，缺省=旧前缀（行为不变）。"""
+    meta = dataset.get("meta")
+    if isinstance(meta, Mapping):
+        value = meta.get("receipt_prefix")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return DEFAULT_RECEIPT_PREFIX
 
 
 def _light_alias_ready() -> str | None:
@@ -276,8 +316,15 @@ async def _run_one(
     spec: Mapping[str, Any],
     config: Mapping[str, Any],
     events: list[tuple[str, str, dict[str, Any]]],
+    *,
+    capture_utterance_type: bool = False,
 ) -> dict[str, Any]:
-    """单条样本走 rewrite 真链，采集策略 + 谓词留痕键（键缺失=旧教形形态，兼容运行）。"""
+    """单条样本走 rewrite 真链，采集策略 + 谓词留痕键（键缺失=旧教形形态，兼容运行）。
+
+    `capture_utterance_type=True`（仅当新集样本带 utterance_type 字段时启用）追加四值
+    原始观测列（报告用，不参与任何硬门）；缺省 False 时 v1 回执 schema 逐字段不变。
+    """
+    from app.agent.nodes import fast_rewrite as rewrite_module
     from app.agent.nodes.fast_rewrite import rewrite
 
     events.clear()
@@ -285,6 +332,17 @@ async def _run_one(
     update: dict[str, Any] = {}
     status = "parsed"
     fallback_reasons: list[str] = []
+    # 四值观测（utterance_type 原始值，供「谓词判定质量」报告；不影响既有门/采集口径）：
+    # 包装 derive_predicates 记录 rewrite 实际派生的原始枚举值，调用后原样返回。
+    captured_utterance_types: list[Any] = []
+    original_derive_predicates = rewrite_module.derive_predicates
+
+    def _capture_derive_predicates(value: Any) -> tuple[bool, bool]:
+        captured_utterance_types.append(value)
+        return original_derive_predicates(value)
+
+    if capture_utterance_type:
+        rewrite_module.derive_predicates = _capture_derive_predicates
     try:
         update = await rewrite(state, config)  # type: ignore[arg-type]
         fallback_reasons = [
@@ -296,6 +354,9 @@ async def _run_one(
             status = "fallback"
     except Exception as exc:  # noqa: BLE001 —— 探针记录失败不炸矩阵
         status = f"error:{type(exc).__name__}"
+    finally:
+        if capture_utterance_type:
+            rewrite_module.derive_predicates = original_derive_predicates
 
     extra: dict[str, Any] = {}
     for stage_key, stage_status, kwargs in events:
@@ -313,7 +374,7 @@ async def _run_one(
         raw_category = directive_raw.get("category")
         if raw_category is not None:
             directive_category = str(raw_category)
-    return {
+    observed: dict[str, Any] = {
         "search_strategy": strategy,
         "rewritten_queries": list(update.get("rewritten_queries") or []),
         "has_request": has_request,
@@ -331,6 +392,14 @@ async def _run_one(
         "memory_directive_category": directive_category,
         "utterance_bucket": _utterance_bucket(has_request, external_claim),
     }
+    if capture_utterance_type:
+        # 四值原始观测（None=解析失败/未派生；仅报告用，不参与任何硬门）
+        observed["utterance_type"] = (
+            str(captured_utterance_types[-1])
+            if captured_utterance_types and captured_utterance_types[-1] is not None
+            else None
+        )
+    return observed
 
 
 def _evaluate(
@@ -493,6 +562,7 @@ def _build_summary(
     arbitration_mode: str,
     grounded_gate: str,
     prompt_source: str,
+    dataset_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """A74 分层硬门 + 软指标汇总（回执 meta 与断言共用同一份口径）。
 
@@ -702,7 +772,7 @@ def _build_summary(
         "arbitration_mode": arbitration_mode,
         "grounded_gate": grounded_gate,
         "prompt_text_source": prompt_source,
-        "dataset_path": str(DATASET_PATH),
+        "dataset_path": str(dataset_path if dataset_path is not None else DATASET_PATH),
         "samples": total,
         "parse_failures": parse_failures,
         "legal_rate": legal_rate,
@@ -976,13 +1046,14 @@ def build_correction_list(
 def _write_receipt(
     records: list[dict[str, Any]],
     summary: dict[str, Any],
+    receipt_prefix: str = DEFAULT_RECEIPT_PREFIX,
 ) -> Path:
     """写机器可读回执 jsonl：首行 meta，其后每行一条样本（判定 vs 金标）。"""
     out_dir = Path(os.environ.get(OUT_DIR_ENV) or DEFAULT_OUT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d")
     path = out_dir / (
-        f"statement-zoo-probe-arbitration_{summary['arbitration_mode']}"
+        f"{receipt_prefix}_{summary['arbitration_mode']}"
         f"-grounded_{summary['grounded_gate']}-{stamp}.jsonl"
     )
     meta_record = {
@@ -1180,6 +1251,8 @@ async def test_statement_zoo_probe_real_model(
     type_rules_override = _apply_type_rules_override(monkeypatch, rewrite_module)
 
     dataset = _load_dataset()
+    dataset_path = _resolve_dataset_path()
+    receipt_prefix = _receipt_prefix(dataset)
     samples: list[dict[str, Any]] = dataset["samples"]
     spec = _build_spec(arbitration_mode, grounded_gate)
     config = {
@@ -1192,10 +1265,27 @@ async def test_statement_zoo_probe_real_model(
     prompt_source = _prompt_text_source(type_rules_override)
 
     records: list[dict[str, Any]] = []
+    capture_utterance_type = any("utterance_type" in item for item in samples)
     for sample in samples:
         expected = _expected_strategy(sample, grounded_gate)
-        observed = await _run_one(sample, spec, config, events)
+        observed = await _run_one(
+            sample,
+            spec,
+            config,
+            events,
+            capture_utterance_type=capture_utterance_type,
+        )
         expected, fails, soft = _evaluate(sample, observed, arbitration_mode, grounded_gate)
+        gold: dict[str, Any] = {
+            "has_request": sample["has_request"],
+            "external_claim": sample["external_claim"],
+            "expected_strategy": expected,
+            "expected_strategy_gates_closed": sample["expected_strategy_gates_closed"],
+            "expected_strategy_gates_open": sample["expected_strategy_gates_open"],
+            "reason": sample["reason"],
+        }
+        if "utterance_type" in sample:
+            gold["utterance_type"] = sample["utterance_type"]
         records.append(
             {
                 "id": sample["id"],
@@ -1205,14 +1295,7 @@ async def test_statement_zoo_probe_real_model(
                 "history_nonempty": sample["history_nonempty"],
                 "arbitration": arbitration_mode,
                 "grounded_gate": grounded_gate,
-                "gold": {
-                    "has_request": sample["has_request"],
-                    "external_claim": sample["external_claim"],
-                    "expected_strategy": expected,
-                    "expected_strategy_gates_closed": sample["expected_strategy_gates_closed"],
-                    "expected_strategy_gates_open": sample["expected_strategy_gates_open"],
-                    "reason": sample["reason"],
-                },
+                "gold": gold,
                 "observed": observed,
                 "verdict": "PASS" if not fails else "FAIL",
                 "fail_reasons": fails,
@@ -1220,8 +1303,14 @@ async def test_statement_zoo_probe_real_model(
             }
         )
 
-    summary = _build_summary(records, arbitration_mode, grounded_gate, prompt_source)
-    receipt_path = _write_receipt(records, summary)
+    summary = _build_summary(
+        records,
+        arbitration_mode,
+        grounded_gate,
+        prompt_source,
+        dataset_path=dataset_path,
+    )
+    receipt_path = _write_receipt(records, summary, receipt_prefix=receipt_prefix)
     report_lines = _format_report(
         records, summary, prompt_source=prompt_source, receipt_path=receipt_path
     )
