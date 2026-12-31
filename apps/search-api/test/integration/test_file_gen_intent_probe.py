@@ -26,10 +26,22 @@ fast_rewrite.py:29-37 docstring）。断言结构不断言文案（DEV §4）；
 ——落痕断言消费捕获到的 done 帧业务面。网关/light 别名不可达时 skip（记录到
 skipped，不算失败——硬门真执行留批次 5 综合测试窗）。
 
+**教形来源与注入口（2026-12-31 file_gen 意图教形调优工单）**：file_gen 判据段
+（「文件生成判定标准」）**内嵌于 light 全职责模板**（`rewrite_full.txt`——无键内置
+资产，不经 Nacos；slim 路径同文判据在 Nacos `fast.rewrite` 键）。本探针进程内
+AssetCenter 未启动 → `resolve_prompt("common.type_rules")` 回落内置默认 → 探针消费
+的教形=仓内种子（与运行态 Nacos 逐字节一致，2026-12-31 只读拉取实证）——探针红
+=生产红。候选教形验证沿 `STRATEGY_PROBE_TYPE_RULES_FILE` 注入口先例：
+`FILEGEN_PROBE_REWRITE_FULL_FILE=<path>` → monkeypatch
+`_load_full_rewrite_template` 仅替 light 全职责模板（候选全文见
+`docs/research/filegen-intent-tuning-20261231/`）；报告首行标注实际消费来源。
+未设该环境变量时=现状基线（内置 HEAD 模板）。
+
 输出：逐题判定表 + 误触发率统计（`-rP` 可见，`make test-integration` 口径）。
 """
 
 import json
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,6 +57,10 @@ pytestmark = pytest.mark.requires_llm
 FIXTURE_PATH = (
     Path(__file__).resolve().parents[1] / "fixtures" / "file_gen_questions_20261224.json"
 )
+
+#: 候选教形注入口（沿 STRATEGY_PROBE_TYPE_RULES_FILE 先例）：路径 → monkeypatch
+#: `_load_full_rewrite_template` 仅替 light 全职责模板（file_gen 判据段内嵌面）
+FULL_TEMPLATE_FILE_ENV = "FILEGEN_PROBE_REWRITE_FULL_FILE"
 
 #: 结构化输出合法率阈值（R7 口径先例——低于该值判定样本量不足，硬门不可信）
 LEGAL_RATE_FLOOR = 0.90
@@ -117,6 +133,27 @@ def _light_alias_ready() -> str | None:
     if "qwen3.5-4b-ollama" not in ids:
         return "light 别名未装载（qwen3.5-4b-ollama 不在网关模型清单）"
     return None
+
+
+def _apply_full_template_override(
+    monkeypatch: pytest.MonkeyPatch, rewrite_module: Any
+) -> str | None:
+    """候选教形注入口：monkeypatch `_load_full_rewrite_template` 仅替 light 全职责
+    模板（file_gen 判据段内嵌于该模板——候选验证面；与 `_apply_type_rules_override`
+    的 strategy-probe 先例同位同形）。返回注入路径（未设环境变量=None=现状基线）。"""
+    path = os.environ.get(FULL_TEMPLATE_FILE_ENV)
+    if not path:
+        return None
+    text = Path(path).read_text(encoding="utf-8")
+    monkeypatch.setattr(rewrite_module, "_load_full_rewrite_template", lambda: text)
+    return path
+
+
+def _template_text_source(override_path: str | None) -> str:
+    """标注本探针**实际消费**的 light 全职责模板来源（文件覆盖 / 内置 HEAD 资产）。"""
+    if override_path:
+        return f"候选教形文件覆盖（{FULL_TEMPLATE_FILE_ENV}={override_path}）"
+    return "内置 HEAD 模板（agent/prompts/fast/rewrite_full.txt；现状基线）"
 
 
 class _StageCapture:
@@ -193,6 +230,7 @@ async def test_file_gen_intent_zero_false_positive_gate(monkeypatch: pytest.Monk
     from app.config_center.defaults import SPEC_CONFIG
 
     monkeypatch.setattr(rewrite_module, "emit_stage", lambda *a, **kw: None)  # 兜底还原位
+    template_override = _apply_full_template_override(monkeypatch, rewrite_module)
 
     negatives, positives = _load_matrix()
     rows: list[tuple[dict[str, Any], bool, str, dict[str, Any] | None]] = []
@@ -220,6 +258,7 @@ async def test_file_gen_intent_zero_false_positive_gate(monkeypatch: pytest.Monk
     negative_total = len(negatives)
     report = [
         "",
+        f"[filegen-probe] 教形来源={_template_text_source(template_override)}",  # 首行：实际消费模板来源
         "[filegen-probe] 对照集 36 反例 + 10 正例（A62② 零误触发硬门 / A62① 正例触发）",
         f"[filegen-probe] 合法率={legal_rate:.1%}（{len(parsed)}/{len(rows)}，阈值 ≥90%）",
         f"[filegen-probe] 误触发率={len(false_positives)}/{negative_total}"

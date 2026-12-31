@@ -199,6 +199,34 @@ class McpCredentialSettings(BaseSettingsWithEnv):
     searxng_url: OptionalHttpUrlStr = ""  # 自部署环回（.env 定形 127.0.0.1:18080）；wrapper 经进程环境读取
     searxng_mcp_command: str = ""  # wrapper 入口（.env 定形值 uv，同 BOCHA_MCP_COMMAND 模式）
     searxng_mcp_args: str = ""  # wrapper 启动参数（registry stdio 分支按空白切分）
+    # 和风天气通道（travel 批次 3，OQ-13——nacos-config §2 qweather 条目指针）：
+    # 2024+ 新账号=专属主机 *.re.qweatherapi.com 形态，**必填无 devapi 回落**（探针
+    # 实证 docs/research/travel-probe-amap-qweather-20261226.md）；空默认=未配置态
+    # （双指针在场=就绪门 qweather_ready，qweather.py 消费）。
+    qweather_api_url: OptionalHttpUrlStr = ""
+    qweather_api_key: SecretStr = SecretStr("")
+    # 高德 MCP 通道（travel 批次 3——nacos-config §2 amap 条目指针；REQ-079/ADR-026）：
+    # AMAP_MCP_URL=端点指针（探针定案 streamable_http 形态 mcp.amap.com/mcp）；
+    # AMAP_WEB_KEY=高德 Web 服务 key（与前端 JS API key 两类不同——立项 §3.7），
+    # SecretStr=值绝不进日志/异常/配置字面量。key 经 URL query 串 ?key= 注入
+    # （mcp.amap.com 形态、非 Authorization header）——脱敏盲区由
+    # log_record.redact_secret_query + tools/travel/amap.py _sanitize_error_text
+    # 收口（先掩码后截断）；credential_ready 就绪门=URL+key 双指针在场（registry）。
+    amap_mcp_url: OptionalHttpUrlStr = ""
+    amap_web_key: SecretStr = SecretStr("")
+    # fliggy 飞猪AI 通道（travel 批次 3——nacos-config §2 fliggy 条目指针）：
+    # fliggy_mcp_command/args=wrapper 启动指针（registry stdio spawn 消费；本组声明使
+    # .env 值进 settings 单例、经 registry._resolve_pointer 统一收口——searxng 三件套
+    # 同款机制；空默认=未配置态=就绪门）。flyai_cli_command/args=flyai-cli 启动指针
+    # （wrapper 子进程经进程环境读取——registry 子进程 env 白名单注入面须显式声明该键
+    # 才可达，SEARXNG_URL 同族；缺省 npx -y @fly-ai/flyai-cli 形态，值不硬编码进代码）。
+    # flyai_api_key=可选增强（零配置可用——探针 verdict=PASS 零配置；SecretStr=值绝不
+    # 进日志/异常/配置字面量，wrapper 侧异常出口另有密钥值抹除兜底）。
+    fliggy_mcp_command: str = ""
+    fliggy_mcp_args: str = ""
+    flyai_cli_command: str = ""
+    flyai_cli_args: str = ""
+    flyai_api_key: SecretStr = SecretStr("")
 
 
 # Langfuse 配置（LANGFUSE_）：本服务读六个——观测出口与 webhook 验签密钥（M4）；

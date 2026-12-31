@@ -219,6 +219,48 @@ class TestMcpSearxngChain:
         assert validate_asset(MCP_DATA_ID, payload) == payload
 
 
+class TestMcpTravelFliggy:
+    """§2 v1.77 travel 四通道——fliggy（飞猪AI）条目键面锁定（travel 批次 3 工具层）。
+
+    契约溯源（nacos-config.md §2 fliggy 条目注记 + McpRole 枚举发布次序钉字）：
+    flyai-cli（npm，stdout 单行 JSON）→ 自研薄 stdio MCP wrapper（沿 searxng_mcp.py
+    先例）；enabled=false 灰度=关闸期现状逐字节 G3；无 auth 字段=FLYAI_API_KEY 仅
+    增强、零配置可用；wrapper 实装=apps/search-api/app/agent/tools/travel/fliggy.py
+    （护栏单测 test_travel_fliggy_mcp.py——畸形输出同失败处置入降级链 R-T1）。
+    """
+
+    def test_fliggy_entry_matches_contract(self):
+        """fliggy 条目逐字对齐契约 §2 JSON：stdio 双指针 + timeout 30 + 无 auth
+        （FLYAI_API_KEY 仅增强结果零配置可用——不进 mcp.json 键面）。"""
+        entry = BUILTIN_DEFAULTS[MCP_DATA_ID]["servers"].get("fliggy")
+        assert entry is not None, "fliggy 条目缺失（批次 3 mcp.json 三源同步欠账）"
+        assert entry["enabled"] is False
+        assert entry["role"] == "travel_booking"
+        assert entry["transport"] == "stdio"
+        assert entry["command_env"] == "FLIGGY_MCP_COMMAND"
+        assert entry["args_env"] == "FLIGGY_MCP_ARGS"
+        assert entry["timeout_s"] == 30
+        assert entry["circuit"] == {"failure_threshold": 3, "cooldown_s": 60}
+        assert "auth" not in entry, "FLYAI_API_KEY 仅增强零配置可用——fliggy 条目不得带 auth 字段"
+
+    def test_travel_booking_role_accepted(self):
+        """validator McpRole 已扩 travel_booking——fliggy mcp.json 可发布的前提
+        （§2 发布次序钉字：先同步 validator 再发 mcp.json）。"""
+        payload = _mutated(
+            MCP_DATA_ID,
+            lambda p: p["servers"]["tavily"].update({"role": "travel_booking"}),
+        )
+        assert validate_asset(MCP_DATA_ID, payload) == payload
+
+    def test_fliggy_wrapper_command_env_pointer_shape(self):
+        """stdio 指针形态：command_env/args_env 为 .env 变量名形态（wrapper 启动指针
+        非密钥——flyai-cli 真实命令在 .env 的 FLYAI_CLI_COMMAND/FLYAI_CLI_ARGS，
+        wrapper 子进程经进程环境读取，不进本文件）。"""
+        entry = BUILTIN_DEFAULTS[MCP_DATA_ID]["servers"]["fliggy"]
+        assert entry["command_env"].isupper() and "_" in entry["command_env"]
+        assert entry["args_env"].isupper() and "_" in entry["args_env"]
+
+
 class TestPromptsRules:
     def test_prompt_value_must_be_string(self):
         payload = _mutated(
@@ -2779,3 +2821,78 @@ class TestHitlZonesSpecRules:
         )
         with pytest.raises(AssetValidationError):
             validate_asset(SPEC_DATA_ID, payload)
+
+
+class TestMcpTravelChannels:
+    """§2 v1.77 travel 四通道条目（本批=批次 3 工具层三源同步落地——qweather 轨；
+    fliggy/amap 种子条目归各自轨道，本组只钉 qweather 与枚举承载面）。
+
+    契约钉字（nacos-config.md §2 v1.77 travel 四通道条目注记）：
+    - `transport` 枚举 +`rest`（plain REST API 非 MCP 协议，经 registry 工具适配器
+      装载形态）；rest → url_env 必填（指针形态校验同 http/sse）；
+    - `McpRole` 枚举 +travel_booking/travel_geo/travel_weather（**先同步 validator 再发
+      mcp.json，顺序颠倒则客户端校验拒收整份配置**——v1.18 searxng 先例钉字）；
+    - qweather 条目逐字对齐契约 §2 JSON：enabled=false 灰度（现状逐字节 G3——
+      翻键=批次 3 工具层实装后用户动作）+ timeout_s=10 + auth 指针 QWEATHER_API_KEY。
+    """
+
+    def test_defaults_qweather_entry_matches_contract(self):
+        entry = BUILTIN_DEFAULTS[MCP_DATA_ID]["servers"].get("qweather")
+        assert entry is not None, "qweather 条目缺失（§2 v1.77 契约已在、种子待三源落地）"
+        assert entry["enabled"] is False
+        assert entry["role"] == "travel_weather"
+        assert entry["transport"] == "rest"
+        assert entry["url_env"] == "QWEATHER_API_URL"
+        assert entry["auth"] == "QWEATHER_API_KEY"
+        assert entry["timeout_s"] == 10
+        assert entry["circuit"] == {"failure_threshold": 3, "cooldown_s": 60}
+
+    def test_defaults_full_mcp_list_passes_validator_with_qweather(self):
+        """内置默认 mcp 清单（含 qweather rest 条目）全量过校验——发布前置条件。"""
+        payload = BUILTIN_DEFAULTS[MCP_DATA_ID]
+        assert validate_asset(MCP_DATA_ID, payload) == payload
+
+    def test_rest_transport_accepted(self):
+        payload = _mutated(
+            MCP_DATA_ID,
+            lambda p: p["servers"].update(
+                {
+                    "qweather": {
+                        "enabled": False,
+                        "role": "travel_weather",
+                        "transport": "rest",
+                        "url_env": "QWEATHER_API_URL",
+                        "auth": "QWEATHER_API_KEY",
+                        "timeout_s": 10,
+                        "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+                    }
+                }
+            ),
+        )
+        assert validate_asset(MCP_DATA_ID, payload) == payload
+
+    def test_rest_transport_requires_url_env(self):
+        payload = _mutated(
+            MCP_DATA_ID,
+            lambda p: p["servers"]["qweather"].update({"url_env": ""}),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(MCP_DATA_ID, payload)
+
+    def test_travel_roles_accepted(self):
+        for role in ("travel_booking", "travel_geo", "travel_weather"):
+            payload = _mutated(
+                MCP_DATA_ID,
+                lambda p, r=role: p["servers"]["qweather"].update({"role": r}),
+            )
+            assert validate_asset(MCP_DATA_ID, payload) == payload, f"role={role} 应被接受"
+
+    def test_rest_transport_still_rejects_non_env_pointer(self):
+        payload = _mutated(
+            MCP_DATA_ID,
+            lambda p: p["servers"]["qweather"].update(
+                {"url_env": "https://evil.example/rest"}
+            ),
+        )
+        with pytest.raises(AssetValidationError):
+            validate_asset(MCP_DATA_ID, payload)

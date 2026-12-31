@@ -141,7 +141,10 @@ PROMPTS_CONFIG = {
 }
 
 # §2 ai_search.agent.mcp.json（v1.8 起含备位 anysearch/crawl4ai 两条目；v1.18 搜索备位链式化：
-#    searxng=fallback_search 链首，anysearch 降为 fallback_search_secondary 次级）
+#    searxng=fallback_search 链首，anysearch 降为 fallback_search_secondary 次级；
+#    v1.77 travel 批次 3 落地 +qweather/fliggy 条目——qweather=transport rest（plain
+#    REST 非 MCP）、fliggy=transport stdio（flyai-cli 薄包装）；enabled=false 灰度=
+#    现状逐字节（翻键=用户动作）；amap 种子条目归其轨）
 MCP_CONFIG = {
     "schema_version": 1,
     "updated_at": _UPDATED_AT,
@@ -198,6 +201,56 @@ MCP_CONFIG = {
             "transport": "sse",
             "url_env": "MCP_CRAWL4AI_URL",
             "auth": "CRAWL4AI_API_TOKEN",
+            "timeout_s": 30,
+            "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+        },
+        # §2 v1.77 travel 四通道（批次 3 工具层三源同步落地——qweather 轨；逐字对齐
+        # 契约 §2 JSON：rest 传输 + QWEATHER_API_URL/QWEATHER_API_KEY 指针 + timeout
+        # 10；enabled=false 灰度=现状逐字节 G3，降级链=和风→高德→web_search→Tier
+        # 「未验证」钉字不设 fallback_chain 热更键）
+        "qweather": {
+            "enabled": False,
+            "role": "travel_weather",
+            "transport": "rest",
+            "url_env": "QWEATHER_API_URL",
+            "auth": "QWEATHER_API_KEY",
+            "timeout_s": 10,
+            "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+        },
+        # §2 v1.77 travel 四通道（批次 3 工具层——fliggy 轨；逐字对齐契约 §2 JSON）：
+        # flyai-cli（npm，stdout 单行 JSON）→ 自研薄 stdio MCP wrapper
+        # （app/agent/tools/travel/fliggy.py——searxng_mcp.py 先例，registry 一等 MCP 源，
+        # 熔断/条件装载/降级披露全套复用）。enabled=false=现状逐字节 G3（关闸期零装载；
+        # 翻键=批次 3 工具层实装后用户动作，回退门=单键热更回 false）；无 auth 字段=
+        # FLYAI_API_KEY 仅增强结果、零配置可用（立项 §2.2/OQ-2）；R-T1 stdout JSON 形态
+        # 漂移=包装层版本探测+fixture 护栏单测+运行时畸形输出同失败处置入降级链
+        # （fliggy→web_search 通用搜索）。parity 锁：defaults.py MCP_CONFIG 同批逐字
+        # 同步（TestNacosInitScriptParity）。
+        "fliggy": {
+            "enabled": False,
+            "role": "travel_booking",
+            "transport": "stdio",
+            "command_env": "FLIGGY_MCP_COMMAND",
+            "args_env": "FLIGGY_MCP_ARGS",
+            "timeout_s": 30,
+            "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+        },
+        # §2 v1.77 travel 四通道（批次 3 工具层——amap 轨；逐字对齐契约 §2 JSON）：
+        # transport 契约值 http → adapters 装载期映射 streamable_http
+        # （app/agent/tools/travel/amap.py）；key 经 URL query 串 ?key= 注入（非
+        # Authorization header）；timeout_s=30 ≡ 契约 §2 amap 条目钉值（盘点验收
+        # P2 修复轮对齐——首跑种子 12 漂移清偿，键面以契约为准禁止私改；复用
+        # per-source 既有键形态——装载期 get_tools() 显式超时包络 + 单调用包络同值
+        # 消费）。
+        # enabled=false 灰度=现状逐字节 G3（关闸期零装载；翻键=批次 3 工具层实装后
+        # 用户动作，回退门=单键热更回 false）。parity 锁：defaults.py MCP_CONFIG
+        # 同批逐字同步（TestNacosInitScriptParity）。
+        "amap": {
+            "enabled": False,
+            "role": "travel_geo",
+            "transport": "http",
+            "url_env": "AMAP_MCP_URL",
+            "auth": "AMAP_WEB_KEY",
             "timeout_s": 30,
             "circuit": {"failure_threshold": 3, "cooldown_s": 60},
         },
@@ -314,7 +367,14 @@ SPEC_CONFIG = {
         "enabled": False,
         "turn_timeout_s": 600,
         "retry": {"max_attempts": 3, "initial_interval_s": 1, "backoff_factor": 2.0, "jitter": True},
-        "tool_limits": {"fliggy_search": 10, "amap_route": 30},
+        "tool_limits": {
+            "fliggy_search": 10,
+            "amap_route": 30,
+            "amap_poi": 10,
+            "web_search": 10,
+            "url_reader": 15,
+            "travel_weather": 5,
+        },
         "orchestrate": {"redispatch_max": 1},
         "approval": {"on_timeout": "cancel", "timeout_s": 600},
         "intake": {

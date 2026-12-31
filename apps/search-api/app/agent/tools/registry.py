@@ -96,22 +96,48 @@ SEARCH_TOOL_NAMES: dict[str, str] = {
     "anysearch": "search",
 }
 
-#: 全源期望工具名表（_acquire_tool 消费：搜索 + 读取双链统一装载面）
-_EXPECTED_TOOL_NAMES: dict[str, str] = {**SEARCH_TOOL_NAMES, **READ_TOOL_NAMES}
+#: travel 单工具源工具名（批次 3 护栏集成轨——fliggy wrapper 单工具面，
+#: spec.travel.tool_limits 同名键；工具名不进 mcp.json 键位先例同族）
+TRAVEL_TOOL_NAMES: dict[str, str] = {
+    "fliggy": "fliggy_search",
+}
 
-#: 凭证/连接 env 指针（searxng = wrapper 子进程三件套；其余 = API key）
+#: 全源期望工具名表（_acquire_tool 消费：搜索 + 读取双链统一装载面 + travel 单工具源）
+_EXPECTED_TOOL_NAMES: dict[str, str] = {**SEARCH_TOOL_NAMES, **READ_TOOL_NAMES, **TRAVEL_TOOL_NAMES}
+
+#: 多工具源族白名单（travel 批次 3 registry 扩展位：一源多工具——amap 15 工具按
+#: 三用途白名单子集 7 件暴露，白名单本体在 tools/travel/amap.AMAP_EXPOSED_TOOLS；
+#: 装载四约束〔显式超时包络/快速失败/静默失败后处理/key-in-URL 脱敏〕在 amap
+#: 装载本体，registry 惰性 import 防环）。现存单工具源零改动（G3）：族源不经
+#: _EXPECTED_TOOL_NAMES 单工具映射表，也不混入 SEARCH/READ_SOURCE_NAMES 双链面。
+TOOL_FAMILY_SOURCES: frozenset[str] = frozenset({"amap"})
+
+#: travel 单工具 MCP 源白名单（批次 3 护栏集成轨——fliggy 飞猪AI：stdio 薄 wrapper
+#: `tools/travel/fliggy.py`，issued 工具名 fliggy_search 与 raw MCP 工具名 1:1）。
+#: amap 不在集合（多工具源族走 acquire_tool_family）；搜索/读取双链源不在集合
+#: （travel_toolkit 消费面）。调用上限拦截（ToolCallLimitInterceptor）经
+#: `acquire_travel_tool(tool_interceptors=...)` 在装载面挂接——MCP 直载面计数。
+TRAVEL_MCP_SOURCES: frozenset[str] = frozenset({"fliggy"})
+
+#: 凭证/连接 env 指针（searxng = wrapper 子进程三件套；fliggy = wrapper 启动指针
+#: 两件套——FLYAI_API_KEY 仅增强结果零配置可用（立项 §2.2/OQ-2）不作凭证门；
+#: 其余 = API key）
 _SOURCE_ENV_POINTERS: dict[str, tuple[str, ...]] = {
     "tavily": ("TAVILY_API_KEY",),
     "bocha": ("BOCHA_API_KEY",),
     "searxng": ("SEARXNG_URL", "SEARXNG_MCP_COMMAND", "SEARXNG_MCP_ARGS"),
     "anysearch": ("ANYSEARCH_API_KEY",),
+    "fliggy": ("FLIGGY_MCP_COMMAND", "FLIGGY_MCP_ARGS"),
 }
 
 #: stdio 源子进程额外 env 注入表（P1 修复：mcp SDK stdio spawn 用白名单环境
 #: get_default_environment()+server.env——任意变量不透传，必须显式注入连接指针。
-#: searxng wrapper 经进程环境读 SEARXNG_URL，不注入则备位链首必失败）
+#: searxng wrapper 经进程环境读 SEARXNG_URL，不注入则备位链首必失败；
+#: fliggy wrapper 侧 env 契约（fliggy.py docstring 钉死）：FLYAI_CLI_COMMAND/
+#: FLYAI_CLI_ARGS/FLYAI_API_KEY 须显式声明才可达）
 _SOURCE_EXTRA_CHILD_ENV: dict[str, tuple[str, ...]] = {
     "searxng": ("SEARXNG_URL",),
+    "fliggy": ("FLYAI_CLI_COMMAND", "FLYAI_CLI_ARGS", "FLYAI_API_KEY"),
 }
 
 
@@ -597,6 +623,10 @@ class ToolRegistry:
         self._entries: dict[str, Mapping[str, Any]] = {}
         self._clients: dict[str, Any] = {}
         self._tools: dict[str, Any] = {}
+        self._families: dict[str, dict[str, Any]] = {}  # travel 批次 3：多工具源族缓存
+        # 双评 P1：travel 单工具源首装 interceptor 存储（缓存命中面 budget 重绑——
+        # aclose 同族清零）
+        self._travel_interceptors: dict[str, list[Any]] = {}
 
     # ---- 凭证在场性（源可用性三条件之一；测试假体覆写本方法）----
 
@@ -626,6 +656,22 @@ class ToolRegistry:
             # wrapper 三件套走统一指针渠道（settings 单例优先 → 空值/未声明回落进程
             # 环境）：.env + make dev 形态值在 settings 单例（B3 R12 注遗留②修复——
             # 原实现只查 os.environ，该形态下恒 False、备位链首不可装载）
+            return all(
+                bool(self._resolve_pointer(name).strip())
+                for name in _SOURCE_ENV_POINTERS[server]
+            )
+        if server == "amap":
+            # travel 批次 3（nacos-config §2 amap 条目）：URL 指针类走双渠道；key
+            # （auth=AMAP_WEB_KEY）为密钥类**只信 settings 单例**——tavily/bocha
+            # 同门（密钥语义不进进程环境；装载门窄于解析面=有意安全方向）
+            url_env = str((self._entries.get(server) or {}).get("url_env") or "AMAP_MCP_URL")
+            return bool(self._resolve_pointer(url_env).strip()) and bool(
+                mcp_settings.amap_web_key.get_secret_value().strip()
+            )
+        if server == "fliggy":
+            # travel 批次 3 护栏集成轨（nacos-config §2 fliggy 条目）：wrapper 启动
+            # 指针双渠道（searxng 同门）；FLYAI_API_KEY 仅增强结果零配置可用
+            # （立项 §2.2/OQ-2）——不作凭证门
             return all(
                 bool(self._resolve_pointer(name).strip())
                 for name in _SOURCE_ENV_POINTERS[server]
@@ -776,6 +822,95 @@ class ToolRegistry:
             clock=clock,
         )
 
+    # ---- 多工具源族装载（travel 批次 3 扩展位——一源多工具）----
+
+    async def acquire_tool_family(self, source: str) -> dict[str, Any]:
+        """多工具源族装载（amap=三用途白名单子集 7 工具，travel 批次 3）。
+
+        缓存/指纹/凭证门与 `_acquire_tool` 同型（扩展现有类与装载路径不另起炉灶）：
+        条目指纹（json 全量）惰性重建、`_families` 按 source 缓存工具族 dict。装载
+        本体委托 `tools/travel/amap.load_amap_family`（包装层四约束在彼处——显式
+        超时包络〔条目 timeout_s 键消费，缺失回落 DEFAULT_AMAP_TIMEOUT_S=30≡契约
+        §2 钉值〕/快速失败/白名单校验/key-in-URL 脱敏；registry 惰性 import 防环）。
+        白名单外源 → SearchChainUnavailable（单工具路径不受扰——G3）。
+        """
+        if source not in TOOL_FAMILY_SOURCES:
+            raise SearchChainUnavailable(
+                f"{source} 不在多工具源族白名单（{sorted(TOOL_FAMILY_SOURCES)}）"
+            )
+        if source not in self._entries:
+            # 条目绑定门前置（对齐 acquire_travel_tool 同款防御面）：mcp.json 快照
+            # 缺该 server 时 credential_ready 可能凭 .env 指针为真，不得越过快照门。
+            raise SearchChainUnavailable(
+                f"{source} 条目未绑定（mcp.json 快照缺失该 server——bind 后再装载）"
+            )
+        fingerprint = self._entry_fingerprint(source)
+        cached = self._families.get(source)
+        if cached is not None and self._clients.get(source, (None,))[0] == fingerprint:
+            return cached
+        if not self.credential_ready(source):
+            raise SearchChainUnavailable(
+                f"{source} 凭证/连接指针缺失（url_env/auth——credential_ready false）"
+            )
+        entry = self._entries.get(source) or {}
+        from app.agent.tools.travel.amap import (  # 局部导入：registry 不拖 travel 包
+            DEFAULT_AMAP_TIMEOUT_S,
+            load_amap_family,
+        )
+
+        try:
+            timeout_s = float(entry.get("timeout_s", DEFAULT_AMAP_TIMEOUT_S))
+        except (TypeError, ValueError):
+            timeout_s = DEFAULT_AMAP_TIMEOUT_S  # 非法值回落缺省（对齐 toolkit _entry_timeout）
+        client, family = await load_amap_family(
+            entry, resolve_pointer=self._resolve_pointer, timeout_s=timeout_s
+        )
+        self._clients[source] = (fingerprint, client)
+        self._families[source] = family
+        return family
+
+    # ---- travel 单工具源装载（批次 3 护栏集成轨——fliggy）----
+
+    async def acquire_travel_tool(
+        self, source: str, *, tool_interceptors: list[Any] | None = None
+    ) -> Any:
+        """travel 单工具 MCP 源装载（fliggy_search——issued 名与 raw 名 1:1）。
+
+        - 白名单门：source ∈ TRAVEL_MCP_SOURCES（搜索/读取双链源与族源 amap 不经
+          本扩展位——各自既有路径不受扰）；
+        - 凭证门：credential_ready（wrapper 启动指针两件套）——缺失即拒绝（快速
+          上报，装载面窄于发放面=有意安全方向，amap family 同型）；
+        - `tool_interceptors` 透传 MultiServerMCPClient 构造（MCP 直载面调用上限
+          拦截——guards.ToolCallLimitInterceptor 消费）；缺省 None=存量单工具路径
+          构造形态逐字节不变（G3）；
+        - 缓存/指纹与 `_acquire_tool` 同型（条目指纹惰性重建）。
+        """
+        if source not in TRAVEL_MCP_SOURCES:
+            raise SearchChainUnavailable(
+                f"{source} 不在 travel 单工具源白名单（{sorted(TRAVEL_MCP_SOURCES)}）"
+            )
+        if source not in self._entries:
+            raise SearchChainUnavailable(
+                f"{source} 条目未绑定（mcp.json 快照缺失该 server——bind 后再装载）"
+            )
+        if not self.credential_ready(source):
+            raise SearchChainUnavailable(
+                f"{source} 连接指针缺失（command_env/args_env——credential_ready false）"
+            )
+        # 双评 P1 修复（缓存命中面 interceptor budget 重绑）：连接/工具对象按条目指纹
+        # 进程级缓存（nacos §2「(server, 指纹) 复用」），缓存命中时发放工厂携带的新
+        # budget interceptor 会被丢弃——首装实例必须逐发放重绑到当前 budget，否则旧
+        # budget 跨轮跨专家累积达上限后对所有后续消费者永久短路、新 budget 恒 0 计数
+        # （nacos §3 tool_limits「每工具每专家轮内计数」契约语义失效）。rebind 走
+        # duck-typed 方法探测（registry 不 import travel 面）。
+        stored = self._travel_interceptors.get(source)
+        if stored and tool_interceptors:
+            for kept, fresh in zip(stored, tool_interceptors):
+                rebind = getattr(kept, "rebind_from", None)
+                if callable(rebind):
+                    rebind(fresh)
+        return await self._acquire_tool(source, tool_interceptors=tool_interceptors)
+
     @staticmethod
     def _resolve_pointer(name: str) -> str:
         """*_env 指针解析：settings 字段（大小写不敏感同名）非空优先，空值/未声明回落进程环境。
@@ -798,6 +933,8 @@ class ToolRegistry:
         """生命周期收口（lifespan finally）：弃持连接，stdio 子进程随会话退出回收。"""
         self._clients.clear()
         self._tools.clear()
+        self._families.clear()
+        self._travel_interceptors.clear()
 
     # ---- MCP 连接（langchain-mcp-adapters；按指纹惰性建立）----
 
@@ -805,7 +942,9 @@ class ToolRegistry:
         entry = self._entries.get(source) or {}
         return json.dumps(entry, sort_keys=True, ensure_ascii=False)
 
-    async def _acquire_tool(self, source: str) -> Any:
+    async def _acquire_tool(
+        self, source: str, *, tool_interceptors: list[Any] | None = None
+    ) -> Any:
         fingerprint = self._entry_fingerprint(source)
         cached = self._tools.get(source)
         if cached is not None and self._clients.get(source, (None,))[0] == fingerprint:
@@ -847,7 +986,16 @@ class ToolRegistry:
                 if secret:
                     connection["headers"] = {"Authorization": f"Bearer {secret}"}
         # Connection 为 adapters 的 TypedDict 形态（运行期即 dict）——构造边界按库契约放行
-        client = MultiServerMCPClient({source: connection})  # type: ignore[arg-type]
+        # tool_interceptors=None（缺省）=构造形态与既有路径逐字节一致（G3—— KwArg
+        # 不出现在构造调用面）；travel 面（fliggy）经非 None 值挂
+        # guards.ToolCallLimitInterceptor（MCP 直载面调用上限）
+        if tool_interceptors is None:
+            client = MultiServerMCPClient({source: connection})  # type: ignore[arg-type]
+        else:
+            client = MultiServerMCPClient(
+                {source: connection},  # type: ignore[arg-type]
+                tool_interceptors=tool_interceptors,
+            )
         tools = await client.get_tools()
         by_name = {tool.name: tool for tool in tools}
         tool_name = _EXPECTED_TOOL_NAMES[source]
@@ -857,6 +1005,10 @@ class ToolRegistry:
             )
         self._clients[source] = (fingerprint, client)
         self._tools[source] = by_name[tool_name]
+        # 仅在新列表非空时覆盖存储（残余 #3 窄缝修复）：某次重装载不带 interceptor
+        # （None）时不得把首装实例置空——否则后续带 interceptor 的缓存命中无法 rebind。
+        if tool_interceptors:
+            self._travel_interceptors[source] = list(tool_interceptors)
         return self._tools[source]
 
 

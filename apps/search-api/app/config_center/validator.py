@@ -526,8 +526,13 @@ McpRole = Literal[
     "fallback_search_secondary",  # §2 v1.18：anysearch 降为搜索备位链次级（searxng 链首）
     "url_reader",
     "url_reader_backup",
+    # §2 v1.77 travel 四通道三 role（批次 3 工具层三源同步落地——先同步 validator 再发
+    # mcp.json，顺序颠倒则客户端校验拒收整份配置，nacos-config.md §2 发布次序钉字）：
+    "travel_booking",  # fliggy（飞猪AI CLI wrapper）
+    "travel_geo",  # amap（高德地图 MCP Streamable HTTP）
+    "travel_weather",  # qweather（和风天气 REST）
 ]
-McpTransport = Literal["http", "sse", "stdio"]
+McpTransport = Literal["http", "sse", "stdio", "rest"]  # §2 v1.77：+rest（plain REST API 非 MCP——qweather 适配器形态）
 
 
 class McpCircuit(BaseModel):
@@ -541,8 +546,9 @@ class McpCircuit(BaseModel):
 class McpServerEntry(BaseModel):
     """MCP 条目：值只能是指针（*_env 指向 .env 变量名，§2）。
 
-    transport 形态校验（v1.8 三枚举）：http/sse → url_env 必填；stdio → command_env
-    必填；其余指针字段允许留空。所有非空指针值必须是 .env 变量名形态。
+    transport 形态校验（v1.8 三枚举，v1.77 travel 批次 +`rest`）：http/sse/rest →
+    url_env 必填；stdio → command_env 必填；其余指针字段允许留空。所有非空指针值
+    必须是 .env 变量名形态。
     """
 
     model_config = ConfigDict(extra="allow")
@@ -558,7 +564,12 @@ class McpServerEntry(BaseModel):
 
     @model_validator(mode="after")
     def _check_pointer_by_transport(self) -> "McpServerEntry":
-        pointer_by_transport = {"http": "url_env", "sse": "url_env", "stdio": "command_env"}
+        pointer_by_transport = {
+            "http": "url_env",
+            "sse": "url_env",
+            "stdio": "command_env",
+            "rest": "url_env",  # §2 v1.77：rest=plain REST API 形态，端点指针同 url_env 渠道
+        }
         required = pointer_by_transport[self.transport]
         if not getattr(self, required):
             raise ValueError(f"{self.transport} 传输形态要求 {required} 指针必填")
@@ -618,7 +629,7 @@ class RetrySpec(BaseModel):
     """
 
     model_config = ConfigDict(extra="allow")
-    max_attempts: int = Field(ge=1)
+    max_attempts: int = Field(ge=1, le=5)  # 上界 le=5（与 fast/deep 缺省 3 对齐——残余 #12/本工单）
     initial_interval_s: float = Field(gt=0)
     backoff_factor: float = Field(ge=1)
     jitter: bool = True

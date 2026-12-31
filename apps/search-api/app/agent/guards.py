@@ -130,7 +130,7 @@ def _mode_section(spec: Mapping[str, Any] | None, mode: str) -> Mapping[str, Any
 def retry_policy_from_spec(spec: Mapping[str, Any] | None, mode: str) -> RetryPolicy:
     """spec.<mode>.retry → RetryPolicy；节缺失/字段非法/数值越界回落内置默认。
 
-    越界口径同 nacos-config.md §3 校验（max_attempts ≥ 1、initial_interval_s > 0、
+    越界口径同 nacos-config.md §3 校验（1 ≤ max_attempts ≤ 5、initial_interval_s > 0、
     backoff_factor ≥ 1）——validator 拒收之外的路由面第二道防线。
     """
     retry = _mode_section(spec, mode).get("retry")
@@ -147,7 +147,7 @@ def retry_policy_from_spec(spec: Mapping[str, Any] | None, mode: str) -> RetryPo
         jitter = bool(retry.get("jitter", _DEFAULT_RETRY.jitter))
     except (TypeError, ValueError):
         return _DEFAULT_RETRY
-    if max_attempts < 1 or initial_interval_s <= 0 or backoff_factor < 1:
+    if max_attempts < 1 or max_attempts > 5 or initial_interval_s <= 0 or backoff_factor < 1:
         return _DEFAULT_RETRY
     return RetryPolicy(
         max_attempts=max_attempts,

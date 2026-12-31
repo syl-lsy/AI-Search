@@ -13,8 +13,10 @@ from app.core.logger.cron_log import CronLog
 from app.core.logger.db_log import DBLog
 from app.core.logger.log_record import (
     LogRecord,
+    redact_secret_query,
     request_id_var,
     sanitize_log_text,
+    sanitized_cause,
     setup_logging,
 )
 from app.core.logger.request_log import RequestLog
@@ -27,8 +29,10 @@ __all__ = [
     "DBLog",
     "LogRecord",
     "RequestLog",
+    "redact_secret_query",
     "request_id_var",
     "sanitize_log_text",
+    "sanitized_cause",
     "service_logger",
     "setup_logging",
 ]

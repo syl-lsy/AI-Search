@@ -476,6 +476,51 @@ def test_mcp_group_searxng_url_requires_http_scheme_when_set(monkeypatch):
         McpCredentialSettings(_env_file=None)
 
 
+# ---- fliggy 五件套（travel 批次 3——nacos-config §2 fliggy 条目指针；飞猪AI CLI
+#      wrapper=app/agent/tools/travel/fliggy.py）----
+
+
+def test_mcp_group_fliggy_reads_exact_env_names(monkeypatch):
+    """fliggy 指针族大写变量名精确命中（wrapper 启动指针 + flyai-cli 启动指针 + API key）。
+
+    .env + make dev 形态下 .env 值经本组声明进 settings 单例，成为 registry
+    `_resolve_pointer`/`credential_ready` 的第一渠道（searxng 三件套同款机制）；
+    测试值为占位假值：CLI 启动指针是设计常量非密钥。"""
+    monkeypatch.setenv("FLIGGY_MCP_COMMAND", "uv")
+    monkeypatch.setenv(
+        "FLIGGY_MCP_ARGS", "run --package search-api python -m app.agent.tools.travel.fliggy"
+    )
+    monkeypatch.setenv("FLYAI_CLI_COMMAND", "npx")
+    monkeypatch.setenv("FLYAI_CLI_ARGS", "-y @fly-ai/flyai-cli")
+    monkeypatch.setenv("FLYAI_API_KEY", "flyai-dummy")
+    settings = McpCredentialSettings(_env_file=None)
+    assert settings.fliggy_mcp_command == "uv"
+    assert settings.fliggy_mcp_args == (
+        "run --package search-api python -m app.agent.tools.travel.fliggy"
+    )
+    assert settings.flyai_cli_command == "npx"
+    assert settings.flyai_cli_args == "-y @fly-ai/flyai-cli"
+    assert settings.flyai_api_key.get_secret_value() == "flyai-dummy"
+
+
+def test_mcp_group_fliggy_defaults_empty(monkeypatch):
+    """fliggy 五件套默认空=未配置态（指针族即 readiness 门；FLYAI_API_KEY 缺省空=
+    零配置可用语义——探针 verdict=PASS 零配置，key 仅增强结果）。"""
+    for name in (
+        "FLIGGY_MCP_COMMAND", "FLIGGY_MCP_ARGS",
+        "FLYAI_CLI_COMMAND", "FLYAI_CLI_ARGS", "FLYAI_API_KEY",
+    ):
+        # 大小写一并清（pydantic-settings 大小写不敏感，外层 shell 导出算数）
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    settings = McpCredentialSettings(_env_file=None)
+    assert settings.fliggy_mcp_command == ""
+    assert settings.fliggy_mcp_args == ""
+    assert settings.flyai_cli_command == ""
+    assert settings.flyai_cli_args == ""
+    assert settings.flyai_api_key.get_secret_value() == ""
+
+
 # ---- LANGFUSE_ 组（容器侧五件套 + AI_API_KEY 为 compose 消费型，不声明）----
 
 

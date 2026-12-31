@@ -82,6 +82,23 @@ class TestTravelSeedDefaults:
         weather = _travel_section()["weather"]
         assert weather == {"enabled": False, "cache_ttl_s": 600, "forecast_days": 7}
 
+    def test_seed_tool_limits_includes_resource_exhaustion_keys(self) -> None:
+        """资源耗尽面（本工单）：tool_limits 扩四键（提案值）——发放面 budget 通用
+        计账按键取值自动生效（amap_poi/web_search/url_reader/travel_weather）。"""
+        assert _travel_section()["tool_limits"] == {
+            "fliggy_search": 10,
+            "amap_route": 30,
+            "amap_poi": 10,
+            "web_search": 10,
+            "url_reader": 15,
+            "travel_weather": 5,
+        }
+
+    def test_seed_retry_max_attempts_within_upper_bound(self) -> None:
+        """retry.max_attempts 上界 le=5（与 fast/deep 缺省 3 对齐）——种子 3 合法。"""
+        retry = _travel_section()["retry"]
+        assert 1 <= retry["max_attempts"] <= 5
+
     def test_seed_expert_five_keys_v178(self) -> None:
         """v1.78 expert 子节五键（全部提案值、缺省=灰度安全；实施归批次 4 装配）。"""
         expert = _travel_section()["expert"]
@@ -199,3 +216,70 @@ class TestTravelSpecValidation:
                 SPEC_DATA_ID,
                 _mutated(lambda p: p["travel"]["conflict"].update({"child_rest_enabled": 0})),
             )
+
+    def test_retry_max_attempts_upper_bound(self) -> None:
+        """残余 #12/本工单：retry.max_attempts 上界 le=5（对齐 fast/deep 缺省 3）——
+        超大值（Nacos 热更）发布口拒收。"""
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["retry"].update({"max_attempts": 6})),
+            )
+        assert validate_asset(
+            SPEC_DATA_ID,
+            _mutated(lambda p: p["travel"]["retry"].update({"max_attempts": 5})),
+        ) is not None
+
+    def test_tool_limits_extended_keys_validate(self) -> None:
+        """四新键经校验面（dict[str,int] 开放键席）；非整数形态拒收。"""
+        payload = _mutated(
+            lambda p: p["travel"]["tool_limits"].update(
+                {"amap_poi": 10, "web_search": 10, "url_reader": 15, "travel_weather": 5}
+            )
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) is not None
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["tool_limits"].update({"web_search": "ten"})),
+            )
+
+
+class TestMcpPlaceholderEntriesContractShape:
+    """残余 #15/本工单：契约 §2 mcp.json 12306/variflight 占位条目补 role/
+    timeout_s/circuit/command_env 后可过 validator（消除照契约形态发布被拒收的矛盾）。"""
+
+    MCP_DATA_ID = "ai_search.agent.mcp.json"
+
+    @staticmethod
+    def _placeholder_entries() -> dict[str, Any]:
+        return {
+            "12306": {
+                "enabled": False,
+                "role": "travel_booking",
+                "transport": "stdio",
+                "command_env": "RAILWAY_MCP_COMMAND",
+                "timeout_s": 30,
+                "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+            },
+            "variflight": {
+                "enabled": False,
+                "role": "travel_booking",
+                "transport": "stdio",
+                "command_env": "VARIFLIGHT_MCP_COMMAND",
+                "timeout_s": 30,
+                "circuit": {"failure_threshold": 3, "cooldown_s": 60},
+            },
+        }
+
+    def test_placeholder_entries_pass_mcp_validation(self) -> None:
+        payload = copy.deepcopy(BUILTIN_DEFAULTS[self.MCP_DATA_ID])
+        payload["servers"].update(self._placeholder_entries())
+        assert validate_asset(self.MCP_DATA_ID, payload) == payload
+
+    def test_bare_placeholder_form_is_rejected(self) -> None:
+        """契约旧形态（仅 enabled+transport）确被 validator 拒收——钉正必要性锚。"""
+        payload = copy.deepcopy(BUILTIN_DEFAULTS[self.MCP_DATA_ID])
+        payload["servers"]["12306"] = {"enabled": False, "transport": "stdio"}
+        with pytest.raises(AssetValidationError):
+            validate_asset(self.MCP_DATA_ID, payload)

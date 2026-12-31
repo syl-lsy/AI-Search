@@ -27,6 +27,20 @@ from app.core.config import common_settings, log_settings
 #: 压单行（显式区间沿 file_gen_collect._SUMMARY_UNSAFE_RE 同款 sanitize 思想）
 _LOG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
+#: URL query 串秘密盲区掩码（travel 批次 3——探针报告
+#: travel-probe-amap-qweather-20261226 §确认与修正 4④/评审 F6：amap 装载 URL=
+#: `AMAP_MCP_URL?key=AMAP_WEB_KEY`，key 走 query 参数非 header，常规 header 脱敏
+#: 拦不住）。参数名前视断言防词中误掩（`monkey=`/`turnkey=` 不掩）；值域吞到
+#: 边界（&/空白/引号）——尾随标点并入掩码（过掩安全）；大小写不敏感。
+_SECRET_QUERY_RE = re.compile(
+    r"((?<![A-Za-z0-9_])(?:key|apikey|api_key|token|access_key|access_token|secret|"
+    r"password|passwd|sig|signature|credential|session_id)=)[^&\s\"']+",
+    re.IGNORECASE,
+)
+
+#: 秘密掩码 token（与 travel/qweather.py _SECRET_MASK 同形——可见约定一致）
+_SECRET_MASK = "***"
+
 
 def sanitize_log_text(raw: Any, *, limit: int = 200) -> str:
     """日志面净化小工具（M7 终审 finding #13——P3）：外部派生摘要（kind/stderr/
@@ -41,6 +55,47 @@ def sanitize_log_text(raw: Any, *, limit: int = 200) -> str:
     text = str(raw) if raw else ""
     cleaned = _LOG_CONTROL_RE.sub(" ", text)
     return cleaned[:limit]
+
+
+def redact_secret_query(raw: Any, *, limit: int | None = None) -> str:
+    """URL query 串秘密盲区掩码（sanitize_log_text 同族扩展，travel 批次 3）。
+
+    覆盖 key 在 URL query 串的盲区（`?key=…&token=…` 形态——header 脱敏拦不住，
+    **键值不在手也按参数名形态掩值**：httpx/adapters 深层异常嵌完整 URL 时键值
+    未必可得）；密钥族参数名（key/apikey/api_key/token/access_key/access_token/
+    secret/password/passwd/sig/signature/credential/session_id）值域一律掩 `***`，
+    非密钥参数（city/q/foo…）逐字保留。
+
+    **组合次序铁律：先本函数后 sanitize_log_text 限长**（截断不得切进未掩码值——
+    先截断后掩码会把超长值前缀留在输出=部分泄漏；消费方组合形态见
+    tools/travel/amap._sanitize_error_text）。干净无 query 文本逐字节原样
+    （存量日志零行为漂移——本函数不改变 sanitize_log_text 既有行为）。
+    """
+    text = str(raw) if raw else ""
+    cleaned = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _SECRET_MASK, text)
+    if limit is not None:
+        cleaned = cleaned[:limit]
+    return cleaned
+
+
+def sanitized_cause(exc: BaseException, *, secret: str = "", limit: int = 200) -> Exception:
+    """异常链深脱敏替代件（travel 批次 3 双评 P2——安全 lens①）。
+
+    背景：`raise … from 原始异常` 会把原始异常对象挂进 `__cause__`/`original` 面——
+    传输失败异常的 str 可能内嵌完整装载 URL（`AMAP_MCP_URL?key=<AMAP_WEB_KEY 真值>`
+    ——key 在 URL query 串是 header 脱敏拦不住的盲区）。按本仓库标准异常处理形态
+    `logger.exception/error` 带栈日志时，键值经 traceback 全链写进日志与 Langfuse
+    trace——消息面脱敏拦不住这一路径。
+
+    本件构造「类型名 + 脱敏消息」的替代异常供 `from` 与 `original` 双面引用：
+    诊断语义保留（类型名 + 非密钥文本逐字）、原始异常对象零保留（traceback 级
+    日志零泄漏）。组合次序铁律同 redact_secret_query（先掩码后限长）。
+    """
+    text = str(exc) if exc else ""
+    if secret:
+        text = text.replace(secret, _SECRET_MASK)
+    cleaned = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _SECRET_MASK, text)
+    return Exception(f"{type(exc).__name__}: {sanitize_log_text(cleaned, limit=limit)}")
 
 
 class LogLevel(StrEnum):

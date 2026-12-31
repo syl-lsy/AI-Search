@@ -27,6 +27,9 @@ strategy_probe` 显式启用后执行，输出逐条判定表（`-rP` 可见）�
 - `STRATEGY_PROBE_TYPE_RULES_FILE=<path>`：monkeypatch `resolve_prompt`，仅
   `common.type_rules` 返回该文件内容（旧教形 × 新代码 = R4 部署安全探针；与既有
   `emit_stage` 替换同位置追加）。
+- `STRATEGY_PROBE_REWRITE_FULL_FILE=<path>`（2026-12-31 file_gen 教形调优回归面）：
+  monkeypatch `_load_full_rewrite_template`，仅替 light 全职责模板（file_gen 判据段
+  内嵌面——候选模板对检索策略判定零回归的验证载体；判据本体仍在 `common.type_rules`）。
 """
 
 import copy
@@ -47,6 +50,8 @@ PROBE_ENV = "RUN_STRATEGY_PROBE"
 ARBITRATION_ENV = "STRATEGY_PROBE_ARBITRATION"
 #: R4 旧教形覆盖：路径 → resolve_prompt("common.type_rules") 返回该文件内容
 TYPE_RULES_FILE_ENV = "STRATEGY_PROBE_TYPE_RULES_FILE"
+#: light 全职责模板覆盖（file_gen 判据段内嵌面——候选模板零回归验证，2026-12-31）
+FULL_TEMPLATE_FILE_ENV = "STRATEGY_PROBE_REWRITE_FULL_FILE"
 #: 双态枚举（P2-2：真模型探针参数化 off/on 各跑一遍）
 ARBITRATION_MODES: tuple[str, ...] = ("off", "on")
 
@@ -187,6 +192,19 @@ def _apply_type_rules_override(
     return path
 
 
+def _apply_full_template_override(
+    monkeypatch: pytest.MonkeyPatch, rewrite_module: Any
+) -> str | None:
+    """light 全职责模板注入口：monkeypatch `_load_full_rewrite_template` 仅替全职责
+    模板（file_gen 判据段内嵌面——候选模板零回归验证载体；判据本体=type_rules 不动）。"""
+    path = os.environ.get(FULL_TEMPLATE_FILE_ENV)
+    if not path:
+        return None
+    text = Path(path).read_text(encoding="utf-8")
+    monkeypatch.setattr(rewrite_module, "_load_full_rewrite_template", lambda: text)
+    return path
+
+
 def _selected_arbitration_modes() -> tuple[str, ...]:
     """双态选择（P2-2）：缺省 both=off/on 各跑一遍；off/on=单态过滤器。
 
@@ -245,6 +263,7 @@ async def test_search_strategy_probe_real_model(
 
     monkeypatch.setattr(rewrite_module, "emit_stage", lambda *a, **kw: None)
     type_rules_override = _apply_type_rules_override(monkeypatch, rewrite_module)
+    full_template_override = _apply_full_template_override(monkeypatch, rewrite_module)
     spec = _probe_spec(arbitration_mode)
 
     config = {
@@ -289,7 +308,12 @@ async def test_search_strategy_probe_real_model(
     }
     report = [
         "",
-        f"[strategy-probe] 文本来源={_prompt_text_source(type_rules_override)}",  # 首行：实际消费正文来源
+        f"[strategy-probe] 文本来源={_prompt_text_source(type_rules_override)}"
+        + (
+            f"；full模板覆盖={FULL_TEMPLATE_FILE_ENV}={full_template_override}"
+            if full_template_override
+            else ""
+        ),  # 首行：实际消费正文来源
         (
             f"[strategy-probe] arbitration={arbitration_mode} "
             f"合法率={legal_rate:.1%}（阈值 ≥90%） "

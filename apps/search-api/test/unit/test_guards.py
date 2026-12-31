@@ -71,6 +71,19 @@ def test_retry_policy_falls_back_on_missing_or_invalid() -> None:
         )
         == default
     )
+    # 残余 #12/本工单：上界 le=5（与 fast/deep 缺省 3 对齐）——运行面同判据回落默认
+    assert (
+        retry_policy_from_spec({"fast": {"retry": {"max_attempts": 6}}}, "fast")
+        == default
+    )
+    assert (
+        retry_policy_from_spec({"travel": {"retry": {"max_attempts": 6}}}, "travel")
+        == default
+    )
+    assert (
+        retry_policy_from_spec({"travel": {"retry": {"max_attempts": 5}}}, "travel").max_attempts
+        == 5
+    )
 
 
 def test_default_retry_on_classification() -> None:
