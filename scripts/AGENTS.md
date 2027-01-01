@@ -7,9 +7,10 @@
 | 分类 | 文件 | 职责 |
 |---|---|---|
 | Nacos 发布族 | `nacos_init.py` | 五 dataId 初值发布（已存在且内容不同默认跳过，`NACOS_INIT_FORCE=1` 才覆盖） |
-| | `hotswap_memory_prompts.py` / `hotswap_spec_memory.py` / `hotswap_fast_rewrite_filegen.py` / `hotswap_m7_filegen.py` / `hotswap_travel_seed.py` / `publish_b14_nacos.py` | 单键/单节合并热更（运行态为基底，保留手动热更键；默认 DRY_RUN） |
+| | `hotswap_memory_prompts.py` / `hotswap_spec_memory.py` / `hotswap_fast_rewrite_filegen.py` / `hotswap_m7_filegen.py` / `hotswap_travel_seed.py` / `hotswap_travel_prompts.py` / `publish_b14_nacos.py` | 单键/单节合并热更（运行态为基底，保留手动热更键；默认 DRY_RUN） |
 | KB 回填 | `kb_es_backfill.py` / `kb_embedding_backfill.py` / `build_es_jieba_plugin.sh` | ES 四模式（backfill/rebuild/audit/hash-realign）、零向量回填、jieba 插件构建 |
 | 测试辅助 | `run_changed_tests.py` | 按 git 变更跑关联测试（`make test-changed`） |
+| 联邦工装 | `check_agents_md_drift.py` | AGENTS.md 联邦漂移检测（目录地图/缺卡/体量红线/断链/根卡导航；exit 1=有漂移；入口 `make agents-drift`） |
 | 评测 | `mdq3_eval.py` / `mdq3_run_batch.py` / `validate_w0_evalset.py` | MDQ-3 抽取评测、W0 评测集校验；`eval/` 子目录见其卡片 |
 | HITL/decision 分析 | `analyze_hitl_shadow.py` / `export_decision_divergence.py` / `fill_gate_zones_calibration.py` / `score_decision_golden.py` / `score_light_baseline.py` | shadow 标定、分歧样本导出回写、门区回填、金标/baseline 判分 |
 | 一次性探针 | `probe_*.py`（12 个） | 真机探针，跑完证据归档 `docs/research/` |

@@ -27,6 +27,7 @@ from app.schemas import (
     ThreadCreateResult,
     ThreadDeleteData,
     ThreadDetail,
+    ThreadIntakeBrief,
     ThreadListQuery,
     ThreadPatchRequest,
     TurnCreate,
@@ -165,6 +166,28 @@ async def get_thread_detail(
     v1.18 写副作用：未读线程打开即置已读（幂等，service 层实现，§2.3 注 / D-12）。
     """
     return await service.get_thread_detail(thread_id, user_id=user_id)
+
+
+@router.get("/threads/{thread_id}/intake", response_model=ThreadIntakeBrief | None)
+async def get_thread_intake(
+    thread_id: str,
+    user_id: Annotated[str, Depends(get_current_user)],
+    scheduler: Annotated[ThreadScheduler, Depends(get_thread_scheduler)],
+) -> ThreadIntakeBrief | None:
+    """线程最近有效 intake brief（api.md §2.16 v1.66，REQ-079——travel 双通道数据源，#50）。
+
+    路由层零业务逻辑：「最近有效」判定（turn_intakes.status ∈ {answered, assisted}
+    中 resolved_at 最新一行，JOIN turns.thread_id 无冗余列——OQ-9）与归属校验
+    （线程不存在/越权 → 404001 不泄漏存在性）均在 `ThreadScheduler
+    .latest_thread_intake`（钉定书 §四.2 签名）；**无记录返回 data:null 非 404**
+    （线程存在尚无 intake 属正常初态——api.md :573 注记钉字；response_model 联合
+    None 直出 null 信封）；只读零副作用（GET 无建行惯例，§9.1 同源）。唯一数据源
+    定位=纠错通道 B（correction_explicit 继承合并）与 IntakeSheet 预填复开
+    （通道 A「调整需求重选」）。"""
+    latest = await scheduler.latest_thread_intake(thread_id, user_id=user_id)
+    if latest is None:
+        return None
+    return ThreadIntakeBrief.model_validate(latest)
 
 
 @router.patch("/threads/{thread_id}", response_model=ThreadBrief)

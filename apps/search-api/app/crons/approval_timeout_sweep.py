@@ -22,7 +22,13 @@ main.py lifespan 建常驻周期循环（立即首轮 → sleep(interval) 循环
 choice=both（缺省策略值「两者都要」）+ decided_by=timeout + 审批行 status='expired'
 + 轮置 running（阶段 2 恢复调度**已接线**：sweep_expired_approvals 对收口清单
 逐条并发 spawn resume_turn——评审遗留③批次 5 清偿，串行 await 的可用性缺口
-已除；单条失败任务内 WARN 下轮重试）。失败语义：单行条件 UPDATE 落败（并发裁决
+已除；单条失败任务内 WARN 下轮重试）。
+**travel 批次 5 双载体扩展（钉定书 §三 A9——签名不变同体扩展）**：双载体分派在
+collect_expired_approvals 内承担（审批行级 kind 判读——trip_approval 门行超时唯一
+策略 cancel 红线；turn_intakes 行 expires_at 部分索引同扫描体、偏好开启收口
+timeout_assist + resume_turn 分派 intake 复检路径）；本模块注册表行名/调度形态/
+spawn 面零变化。
+失败语义：单行条件 UPDATE 落败（并发裁决
 先行）跳过不中断批内其余；DB 故障由 lifespan 循环捕获记日志、下周期重试（幂等
 可重入——重复扫描只对剩余 pending 到期行重复收口）。
 

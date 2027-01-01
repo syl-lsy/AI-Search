@@ -23,9 +23,12 @@ from app.schemas import (
     ApprovalDecisionRequest,
     FeedbackRequest,
     FeedbackResponse,
+    IntakeSubmitData,
+    IntakeSubmitRequest,
     TurnCancelResult,
     TurnDetail,
     TurnExportResult,
+    TurnRegenerateRequest,
     TurnRegenerateResult,
 )
 from app.services.artifact_service import ArtifactService
@@ -105,6 +108,7 @@ async def regenerate_turn(
     background_tasks: BackgroundTasks,
     user_id: Annotated[str, Depends(get_current_user)],
     scheduler: Annotated[ThreadScheduler, Depends(get_thread_scheduler)],
+    payload: TurnRegenerateRequest | None = None,
 ) -> TurnRegenerateResult:
     """degraded/failed-with-sources 快速/深度轮「仅重新生成」（api.md §2.12 v1.19+v1.28，REQ-063）。
 
@@ -114,8 +118,23 @@ async def regenerate_turn(
     BackgroundTask——条件推进已在请求内 commit（scheduler 短事务），任务读到
     running 行即可执行。SSE 同通道 seq 续推，前端重订阅后按
     `stage(write,running)` 清空重渲（frontend-api §3 生命周期 14）。
+
+    **v1.66 travel 分支（REQ-079，批次 5）**：请求体可选键 `intake_overrides`
+    （TurnRegenerateRequest——键省略=None 不透传，fast/deep 调用形态逐字节 G3；
+    键出现〔含空对象 {}，is None 判别〕条件透传入 travel 分支——前置 mode=travel ∧
+    status∈{completed,degraded,failed} ∧ 同线程单轮，任一不满足 409006 单码均在
+    service；非对象形态 400001 已由 pydantic 边界拦截）。条件透传沿 threads.py
+    hitl override 先例（缺省调用零新 kwargs）。
     """
-    result = await scheduler.regenerate_turn(turn_id, user_id=user_id)
+    result = await scheduler.regenerate_turn(
+        turn_id,
+        user_id=user_id,
+        **(
+            {"intake_overrides": payload.intake_overrides}
+            if payload is not None and payload.intake_overrides is not None
+            else {}
+        ),
+    )
     background_tasks.add_task(scheduler.execute_regenerate, turn_id)
     return TurnRegenerateResult(turn_id=result["turn_id"], status="running")
 
@@ -145,15 +164,66 @@ async def approve_turn(
     键消费（缺省 500）——超限同样 400001，HTTP 400/信封 code 观测面不变。
     HTTP 状态码区分语义：202=首次成功（阶段 2 已调度）/ 200=幂等重复（返回已记录
     裁决，不重复触发阶段 2）；信封 code 恒 "0"。
+
+    **v1.66 travel trip_approval 门（REQ-079，批次 5）**：payload.selection 条件
+    透传（threads.py hitl override 先例——B22 门轮请求体无 selection 键时调用形态
+    零新 kwargs 逐字节 G3；travel adjust 轮携带时透传，adjust 必填/值域
+    transport_options/跨模式混用 400001 判定均在 service——gate_payload.kind 行级
+    判据需要行内数据，路由零业务逻辑）。
     """
     result = await scheduler.decide_approval(
-        turn_id, user_id=user_id, choice=payload.choice, note=payload.note
+        turn_id,
+        user_id=user_id,
+        choice=payload.choice,
+        note=payload.note,
+        **({"selection": payload.selection} if payload.selection is not None else {}),
     )
     if not result["idempotent"]:
         background_tasks.add_task(scheduler.resume_turn, turn_id)
     response.status_code = 200 if result["idempotent"] else 202
     return ApprovalDecisionData(
         turn_id=result["turn_id"], status="running", choice=result["choice"]
+    )
+
+
+@router.post(
+    "/turns/{turn_id}/intake",
+    response_model=IntakeSubmitData,
+    status_code=202,
+)
+async def submit_intake(
+    turn_id: str,
+    payload: IntakeSubmitRequest,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    user_id: Annotated[str, Depends(get_current_user)],
+    scheduler: Annotated[ThreadScheduler, Depends(get_thread_scheduler)],
+) -> IntakeSubmitData:
+    """intake 问询表单提交（api.md §2.15 v1.66，REQ-079——travel intake 门，#49）。
+
+    路由层零业务逻辑（端点形态沿 approve_turn 先例）：归属校验（404001 id+user
+    双条件）/ answers 键域注册表校验（按轮 brief.registry_version 快照代次——
+    nacos-config.md :746 热更特例）/ 条件 UPDATE 守卫推进 / brief 合并 / 幂等与
+    冲突判读（同载荷深比较幂等 200 / 异载荷或非挂起态 409008——ApprovalConflict
+    同码件复用，detail 承载 intake 载体措辞）均在 `ThreadScheduler.submit_intake`
+    （钉定书 §四.1 签名）；pydantic 第一道（值域/交集空）已在此前拦截 400001。
+    恢复执行=BackgroundTask `resume_intake`（复检过门续跑 stage(intake,done) 起 /
+    仍缺项再挂 intake_requested——幂等重复不重复触发，沿 approve_turn 幂等先例）。
+    HTTP 状态码区分语义：202=首次成功 / 200=幂等重复（返回已记录现态）；信封
+    code 恒 "0"；data.status 两值（running=复检过门 / awaiting_approval=仍挂起
+    ——G3 两值 Literal）。
+    """
+    result = await scheduler.submit_intake(
+        turn_id,
+        user_id=user_id,
+        answers=payload.answers or {},
+        assist_fields=payload.assist_fields or [],
+    )
+    if not result["idempotent"]:
+        background_tasks.add_task(scheduler.resume_intake, turn_id)
+    response.status_code = 200 if result["idempotent"] else 202
+    return IntakeSubmitData(
+        turn_id=result["turn_id"], status=result["status"]
     )
 
 

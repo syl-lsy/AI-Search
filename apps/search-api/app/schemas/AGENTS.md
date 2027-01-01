@@ -17,6 +17,7 @@
 | `kb.py` | KB 文档/分块/导入任务 DTO |
 | `memory.py` | 记忆 settings/items/jobs DTO |
 | `model.py` | `ModelListResponse` / `ModelOption` |
+| `preferences.py` | preferences 域 DTO：`AskContinueRead` / `AskContinueUpsert`（REST 键 `ask_continue_enabled`，StrictBool） |
 | `trip.py` | travel TripPlan 模型族（钉定书 §二：TripPlan/五域卡/逐日/预算/溯源对 + 四专家 response_format 域捆绑卡 Transport/Hotel/Attraction/DiningExpertOutput）——camelCase 别名双形态，`to_artifact()` 为 artifact JSON 契约面；agent 节点受控依赖边（schemas 为叶 DTO 层，单向无环） |
 
 ## 硬规则

@@ -166,18 +166,30 @@ def _recursion_limit(section: Mapping[str, Any]) -> int:
     return value if value >= 1 else DEFAULT_ORCHESTRATE_RECURSION_LIMIT
 
 
+#: 提示词防御截断帽（评审 P2-h 注入面兜底——intake_overrides/answers 值链路无
+#: 长度帽〔数值钉字归契约批〕，本投影侧对单值/数组项做防御性截断，prompt token
+#: 放大面兜底；纯提示词投影内部值，零契约语义）
+_BRIEF_VALUE_CAP = 500
+_BRIEF_LIST_ITEM_CAP = 10
+
+
 def _brief_block(brief: Mapping[str, Any]) -> str:
     """intake brief → 结构化摘要块（orchestrator/expert 提示词 {brief_block} 占位符供料）。
 
     确定性模板：fields 逐行 ``- <key>: <value>`` + 缺项行 + assumptions 行——
-    零 LLM 零外呼（intake 已抽好，本函数只做投影）。
+    零 LLM 零外呼（intake 已抽好，本函数只做投影）；单值 >500 字符截断、数组
+    >10 项截断（防御帽——值域虽经服务层校验，历史/热更载荷防御兜底）。
     """
     fields = brief.get("fields")
     lines: list[str] = []
     if isinstance(fields, Mapping):
         for key, entry in fields.items():
             value = entry.get("value") if isinstance(entry, Mapping) else entry
-            lines.append(f"- {key}: {value}")
+            if isinstance(value, list):
+                value = "、".join(str(item) for item in value[:_BRIEF_LIST_ITEM_CAP])
+            else:
+                value = str(value)
+            lines.append(f"- {key}: {value[:_BRIEF_VALUE_CAP]}")
     missing = brief.get("missing_fields")
     if isinstance(missing, list) and missing:
         lines.append("- 缺项: " + "、".join(str(m) for m in missing))
@@ -631,6 +643,31 @@ def _build_days(
     return days
 
 
+def partition_injected_cards(
+    injected: Any,
+) -> tuple[set[str], list[str]]:
+    """OQ-16 读侧注入分区（travel 批次 5 钉定书 §三 A4——resume 只重派缺失域）。
+
+    入参=state 键 ``travel_domain_cards``（list 形态，条目带 domain 键——K9 双形状
+    纪律：DB 列=按域 map、state 键=list，TurnRunner 读侧已 map→list 转换注入）。
+    返回 ``(done_domains, todo_roles)``：done=status="ok" 且 card 为 Mapping 的在档
+    域（零重派）；todo=按 TRAVEL_ROLES 序的缺失域（重派）。畸形条目（无 domain/
+    非 ok）一律归 todo——失败域重派语义。"""
+    if not isinstance(injected, list):
+        return set(), list(TRAVEL_ROLES)
+    done: set[str] = set()
+    for entry in injected:
+        if not isinstance(entry, Mapping):
+            continue
+        domain = str(entry.get("domain") or "")
+        if domain in TRAVEL_ROLES and entry.get("status") == "ok" and isinstance(
+            entry.get("card"), Mapping
+        ):
+            done.add(domain)
+    todo = [role for role in TRAVEL_ROLES if role not in done]
+    return done, todo
+
+
 def _build_orchestrator_agent(
     *,
     model: Any,
@@ -705,12 +742,27 @@ async def _real_orchestrate(
     brief_block = _brief_block(brief)
     errors: list[dict[str, Any]] = []
 
+    # OQ-16 读侧注入分区（批次 5 钉定书 §三 A4）：travel_domain_cards（list 形态）
+    # 中在档 ok 域零重派、缺失域重派——D1 组合判据的 node 侧承载（注入启停判据
+    # =TurnRunner 读侧：failed 轮 regenerate 注入、completed/degraded 全量重跑不注入）。
+    injected_cards = (
+        state.get("travel_domain_cards") if isinstance(state, Mapping) else None
+    )
+    done_domains, todo_roles = partition_injected_cards(injected_cards)
+    injected_by_domain: dict[str, dict[str, Any]] = {}
+    if isinstance(injected_cards, list):
+        for entry in injected_cards:
+            if isinstance(entry, Mapping) and str(entry.get("domain") or "") in done_domains:
+                injected_by_domain[str(entry.get("domain"))] = dict(entry)
+
     # B4-03 评审修复（§7.1 供料链单实例）：TurnRunner 轮级注入（configurable
     # travel_tool_recorder）时共享该实例——四专家 Observation middleware 与
     # travel_writer 聚合同一份 tools_summary_compact；注入缺席（单测直调）回落自建。
     recorder = configurable.get(TOOL_RECORDER_CONFIG_KEY)
     recorder = recorder if isinstance(recorder, ToolCallRecorder) else ToolCallRecorder()
-    progress: dict[str, str] = {role: "running" for role in TRAVEL_ROLES}
+    progress: dict[str, str] = {
+        role: ("done" if role in done_domains else "running") for role in TRAVEL_ROLES
+    }
 
     def _progress_frame() -> None:
         emit_stage(
@@ -726,7 +778,9 @@ async def _real_orchestrate(
     emit_stage(
         "orchestrate",
         "running",
-        extra={"subagents": [{"subtopic": role, "status": "running"} for role in TRAVEL_ROLES]},
+        extra={"subagents": [dict(entry) for entry in (
+            [{"subtopic": role, "status": progress[role]} for role in TRAVEL_ROLES]
+        )]},
     )
 
     gates: list[TravelExpertGate] = []
@@ -737,7 +791,7 @@ async def _real_orchestrate(
         alias = resolve_chat_alias(state if isinstance(state, Mapping) else {}, config)
         main_model = build_chat_model(alias)
         subagents: list[dict[str, Any]] = []
-        for role in TRAVEL_ROLES:
+        for role in todo_roles:
             toolset = await build_travel_tools(
                 role,
                 spec=spec_snapshot if isinstance(spec_snapshot, Mapping) else {},
@@ -784,7 +838,7 @@ async def _real_orchestrate(
             )
 
         domains_block = "\n".join(
-            f"- travel-{role}: {EXPERT_DESCRIPTIONS[role]}" for role in TRAVEL_ROLES
+            f"- travel-{role}: {EXPERT_DESCRIPTIONS[role]}" for role in todo_roles
         )
         orchestrator_prompt = render_prompt(
             resolve_prompt("travel.expert.orchestrator"),
@@ -797,9 +851,17 @@ async def _real_orchestrate(
         )
         agent_config = {**(dict(config) if config else {})}  # type: ignore[typed-dict-item]
         agent_config["recursion_limit"] = _recursion_limit(section)
-        dispatch = HumanMessage(
-            "请依次派发以上四个域的研究任务（task 工具，subagent_type=travel-<域>），"
-            "全部回传后直接收尾汇总，不再追加研究。"
+        # OQ-16：只派缺失域（在档域零重派）；todo 全空 → 跳过统筹主循环（零派发，
+        # 注入域卡直接进汇总装配）
+        dispatch = (
+            HumanMessage(
+                "请依次派发以上"
+                f"{len(todo_roles)}"
+                "个域的研究任务（task 工具，subagent_type=travel-<域>），"
+                "全部回传后直接收尾汇总，不再追加研究。"
+            )
+            if todo_roles
+            else None
         )
     except (TurnCanceledSignal, asyncio.CancelledError):
         raise  # 取消非故障：穿透（TurnRunner 取消收尾面直达）
@@ -847,6 +909,11 @@ async def _real_orchestrate(
     gates_by_role = {gate.role: gate for gate in gates}
     outcomes: list[dict[str, Any]] = []
     for role in TRAVEL_ROLES:
+        if role in done_domains:
+            # OQ-16：在档域卡零重派——注入条目原样进汇总（读侧 map→list 转换后形态，
+            # 条目带 domain 键）
+            outcomes.append(dict(injected_by_domain[role]))
+            continue
         gate = gates_by_role.get(role)
         outcome = gate.outcome if gate is not None else None
         if outcome is None:

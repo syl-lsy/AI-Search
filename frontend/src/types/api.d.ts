@@ -3,6 +3,23 @@
  * 未镜像——M5 开工前同步）字段/枚举的静态镜像（冻结）
  *
  * 镜像基准：
+ *   - api.md v1.72（travel 批次 5 评审修复轮 G1 钉字——本批日期 2027-01-01；REQ-079
+ *     code-reviewer 评审钉字「本批评审落 G1」）：§2.5 approval pending 形态 travel
+ *     增量——TurnApproval pending 成员 verdict 值域扩 'budget'|'transport'|'conflict'
+ *     （触发源留痕，open_approval 实态收编）+ 可选键 gate_kind?: 'trip_approval' /
+ *     conflicts?: ConflictItem[] / budget_overage?: number / transport_options?:
+ *     TransportOption[]（自行内 gate_payload 投影、键可省沿 §7.2 同键先例；B22 KB
+ *     门行四键全部省略=缺省形态逐字节不变——KB 轮 verdict 仍 'has_hit'）。
+ *   - api.md v1.71（travel T3 批次 5 REST 实装批——本批日期 2027-01-01；钉定书
+ *     docs/research/travel-b5-interface-sheet-20270101.md §三 B9）：#49~#52 四端点后端实装
+ *     （POST /turns/{id}/intake、GET /threads/{id}/intake、GET|PUT /preferences/travel-intake）
+ *     + approval 端点 travel 分支 + regenerate 端点 travel 分支——**本文件零类型形状变更**
+ *     （批次 1 契约先行批 v1.66 已全量落型，本批后端实装逐型核对一致：ApprovalDecisionRequest
+ *     .selection? / TurnIntake 两形态 / IntakeSubmitRequest / IntakeSubmitData.status 两值
+ *     Literal / ThreadIntakeData 七键 / SseIntakeRequested·ResolvedEvent / RegenerateTurnRequest
+ *     .intake_overrides? / TravelIntakePreference〔ask_continue_enabled〕——DTO 逐型对照
+ *     app/schemas/turn.py + preferences.py 实装面），仅本登记行 hygiene〔v1.67 零类型变更
+ *     版次留行先例〕；前端消费仍归批次 6（IntakeSheet/TripApprovalSheet 组件零触碰）。
  *   - api.md v1.69（意图路由谓词化 + 落地寒暄 grounded 两阶段工单契约先行批——本批日期 2026-12-26；REQ-080/ADR-027；
  *     形状变更批=仅 StageExtra 四可省键；同批面=frontend-api.md v1.62 前端消费面登记）：StageExtra +has_request?: boolean /
  *     external_claim?: boolean（谓词判定留痕，仅 stage(rewrite,done) 携带、仅 LLM 输出含字段时携带——旧教形零键；
@@ -661,9 +678,9 @@ export interface ApprovalPreview {
   query_index: number
 }
 
-/** §2.5 v1.37 approval 投影四形态（非门轮键整体省略不置 null；v1.38 钉：status=canceled 的审批行 approval 键整体省略——审计留痕在 turn_approvals 表）：pending=待裁决（轮 status=awaiting_approval）/ approved=已裁决（含超时/系统收口，decided_by 区分）/ no_hit=web 直达轻量留痕 / shadow=shadow 观测态（previews 不投影） */
+/** §2.5 v1.37 approval 投影四形态（非门轮键整体省略不置 null；v1.38 钉：status=canceled 的审批行 approval 键整体省略——审计留痕在 turn_approvals 表）：pending=待裁决（轮 status=awaiting_approval）/ approved=已裁决（含超时/系统收口，decided_by 区分）/ no_hit=web 直达轻量留痕 / shadow=shadow 观测态（previews 不投影）。v1.72 增（REQ-079 批次 5 评审钉字 G1——travel trip_approval 门轮 pending travel 形态）：pending 成员 verdict 值域 +'budget'|'transport'|'conflict'（触发源留痕）+ 可选键 gate_kind/conflicts/budget_overage/transport_options（自行内 gate_payload 投影、键可省沿 §7.2 同键先例，travel 门轮 gate_kind 恒带；B22 KB 门行四键全部省略=缺省形态逐字节不变） */
 export type TurnApproval =
-  | { status: 'pending'; verdict: 'has_hit'; expires_at: IsoTimestamp; previews: ApprovalPreview[] }
+  | { status: 'pending'; verdict: 'has_hit' | 'budget' | 'transport' | 'conflict'; expires_at: IsoTimestamp; previews: ApprovalPreview[]; gate_kind?: 'trip_approval'; conflicts?: ConflictItem[]; budget_overage?: number; transport_options?: TransportOption[] }
   | { status: 'approved'; choice: ApprovalChoice; note?: string; decided_by: 'user' | 'timeout' | 'system' }
   | { status: 'no_hit'; verdict: 'no_hit' }
   | { status: 'shadow'; verdict: 'has_hit' | 'no_hit' }

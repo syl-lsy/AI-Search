@@ -35,6 +35,7 @@ plan 先例），节点内发 `stage(intake, done)` 配对。
 """
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -50,14 +51,20 @@ from app.agent.nodes.fast_rewrite import build_light_model
 from app.agent.observability import merge_config_metadata
 from app.agent.prompts import render_prompt, resolve_prompt
 from app.agent.structured_reasoning import unwrap_structured
+from app.agent.tools.registry import SearchChain
 from app.core.logger import AgentLog
 
 __all__ = [
+    "ASSIST_ASSUMPTION_MARKER",
     "DEFAULT_INTAKE_CONFIDENCE_FLOOR",
     "DEFAULT_INTAKE_FIELDS",
     "DEFAULT_INTAKE_RULES",
     "IntakeParseOutput",
+    "MISSING_DESTINATION_WRAPUP_MD",
+    "build_assist_brief",
+    "build_intake_requested_payload",
     "extract_l0",
+    "registry_version_of",
     "render_intake_prompt",
     "resolve_intake_config",
     "route_after_intake",
@@ -131,6 +138,30 @@ DEFAULT_INTAKE_RULES: dict[str, list[str]] = {
 
 #: L2 灰区单阈值内置缺省（nacos-config.md §3 :582 提案值 0.70；spec 缺键回落值）
 DEFAULT_INTAKE_CONFIDENCE_FLOOR: float = 0.70
+
+#: 「帮我建议」假设模式醒目标注锚（OQ-14——assumptions[] 醒目标注 + intake_resolved
+#: timeout_assist 帧 brief 同源；turn_service 事件面共享本常量防两源漂移）
+ASSIST_ASSUMPTION_MARKER = "帮我建议"
+
+#: assist 兜底占位值（确定性模板——显式标注为系统建议，非检索事实；T5-A 服务层
+#: timeout_assist 事件 brief 与节点复检共用）
+ASSIST_VALUE_PLACEHOLDER = "（帮我建议：系统兜底，待你确认调整）"
+
+#: 目的地键（assist 兜底跳过判据——目的地为空不可假设，OQ-14/G2）
+_DESTINATION_KEY = "destination"
+
+#: 「缺目的地未规划」收尾文案（G2 实施批评审钉字落地——确定性模板；轮 completed
+#: 非 degraded、不重问不死循环；话术归提示词线批次定稿，本批以代码常量承载）
+MISSING_DESTINATION_WRAPUP_MD = (
+    "## 缺目的地未规划\n\n"
+    "本轮未获得目的地信息——目的地为空时无法假设（反编造铁律），行程规划未进行。\n\n"
+    "- 已问询一轮未获目的地，按「提问后继续」超时兜底收尾（不再重复提问）；\n"
+    "- 请补充目的地后重新发起规划，出发地/日期等已收集信息将在线程 brief 中沿用。"
+)
+
+#: intake_requested fields[] 条目 type 缺省（注册表无 type 档——契约「档位/类型字面值
+#: 不在此钉」：MVP 全 string 字段面，required=tier1）
+_INTAKE_FIELD_DEFAULT_TYPE = "string"
 
 #: L0 抽取超时包络（评审 P2 清偿②——运行面 ReDoS 第二道防线）：extract_l0 经
 #: asyncio.to_thread+wait_for 执行，运营热更正则灾难回溯（validator 发布口静态
@@ -364,6 +395,102 @@ def _brief_compact(hit_fields: Mapping[str, Any], pending_count: int) -> str:
     )
 
 
+def registry_version_of(fields_registry: list[dict[str, Any]]) -> str:
+    """字段注册表代次指纹（brief.registry_version / intake_requested.registry_version
+    同源消费）：``f<条目数>@<md5 前 8 位>``——内容敏感（热更即换代）、跨进程可复算
+    （nacos-config.md :746 热更特例：在途挂起轮按挂起时快照判定）。"""
+    canonical = json.dumps(
+        [
+            [str(entry.get("key") or ""), int(entry.get("tier") or 0)]
+            for entry in fields_registry
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    return f"f{len(fields_registry)}@{digest}"
+
+
+def build_intake_requested_payload(
+    *,
+    fields_registry: list[dict[str, Any]],
+    brief: Mapping[str, Any],
+    missing_fields: list[str],
+    expires_at: str | None = None,
+) -> dict[str, Any]:
+    """intake_requested 帧载荷组装（api.md §7.2 :1202 条目形状）。
+
+    - fields[] 条目 {key, tier, type, required, value?, source?}——`value?/source?`
+      仅已解析字段携带（缺项条目省略两键，键可省沿 v1.12 先例）；present 条目
+      source 透传 brief 来源（extracted|user|assist）；
+    - missing_fields=缺项键清单（挂起判据投影）；registry_version 与 brief 同源；
+    - expires_at 仅「提问后继续」偏好开启时由调用方携带（关闭缺省键省略——OQ-14）。
+    """
+    raw_fields = brief.get("fields")
+    fields_map = raw_fields if isinstance(raw_fields, Mapping) else {}
+    entries: list[dict[str, Any]] = []
+    for entry in fields_registry:
+        key = str(entry.get("key"))
+        item: dict[str, Any] = {
+            "key": key,
+            "tier": int(entry.get("tier") or 3),
+            "type": _INTAKE_FIELD_DEFAULT_TYPE,
+            "required": int(entry.get("tier") or 3) == 1,
+        }
+        present = fields_map.get(key)
+        present_value = ""
+        if isinstance(present, Mapping):
+            present_value = str(present.get("value") or "").strip()
+        if present is not None and present_value:
+            item["value"] = str(present.get("value"))
+            # source 契约面（api.md §7.2 fields[] source="extracted"）：L0/L1 解析源
+            # 归一 extracted；user/assist（复检回挂轮透传）原样保留
+            source = str(present.get("source") or "")
+            item["source"] = (
+                source if source in ("user", "assist") else "extracted"
+            )
+        entries.append(item)
+    payload: dict[str, Any] = {
+        "fields": entries,
+        "missing_fields": list(missing_fields),
+        "registry_version": str(
+            brief.get("registry_version") or registry_version_of(fields_registry)
+        ),
+    }
+    if expires_at is not None:
+        payload["expires_at"] = str(expires_at)
+    return payload
+
+
+def build_assist_brief(
+    brief: Mapping[str, Any], missing_fields: list[str]
+) -> dict[str, Any]:
+    """「帮我建议」假设模式 brief 合并（OQ-14 超时收尾共享面——节点复检与 T5-A
+    服务层 timeout_assist 事件 brief 同源消费，防两源漂移）。
+
+    - 缺项 tier1 键（**目的地除外**——目的地为空不可假设）填占位值 + source=assist；
+    - assumptions[] 醒目标注（ASSIST_ASSUMPTION_MARKER 锚）；
+    - 原有字段/来源零触碰（user 提交值不被覆盖）。
+    """
+    merged = dict(brief)
+    fields = dict(merged.get("fields") or {})
+    assumptions = [str(a) for a in (merged.get("assumptions") or [])]
+    assisted: list[str] = []
+    for key in missing_fields:
+        if key == _DESTINATION_KEY or key in fields:
+            continue
+        fields[key] = {"value": ASSIST_VALUE_PLACEHOLDER, "source": "assist"}
+        assisted.append(key)
+    if assisted:
+        assumptions.append(
+            f"{ASSIST_ASSUMPTION_MARKER}兜底字段（超时自动收口，请复核调整）："
+            + "、".join(assisted)
+        )
+    merged["fields"] = fields
+    merged["assumptions"] = assumptions
+    return merged
+
+
 def _missing_fields_of(
     merged: dict[str, dict[str, Any]], fields_registry: list[dict[str, Any]], floor: float
 ) -> list[str]:
@@ -393,18 +520,151 @@ def _tier1_complete(
     ) or not any(int(f["tier"]) == 1 for f in fields_registry)
 
 
+def _has_execution_surface(config: RunnableConfig | None) -> bool:
+    """真件执行面判据（批次 2 既有缝口径——orchestrate/writer 同源）：
+    configurable.search_chain 为 SearchChain。关闸/无执行面（direct ainvoke/
+    单测直调）=批次 2 直通退化形态，挂点不接（G3：test_travel_stub_graphs
+    零改动保持绿的承载缝）。"""
+    configurable = (config or {}).get("configurable") or {}
+    return isinstance(configurable.get("search_chain"), SearchChain)
+
+
+def _entry_is_missing(entry: Any) -> bool:
+    """brief 字段条目缺值判据（复检面）：非 Mapping/空串值视为缺项（用户提交空串
+    不算已答——反编造）。"""
+    if not isinstance(entry, Mapping):
+        return True
+    return not str(entry.get("value") or "").strip()
+
+
+def _recheck_registry(
+    resume: Mapping[str, Any], current_registry: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """复检注册表取挂起时快照（K10 热更不回改在途表单）：intake_resume.registry_fields
+    在场且形态合法 → 快照代次；否则回落当前注册表（事件载荷缺席防御）。"""
+    snapshot = resume.get("registry_fields")
+    if isinstance(snapshot, list) and snapshot:
+        entries = [
+            {"key": str(item.get("key")), "tier": int(item.get("tier") or 3)}
+            for item in snapshot
+            if isinstance(item, Mapping) and item.get("key")
+        ]
+        if entries:
+            return entries
+    return current_registry
+
+
+async def _recheck_intake(
+    state: Mapping[str, Any],
+    config: RunnableConfig | None,
+    *,
+    resume: Mapping[str, Any],
+    fields_registry: list[dict[str, Any]],
+    floor: float,
+    spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """intake 复检（intake_resume 在场——submit 复检/超时兜底/regenerate 重规划共用）。
+
+    三臂（钉定书 §四.1/§四.6；OQ-14/G2）：
+    - 过门：tier1 齐 → 无挂起键，orchestrate 续跑（regenerate=全量重规划，D1 注入
+      缺失域由 orchestrate 分区承担）；
+    - 仍缺（用户提交驱动）：再挂 intake_action="await" + intake_requested 载荷
+      （行回 pending 重置归 TurnRunner open_intake——UNIQUE(turn_id) UPDATE 既有行）；
+    - timeout_assist：assist 兜底继续（目的地跳过）；**目的地空不可假设 →
+      「缺目的地未规划」completed 收尾**（intake_wrapup=True → route END 臂；
+      不重问不死循环不置 degraded）。
+
+    复检执行 TurnRunner 不发首 stage——节点自持 running/done 配对帧。
+    """
+    emit_stage("intake", "running")
+    brief = state.get("travel_brief")
+    brief = dict(brief) if isinstance(brief, Mapping) else {}
+    recheck_registry = _recheck_registry(resume, fields_registry)
+    fields = dict(brief.get("fields") or {})
+    missing = [
+        str(entry["key"])
+        for entry in recheck_registry
+        if int(entry.get("tier") or 3) == 1
+        and _entry_is_missing(fields.get(str(entry["key"])))
+    ]
+    timeout_assist = resume.get("timeout_assist") is True
+    brief["registry_version"] = str(
+        brief.get("registry_version") or registry_version_of(recheck_registry)
+    )
+    update: dict[str, Any] = {"travel_brief": brief}
+    if missing and timeout_assist and _DESTINATION_KEY in missing:
+        # G2 落地面：目的地空不可假设 → 轮「缺目的地未规划」completed 收尾
+        assumptions = [str(a) for a in (brief.get("assumptions") or [])]
+        assumptions.append(
+            "缺目的地未规划：目的地为空不可假设（超时兜底收尾，不重问）"
+        )
+        brief["assumptions"] = assumptions
+        brief["missing_fields"] = missing
+        update["intake_wrapup"] = True
+        update["answer_md"] = MISSING_DESTINATION_WRAPUP_MD
+        emit_stage("intake", "done")
+        return update
+    if missing and timeout_assist:
+        brief = build_assist_brief(brief, missing)
+        brief["complete"] = True
+        brief["missing_fields"] = missing
+        update["travel_brief"] = brief
+        emit_stage("intake", "done")
+        return update
+    if missing:
+        # 用户提交驱动复检仍缺 → 再挂（api.md §2.15 复检语义；非死循环——每轮
+        # 挂起由用户主动提交触发；防死循环收口仅 timeout_assist 臂）
+        brief["complete"] = False
+        brief["missing_fields"] = missing
+        update["travel_brief"] = brief
+        update["intake_action"] = "await"
+        update["intake_requested"] = build_intake_requested_payload(
+            fields_registry=recheck_registry,
+            brief=brief,
+            missing_fields=missing,
+        )
+        emit_stage("intake", "done")
+        return update
+    brief["complete"] = True
+    brief["missing_fields"] = []
+    update["travel_brief"] = brief
+    emit_stage("intake", "done")
+    return update
+
+
 async def travel_intake(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
     """travel_intake 真件节点（图 START 后首站；图前 stage(intake,running) 由
     TurnRunner 发布，节点内只发 done 配对帧）。
 
-    返回增量：``travel_brief``（快照）恒有；``answer_md`` 仅 non_travel 守门轮产出；
-    ``errors`` 仅解析失败轮产出（空列表零键——键可省先例）。
+    批次 5 双门（钉定书 §三 A2）：tier1 缺 + 执行面在场 → 置挂起信号
+    ``intake_action="await"`` + ``intake_requested`` 载荷（api.md §7.2 条目形状；
+    route_after_intake 挂点臂 → intake_wait 空操作终结，TurnRunner 落 awaiting +
+    turn_intakes 行）；intake_resume 在场 → 复检三臂（过门/再挂/超时兜底收尾）。
+    批次 2 直通退化形态保留为关闸/无执行面路径（G3：test_travel_stub_graphs
+    零改动保持绿）。
+
+    返回增量：``travel_brief``（快照）恒有；``answer_md`` 仅 non_travel 守门/缺目的
+    地收尾轮产出；``intake_action``/``intake_requested`` 仅挂起轮产出；``errors``
+    仅解析失败轮产出（空列表零键——键可省先例）。
     """
     ensure_not_canceled(config)
-    query = str(state.get("query") or "")
     spec = state.get("spec")
     spec = spec if isinstance(spec, Mapping) else {}
     fields_registry, rules, floor = resolve_intake_config(spec)
+    # 批次 5：复检通道（intake_resume 在场——确定性合并重检，零 L0/L1）
+    # 「在场」= 非空 Mapping（空 dict 是 TurnRunner 逐轮初态重置值——须按常规轮
+    # 走 L0/L1 抽取，不得误入复检臂）
+    resume = state.get("intake_resume")
+    if isinstance(resume, Mapping) and resume:
+        return await _recheck_intake(
+            state if isinstance(state, Mapping) else {},
+            config,
+            resume=resume,
+            fields_registry=fields_registry,
+            floor=floor,
+            spec=spec,
+        )
+    query = str(state.get("query") or "")
     errors: list[dict[str, Any]] = []
     # L0 抽取超时包络（评审 P2 清偿②——safety_check Stage A 同款三层防线的运行面
     # 一层：to_thread+wait_for。热更正则灾难回溯漏过 validator 发布口时不冻结事件
@@ -499,14 +759,31 @@ async def travel_intake(state: Any, config: RunnableConfig | None = None) -> dic
 
     merged: dict[str, dict[str, Any]] = {**l1_fields, **l0_fields}
     missing_fields = _missing_fields_of(merged, fields_registry, floor)
+    # 契约形状归一（评审 P1-A——data-model §1.24 / api.md §2.5 brief.fields 条目
+    # {value, source} 两键同形面，落库根修）：source 内部值 l0/l1 → extracted
+    # （user/assist 复检透传原样保留——build_intake_requested_payload :448 事件侧
+    # 同谓词）、confidence 内部键剥离（L2 灰区判定面已消费完毕——上方
+    # _missing_fields_of/_tier1_complete 均在原始 merged 上判定）。归一后的
+    # contract_fields 为 turn_intakes.brief 列 / intake_requested 帧 / 复检 state
+    # 的单一事实源，下游读取面（REST 投影/ThreadIntakeBrief 校验）零 l0/l1 形态
+    contract_fields: dict[str, dict[str, Any]] = {}
+    for key, entry in merged.items():
+        source = str(entry.get("source") or "")
+        contract_fields[str(key)] = {
+            "value": entry.get("value"),
+            "source": source if source in ("user", "assist") else "extracted",
+        }
     brief: dict[str, Any] = {
         "intent": intent,
-        "fields": merged,
+        "fields": contract_fields,
         "missing_fields": missing_fields,
         "assumptions": assumptions,
         "complete": _tier1_complete(merged, fields_registry, floor),
         "parse_ok": parse_ok,
         "l0_only": not pending_tier1,
+        # 批次 5 落库形态必带注册表版本（ARCH §4.4「brief 携带 registry_version」
+        # 批次 5 登记注；turn_intakes.brief/intake_requested 帧同源）
+        "registry_version": registry_version_of(fields_registry),
     }
 
     emit_stage("intake", "done")
@@ -515,14 +792,35 @@ async def travel_intake(state: Any, config: RunnableConfig | None = None) -> dic
         # PRD A67 末条：不进规划管道（route_after_intake 条件边直达 END——orchestrate/
         # conflict/write 结构性不出现）；守门文案经 answer_md 走正常 completed 终态。
         update["answer_md"] = NON_TRAVEL_GUARD_REPLY
+    elif missing_fields and _has_execution_surface(config):
+        # 批次 5 intake 门挂点（A2）：tier1 缺 + 执行面在场 → 挂起信号 + 载荷组装
+        # （TurnRunner 消费 final_state 落 turn_intakes 行 + 发布 intake_requested；
+        # 关闸/无执行面=批次 2 直通退化——G3 保持绿承载缝）
+        update["intake_action"] = "await"
+        update["intake_requested"] = build_intake_requested_payload(
+            fields_registry=fields_registry,
+            brief=brief,
+            missing_fields=missing_fields,
+        )
     if errors:
         update["errors"] = errors
     return update
 
 
 def route_after_intake(state: Any) -> str:
-    """travel_intake 出条件边：non_travel 直达 END（不进规划管道——PRD A67 末条），
-    其余进 travel_orchestrate（批次 2 直通形态含缺项轮——挂起门归批次 5）。"""
+    """travel_intake 出条件边（批次 5 三叉扩，钉定书 §三 A1）：
+
+    - non_travel 或缺目的地收尾轮（intake_wrapup）→ END（不进规划管道——PRD A67
+      末条 / OQ-14 G2「缺目的地未规划」completed 收尾同臂）；
+    - intake_action="await"（tier1 缺 + 执行面挂点）→ ``intake_wait`` 空操作终结
+      （先例 kb_gate approval_wait——图自然 END，TurnRunner 落 awaiting + 载荷后
+      协程释放，两阶段执行）；
+    - 过门 → travel_orchestrate（批次 2 直通形态含缺项轮保持：无执行面路径无
+      挂起信号——G3 逐字节）。"""
     brief = state.get("travel_brief")
     intent = str(brief.get("intent") or "new_trip") if isinstance(brief, Mapping) else "new_trip"
-    return END if intent == "non_travel" else "travel_orchestrate"
+    if intent == "non_travel" or state.get("intake_wrapup"):
+        return END
+    if str(state.get("intake_action") or "") == "await":
+        return "intake_wait"
+    return "travel_orchestrate"

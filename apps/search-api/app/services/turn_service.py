@@ -83,8 +83,15 @@ from app.db.models import (
     TurnEvent,
     TurnFeedback,
     TurnImage,
+    TurnIntake,
 )
-from app.db.models.approval import APPROVAL_CHOICES, GATE_PAYLOAD_SCHEMA_VERSION
+from app.db.models.approval import (
+    APPROVAL_CHOICES,
+    GATE_PAYLOAD_SCHEMA_VERSION,
+    TRIP_APPROVAL_CHOICES,
+    TRIP_GATE_KIND,
+    TRIP_GATE_PAYLOAD_SCHEMA_VERSION,
+)
 from app.db.session import get_session_factory
 from app.services import vision_service
 from app.agent.vision_note import build_vision_note_block
@@ -122,6 +129,11 @@ from app.utils.history_recall import (
     HISTORY_RECALL_RECENT_ANSWER_CHARS,
     extract_answer_skeleton,
 )
+from app.agent.nodes.travel_intake import (
+    build_assist_brief,
+    resolve_intake_config,
+)
+from app.agent.nodes.travel_orchestrate import _assemble_plan
 from app.agent.memory.short_memory import (
     ADR_M3_ANSWER_HEAD_CHARS,
     history_window_from_messages,
@@ -176,6 +188,18 @@ AWAITING_APPROVAL_STATUS = "awaiting_approval"
 APPROVAL_TIMEOUT_CHOICE = "both"
 APPROVAL_TIMEOUT_DECIDED_BY = "timeout"
 
+# travel 批次 5 双门常量（钉定书 §四；配置三分法——纯逻辑/缺省值面）：
+# travel.approval.on_timeout 值域 {cancel}（红线=裁决门禁止静默放行，nacos-config
+# validator 枚举校验在位——运行面第二道防线回落 cancel）；timeout_s 钉值 600；
+# travel.intake.ask_continue_timeout_s 缺省 300（OQ-14「提问后继续」开启窗）。
+TRAVEL_APPROVAL_ON_TIMEOUT = "cancel"
+TRAVEL_APPROVAL_TIMEOUT_S = 600
+TRAVEL_INTAKE_ASK_CONTINUE_TIMEOUT_S = 300
+
+#: OQ-16 域序（K9 map 键序——四域卡 list 注入顺序；TRAVEL_ROLES agent 面常量的
+#: services 侧镜像，防 nodes→services 反向 import）
+TRAVEL_DOMAIN_ORDER = ("transport", "hotel", "attraction", "dining")
+
 
 def _classify_repeat_decision(
     *,
@@ -212,6 +236,247 @@ def _resolve_on_timeout(hitl_section: Mapping[str, Any] | None) -> str:
     （与 _floor_params 同型兜底判读）。"""
     value = (hitl_section or {}).get("on_timeout") if isinstance(hitl_section, Mapping) else None
     return value if value in ("hybrid", "cancel") else "hybrid"
+
+
+# ---- travel 批次 5 双门纯逻辑 helpers（钉定书 §四.1/§四.3/§四.6——纯函数零 IO，
+# ---- unit 直测面 test_travel_gate_service.py）----
+
+
+def _resolve_gate_kind(gate_payload: Any) -> str:
+    """审批行 gate_payload.kind 行级判读（K6——「仅 gate_kind=trip_approval 轮合法」
+    的落地载体）：``"kb"|"trip_approval"|"unknown"``。None/无 kind 键=B22 KB 形态
+    （kind 键可省——api.md §7.2 键可省先例）；未知 kind=脏数据（decide 面防御 400001）。
+    """
+    if not isinstance(gate_payload, Mapping):
+        return "kb"
+    kind = gate_payload.get("kind")
+    if kind is None:
+        return "kb"
+    return "trip_approval" if kind == TRIP_GATE_KIND else "unknown"
+
+
+def _classify_resume_payload(payload: Mapping[str, Any]) -> str:
+    """resume R30 分派表（K5 批次 5 第一优先实现缝——钉定书 §四.6 硬钉）：
+
+    现行单值相等判读会把 travel v2 载荷落 failed，必须扩 kind/schema_version 分派：
+    - ``v1 ∧ 无 kind ∧ 非 audit`` → "kb"（B22 形态既有路径逐字节）；
+    - ``v2 ∧ kind=="trip_approval"`` → "trip_approval"（travel 重建链）；
+    - 其余组合 → "unknown"（``_fail_resumed_payload`` 500001「读不懂不猜」R30）。
+    """
+    version = payload.get("schema_version")
+    kind = payload.get("kind")
+    if version == GATE_PAYLOAD_SCHEMA_VERSION and kind is None and payload.get("form") != "audit":
+        return "kb"
+    if version == TRIP_GATE_PAYLOAD_SCHEMA_VERSION and kind == TRIP_GATE_KIND:
+        return "trip_approval"
+    return "unknown"
+
+
+class _ApprovalGateAlreadyResolvedError(Exception):
+    """open_approval 幂等防撞信号（内部流程异常，非 REST 错误面）：
+
+    同 turn 审批行已存在且**非 pending**（approved/expired/canceled/shadow/no_hit）
+    ——唯一约束 ``uq_turn_approvals_turn`` 只是最后防线：不得靠 INSERT 撞约束暴露，
+    也不得覆写既有裁决行。open_approval 在动 turns 状态前即上抛本信号；挂起收口方
+    （``_finish_awaiting`` / ``_finish_trip_approval_awaiting``）捕获后按既有裁决语义
+    处理（可续跑→重进阶段 2 重建链；取消→canceled 终态；审计态=不变式破坏）。
+    """
+
+    def __init__(
+        self,
+        *,
+        status: str,
+        choice: str | None,
+        decided_by: str | None,
+        gate_payload: dict[str, Any] | None,
+    ) -> None:
+        super().__init__(
+            f"approval row already exists and is not pending: status={status!r} choice={choice!r}"
+        )
+        self.status = status
+        self.choice = choice
+        self.decided_by = decided_by
+        self.gate_payload = gate_payload
+
+
+def _validate_travel_decision(
+    *,
+    gate_kind: str,
+    choice: str,
+    selection: str | None,
+    gate_payload: Any,
+) -> None:
+    """travel 批次 5 choice×selection 校验矩阵（api.md §2.13 :482 逐字——合法 None
+    返回，违规 raise BadRequestException 400001）：
+
+    - **跨模式混用一律 400001**：KB 门轮（kind=None）提交 travel 三值、travel 门轮
+      提交 B22 四值同落本码；KB 门轮携带 selection→400001（B22 门轮请求体形状逐字
+      节不变 G3）；unknown kind=脏数据防御 400001；
+    - travel 门：``adjust``→selection 必填 ∧ ∈ ``gate_payload.transport_options[].
+      option_id``；``approve|cancel`` 携带 selection→400001。
+    """
+    if gate_kind == "kb":
+        if choice not in APPROVAL_CHOICES or selection is not None:
+            raise BadRequestException(
+                "审批选项非法",
+                detail=(
+                    f"KB 门轮 choice={choice!r} ∉ {APPROVAL_CHOICES} 或携带 selection"
+                    "（跨模式混用一律 400001——api.md §2.13）"
+                ),
+            )
+        return
+    options: list[str] = []
+    if isinstance(gate_payload, Mapping):
+        raw_options = gate_payload.get("transport_options")
+        if isinstance(raw_options, list):
+            options = [
+                str(entry.get("option_id"))
+                for entry in raw_options
+                if isinstance(entry, Mapping) and entry.get("option_id") is not None
+            ]
+    if choice not in TRIP_APPROVAL_CHOICES or selection is not None and choice != "adjust":
+        raise BadRequestException(
+            "审批选项非法",
+            detail=(
+                f"trip_approval 门轮 choice={choice!r} ∉ {TRIP_APPROVAL_CHOICES}"
+                " 或非 adjust 携带 selection（api.md §2.13 travel 形态）"
+            ),
+        )
+    if choice == "adjust":
+        if not selection:
+            raise BadRequestException(
+                "缺少 selection",
+                detail="choice=adjust 时 selection 必填（transport_options[].option_id）",
+            )
+        if selection not in options:
+            raise BadRequestException(
+                "selection 不在可选方案域",
+                detail=f"selection={selection!r} ∉ transport_options[].option_id（{options}）",
+            )
+
+
+def _normalize_intake_value(value: Any) -> Any:
+    """intake 答案值归一（brief.fields[].value 落库面 + 幂等比较面）：
+    number → str（brief 值形态 string 主导）；string/string[] 原样。"""
+    if isinstance(value, bool):  # bool 不入 number 域（Strict 同构防线）
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    return value
+
+
+def _validate_intake_payload(
+    *,
+    answers: dict[str, Any],
+    assist_fields: list[str],
+    key_domain: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """intake 提交校验（服务层第二道——pydantic 第一道之外，api.md §2.15 逐字）：
+
+    - answers 键 ⊆ 注册表键域（键域按该轮挂起时 registry_version 代次——调用方供料）；
+    - 值 ∈ ``string|number|string[]``（bool 拒收——Strict 同构）；
+    - assist_fields 同域；两键集交集必须空。违规→BadRequestException（400001）。
+    返回归一后 (answers, assist_fields)。
+    """
+    for key, value in answers.items():
+        if key not in key_domain:
+            raise BadRequestException(
+                "answers 键不在字段注册表",
+                detail=f"answers[{key!r}] ∉ 注册表键域（{sorted(key_domain)}）",
+            )
+        if isinstance(value, bool) or not isinstance(value, (str, int, float, list)):
+            raise BadRequestException(
+                "answers 值类型非法",
+                detail=f"answers[{key!r}] 值类型 {type(value).__name__} ∉ string|number|string[]",
+            )
+        if isinstance(value, list) and not all(isinstance(item, str) for item in value):
+            raise BadRequestException(
+                "answers 数组值类型非法",
+                detail=f"answers[{key!r}] 数组元素须全为 string",
+            )
+    for key in assist_fields:
+        if key not in key_domain:
+            raise BadRequestException(
+                "assist_fields 键不在字段注册表",
+                detail=f"assist_fields[{key!r}] ∉ 注册表键域（{sorted(key_domain)}）",
+            )
+    overlap = sorted(set(answers) & set(assist_fields))
+    if overlap:
+        raise BadRequestException(
+            "assist_fields 与 answers 交集必须为空",
+            detail=f"assist_fields ∩ answers = {overlap}（api.md §2.15）",
+        )
+    normalized = {str(key): _normalize_intake_value(value) for key, value in answers.items()}
+    return normalized, [str(key) for key in assist_fields]
+
+
+def _intake_submission_matches_brief(
+    *, answers: dict[str, Any], assist_fields: list[str], brief: Mapping[str, Any]
+) -> bool:
+    """intake 幂等判读（api.md §2.15「同载荷深比较相等」的行载体重建面）：已合并
+    brief 中 answers 键=source user 且值一致、assist_fields 键=source assist 即视为
+    同载荷重复提交（brief 是提交合并的确定性结果源——TURN_INTAKES 行同形）。"""
+    fields = brief.get("fields")
+    if not isinstance(fields, Mapping):
+        return False
+    if not answers and not assist_fields:
+        # 空载荷（两键皆缺）恒异载荷（api.md §2.15「异载荷→409008」——原始载荷非空
+        # 时空载荷属异载荷，已收口行空载荷重复提交不判同载荷；pending 轮零答案提交
+        # 是首趟合法路径，不经过本判读面）
+        return False
+    for key, value in answers.items():
+        entry = fields.get(key)
+        if not isinstance(entry, Mapping) or entry.get("source") != "user":
+            return False
+        if _normalize_intake_value(entry.get("value")) != _normalize_intake_value(value):
+            return False
+    for key in assist_fields:
+        entry = fields.get(key)
+        if not isinstance(entry, Mapping) or entry.get("source") != "assist":
+            return False
+    return True
+
+
+def _contract_intake_brief(brief: Mapping[str, Any] | None) -> dict[str, Any]:
+    """turn_intakes.brief 列载荷 → 契约形状归一（data-model §1.24 / api.md §2.5/§2.16
+    「fields 条目 {value, source}」同形面——读取/发布统一出口）：
+
+    - ``source`` 内部值 ``"l0"/"l1"`` → ``"extracted"``（L0/L1 自原问题抽取的契约
+      三值形态；与节点事件侧 build_intake_requested_payload :448 同谓词——user/assist
+      原样保留）；
+    - ``confidence`` 内部键剥离（列契约形状不含——节点 L2 灰区判定面为内部消费）。
+
+    防御性浅拷贝：非 Mapping 条目原样透传（不伪造键）；brief 非 Mapping → 空字典。
+    """
+    raw = dict(brief) if isinstance(brief, Mapping) else {}
+    fields_raw = raw.get("fields")
+    if isinstance(fields_raw, Mapping):
+        fields: dict[str, Any] = {}
+        for key, entry in fields_raw.items():
+            if not isinstance(entry, Mapping):
+                fields[str(key)] = entry
+                continue
+            source = str(entry.get("source") or "")
+            fields[str(key)] = {
+                "value": entry.get("value"),
+                "source": source if source in ("user", "assist") else "extracted",
+            }
+        raw["fields"] = fields
+    return raw
+
+
+def domain_cards_map_to_list(cards_map: Any) -> list[dict[str, Any]]:
+    """OQ-16 读侧形状转换（K9 双形状——DB 列=按域 map、state 键=list[dict] 条目带
+    domain 键；data-model v1.49 :5「形状有意不同」）：map→list 注入，缺席/空域/畸形
+    域跳过（=缺失域，orchestrate 分区重派）。"""
+    if not isinstance(cards_map, Mapping):
+        return []
+    entries: list[dict[str, Any]] = []
+    for domain in TRAVEL_DOMAIN_ORDER:
+        card = cards_map.get(domain)
+        if isinstance(card, Mapping) and card:
+            entries.append({"domain": domain, "status": "ok", "card": dict(card)})
+    return entries
 
 
 def _note_limit(hitl_section: Mapping[str, Any] | None) -> int:
@@ -946,6 +1211,25 @@ async def get_turn_detail(
                 "expires_at": approval_row.expires_at.isoformat(),
                 "previews": approval_row.previews or [],
             }
+            # G1 钉字（api.md §2.5 v1.72 travel pending 形态——本批评审钉字落地）：
+            # trip_approval 门行增判别键 gate_kind + 冲突摘要三可选键（自行内
+            # gate_payload 投影，键可省沿 §7.2 同键先例）；KB 门行 gate_payload
+            # 缺省/无 kind 键 = 缺省形态逐字节不变。verdict 值域 travel 三值
+            # budget|transport|conflict 由行值原样透传（open_approval :3140 实态）。
+            gate_payload = approval_row.gate_payload
+            if (
+                isinstance(gate_payload, Mapping)
+                and gate_payload.get("kind") == TRIP_GATE_KIND
+            ):
+                approval_projection["gate_kind"] = TRIP_GATE_KIND
+                conflicts = gate_payload.get("conflicts")
+                if isinstance(conflicts, list) and conflicts:
+                    approval_projection["conflicts"] = conflicts
+                if gate_payload.get("budget_overage") is not None:
+                    approval_projection["budget_overage"] = gate_payload["budget_overage"]
+                options = gate_payload.get("transport_options")
+                if isinstance(options, list) and options:
+                    approval_projection["transport_options"] = options
         elif row_status in ("approved", "expired"):
             approved_form: dict[str, Any] = {
                 "status": "approved",
@@ -959,6 +1243,57 @@ async def get_turn_detail(
             approval_projection = {
                 "status": row_status,
                 "verdict": approval_row.verdict,
+            }
+    # travel intake 两形态投影（api.md §2.5 :297-299 v1.66——非 intake 轮键整体省略
+    # 不置 null；**与 approval 二键互斥回填**：intake 行在场即抑制 approval 投影
+    # 〔同一轮至多一类挂起载体——载体互斥契约〕）：
+    # - pending（轮 awaiting+载体=turn_intakes 行）：{status, brief, missing_fields,
+    #   requested_at} + expires_at 仅偏好开启携带（行 expires_at 非 NULL——关闭缺省
+    #   NULL 键省略沿 v1.12 先例，OQ-14）；
+    # - 已收口：{status 四值, intent, brief, resolved_at}——canceled 行契约形态未列
+    #   同按省略承载（镜像 approval canceled 省略口径）。
+    intake_row_detail = (
+        await session.scalars(
+            select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+        )
+    ).first()
+    intake_projection: dict[str, Any] | None = None
+    if intake_row_detail is not None:
+        # 二键互斥（挂起载体语义——api.md §2.5「同一轮至多一类挂起载体：trip_approval
+        # 门轮投影 approval、intake 门轮投影 intake」）：仅 intake 行 **pending**（轮
+        # 当前挂起载体=intake）时抑制 approval 投影。已收口/审计行与 trip_approval
+        # 门挂起并存合法（travel 双门链 §7.4——同一轮先 intake 后 trip_approval：
+        # intake answered/passthrough 行留档 + trip 门 pending），此时 approval 挂起
+        # 形态照常投影、intake 出已收口形态（评审 P1 载体互斥钉正——按行生命周期
+        # 无条件抑制会把 trip 门轮的 approval 投影整体抹掉）
+        if intake_row_detail.status == "pending":
+            approval_projection = None
+            intake_projection = {
+                "status": "pending",
+                "brief": _contract_intake_brief(intake_row_detail.brief),
+                "missing_fields": intake_row_detail.missing_fields or [],
+                "requested_at": (
+                    intake_row_detail.requested_at.isoformat()
+                    if intake_row_detail.requested_at
+                    else None
+                ),
+            }
+            if intake_row_detail.expires_at is not None:
+                intake_projection["expires_at"] = intake_row_detail.expires_at.isoformat()
+        else:
+            # 已收口形态（api.md §2.5 v1.66 逐字——status 四值 answered|assisted|
+            # passthrough|canceled 显式含 canceled：挂起中轮被取消收口的行同样投影
+            # （resolved_at 由 _cancel_awaiting_turn 同事务落值）；intent 为解析留痕
+            # OQ-10）
+            intake_projection = {
+                "status": intake_row_detail.status,
+                "intent": intake_row_detail.intent,
+                "brief": _contract_intake_brief(intake_row_detail.brief),
+                "resolved_at": (
+                    intake_row_detail.resolved_at.isoformat()
+                    if intake_row_detail.resolved_at
+                    else None
+                ),
             }
     # M4 批次 3（REQ-025，api.md §2.5 v1.49 `attached_images` 四键投影）：按
     # position 升序（前端按数组序渲染；四键无 position）。**无图轮键整体省略**
@@ -1113,6 +1448,7 @@ async def get_turn_detail(
         finished_at=turn.finished_at,
         awaiting_ms=awaiting_ms,
         approval=approval_projection,
+        intake=intake_projection,
         errors=errors_projection,
         artifacts=artifacts_projection,
         attached_images=attached_images,
@@ -1192,6 +1528,25 @@ async def seed_seq_from_db() -> None:
 _thread_scheduler: ThreadScheduler | None = None
 
 
+def _default_ask_continue_provider(user_id: str) -> Any:
+    """「提问后继续」偏好供料缝生产装配（钉定书 §四.4 集成装配——B3 端点批接线，
+    评审 P1 清偿）：返回 ``async (user_id) -> bool`` 闭包。懒 import
+    PreferenceService 防装配期循环依赖（_default_activity_hook 同款先例）；短事务
+    自持（调用即开短会话查询即关——偏好行读单键）；provider 内异常由
+    ThreadScheduler._ask_continue_enabled 统一 fail-open 视同关闭。模块级函数
+    （非嵌套）——集成测试直取断言默认装配缝（评审用例要求）。"""
+
+    async def _resolve(user_id: str) -> bool:
+        from app.services.preference_service import PreferenceService
+
+        async with get_session_factory()() as session:
+            return await PreferenceService(session).get_travel_intake_ask_continue(
+                user_id
+            )
+
+    return _resolve(user_id)
+
+
 def start_thread_scheduler(*, bus: EventBus | None = None) -> ThreadScheduler:
     """启动 ThreadScheduler 并注册进程级持有者（main.py lifespan 调用；B2 接线）。
 
@@ -1213,6 +1568,7 @@ def start_thread_scheduler(*, bus: EventBus | None = None) -> ThreadScheduler:
             bus=bus if bus is not None else get_event_bus(),
             checkpointer_provider=get_checkpointer,
             activity_hook=_default_activity_hook,
+            ask_continue_provider=_default_ask_continue_provider,
         )
     return _thread_scheduler
 
@@ -1524,6 +1880,7 @@ class ThreadScheduler:
         checkpointer_provider: Any = None,
         memory_service_factory: Any = None,
         activity_hook: Any = None,
+        ask_continue_provider: Any = None,
     ) -> None:
         self._bus = bus
         self._session_factory = (
@@ -1560,6 +1917,10 @@ class ThreadScheduler:
         # 进程内取消标志：turn_id → cancel_reason（user|superseded|rolled_back）；
         # 图循环在每个事件边界 pop 感知（B2 桩图节点间即边界；B3 guards 同语义实装）
         self._cancel_flags: dict[str, str] = {}
+        # 挂起开行遇既有已裁决审批行的续跑防重入集合（幂等防线——open_approval
+        # 上抛 _ApprovalGateAlreadyResolvedError 后按既有裁决重进阶段 2；同 turn
+        # 重入第二次即停手判不变式破坏，防死循环）
+        self._gate_redispatch_guards: set[str] = set()
         # 线程级变更信号：run_turn 终态/取消/出队时 set，等待者即时唤醒
         # （DB 是启动条件的事实源，event 仅延迟优化——clear 竞态无害，有 0.2s 兜底轮询）
         self._thread_events: dict[str, asyncio.Event] = {}
@@ -1588,6 +1949,18 @@ class ThreadScheduler:
         # 字段行如实钉注）。override 轮门判定被跳过、无 turn_approvals 行，
         # 与 B22 审批面结构性互斥。
         self._hitl_overrides: dict[str, dict[str, str | None]] = {}
+        # travel 批次 5「提问后继续」偏好供料缝（钉定书 §四.4 注入缝——挂起路径
+        # open_intake expires_at 写入判据/collect intake 臂收口判据消费）：provider
+        # 签名 ``async (user_id) -> bool``；缺省 None→False（关闭态=一直挂起=现状
+        # 语义，fail-open 与 G3 同向）；集成装配（provider 接 PreferenceService）
+        # 随 B3 端点批接线。查询异常视同关闭（fail-open 不阻塞挂起）。
+        self._ask_continue_provider = ask_continue_provider
+        # travel regenerate D1 组合判据种子（钉定书附 D1 建议钉法——进程内捕获，
+        # _hitl_overrides 同款先例：服务重启丢 → 回落全量重规划 fail-safe）：
+        # turn_id ∈ seeds=「regenerate 提交时 status='failed' ∧ 域卡在档」→ 重规划
+        # 注入域卡只重派缺失域；completed/degraded 的 regenerate=四域全量重跑不注入
+        # （登记在 regenerate_turn 请求事务后、消费在 _execute_turn travel_replan）。
+        self._travel_replan_failed_seeds: set[str] = set()
 
     # ---- 抢占标记维护（裁决 A：清除点见 _preempt_turns 注释）----
 
@@ -2052,6 +2425,28 @@ class ThreadScheduler:
         user_uuid = _uuid_or_404(user_id, "user")
         requested = requested_at if requested_at is not None else datetime.now(UTC)
         async with self._session_factory() as session:
+            # 幂等防线（防御层——唯一约束 uq_turn_approvals_turn 只做最后防线，不做
+            # 第一道）：先查同 turn 既有审批行按行态分派：
+            # - 已裁决/审计行（approved/expired/canceled/shadow/no_hit）→ 不覆写既有
+            #   裁决、不翻转轮状态，上抛内部信号由挂起收口方按既有裁决语义收口；
+            # - pending → 复用既有行原位更新（下方 UPDATE，禁二次 INSERT）；
+            # - 无行 → 既有 INSERT 形态逐字节。
+            existing = (
+                await session.scalars(
+                    select(TurnApproval).where(TurnApproval.turn_id == turn_uuid)
+                )
+            ).first()
+            if existing is not None and existing.status != "pending":
+                raise _ApprovalGateAlreadyResolvedError(
+                    status=str(existing.status),
+                    choice=existing.choice,
+                    decided_by=existing.decided_by,
+                    gate_payload=(
+                        dict(existing.gate_payload)
+                        if isinstance(existing.gate_payload, Mapping)
+                        else None
+                    ),
+                )
             stmt = (
                 update(Turn)
                 .where(
@@ -2067,18 +2462,102 @@ class ThreadScheduler:
                     "open_approval 前置不满足：turn 不在 running 态"
                     f"（turn_id={turn_id}）——门开行只能从阶段 1 图执行中进入"
                 )
-            session.add(
-                TurnApproval(
-                    turn_id=turn_uuid,
-                    status="pending",
-                    verdict=verdict,
-                    hits_summary=hits_summary,
-                    previews=previews,
-                    gate_payload=gate_payload,
-                    requested_at=requested,
-                    expires_at=expires_at,
+            if existing is None:
+                session.add(
+                    TurnApproval(
+                        turn_id=turn_uuid,
+                        status="pending",
+                        verdict=verdict,
+                        hits_summary=hits_summary,
+                        previews=previews,
+                        gate_payload=gate_payload,
+                        requested_at=requested,
+                        expires_at=expires_at,
+                    )
                 )
+            else:
+                # 复用既有 pending 行（一轮一行——UNIQUE(turn_id) 禁 INSERT 第二行）
+                existing.verdict = verdict
+                existing.hits_summary = hits_summary
+                existing.previews = previews
+                existing.gate_payload = gate_payload
+                existing.requested_at = requested
+                existing.expires_at = expires_at
+                existing.choice = None
+                existing.note = None
+                existing.decided_by = None
+                existing.responded_at = None
+            await session.commit()
+        return {"turn_id": turn_id, "turn_status": AWAITING_APPROVAL_STATUS}
+
+    async def open_intake(
+        self,
+        turn_id: str,
+        *,
+        user_id: str,
+        intent: str,
+        brief: dict[str, Any],
+        missing_fields: list[str],
+        expires_at: datetime | None,
+        requested_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """intake 门开行（TurnRunner 阶段 1 travel_intake 挂点后调用——对称
+        open_approval 形态，钉定书 §四.6）：
+
+        - turns.status → `awaiting_approval`（条件 UPDATE WHERE status='running'
+          ——挂起态复用零新状态值，载体=turn_intakes 行；violation 是内部不变式
+          破坏，RuntimeError 不进契约错误面）；
+        - turn_intakes 行落 pending（UNIQUE(turn_id) 一轮一行——**复检回挂=UPDATE
+          既有行**（brief/missing_fields/requested_at/expires_at/resolved_at 同步
+          重置，K7）；首趟挂起=INSERT）；expires_at=偏好开启 now()+ask_continue_
+          timeout_s / 关闭缺省 NULL（OQ-14——NULL 行不进超时扫描判据）；
+        - 同事务时序注（§1.20 :650 同款）：turns 置 awaiting 与 intake 行写入同一
+          事务同一 commit——异常即整体回滚，零半开态。
+        """
+        turn_uuid = _uuid_or_404(turn_id, "turn")
+        user_uuid = _uuid_or_404(user_id, "user")
+        requested = requested_at if requested_at is not None else datetime.now(UTC)
+        async with self._session_factory() as session:
+            stmt = (
+                update(Turn)
+                .where(
+                    Turn.id == turn_uuid,
+                    Turn.user_id == user_uuid,
+                    Turn.status == "running",
+                )
+                .values(status=AWAITING_APPROVAL_STATUS)
             )
+            result = cast(Any, await session.execute(stmt))
+            if result.rowcount == 0:
+                raise RuntimeError(
+                    "open_intake 前置不满足：turn 不在 running 态"
+                    f"（turn_id={turn_id}）——intake 挂起只能从图执行中进入"
+                )
+            row = (
+                await session.scalars(
+                    select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                )
+            ).first()
+            if row is None:
+                session.add(
+                    TurnIntake(
+                        turn_id=turn_uuid,
+                        status="pending",
+                        intent=str(intent),
+                        brief=dict(brief),
+                        missing_fields=list(missing_fields),
+                        requested_at=requested,
+                        expires_at=expires_at,
+                    )
+                )
+            else:
+                row.status = "pending"
+                row.intent = str(intent)
+                row.brief = dict(brief)
+                row.missing_fields = list(missing_fields)
+                row.requested_at = requested
+                row.expires_at = expires_at
+                row.resolved_at = None
             await session.commit()
         return {"turn_id": turn_id, "turn_status": AWAITING_APPROVAL_STATUS}
 
@@ -2089,26 +2568,25 @@ class ThreadScheduler:
         user_id: str,
         choice: str,
         note: str | None = None,
+        selection: str | None = None,
     ) -> dict[str, Any]:
         """用户裁决（api.md §2.13）：条件 UPDATE 先到先得 + 幂等判读。
 
+        批次 5 travel 形态（钉定书 §四.3）：`gate_kind` 行级判读（载体=审批行
+        gate_payload.kind——K6）分派 choice 值域：KB 门轮四值逐字节现状；trip_approval
+        门轮三值 approve|adjust|cancel + `selection`（adjust 必填∧∈transport_options
+        域）；跨模式混用一律 400001（B22 门轮请求体形状逐字节不变 G3——不传 selection
+        的既有调用行为零变化）。travel `cancel`=轮终态 canceled(cancel_reason=user)
+        +done 帧关通道（§7.4 travel 序列——approve/adjust=续跑，cancel=收口不恢复）。
+
         - 归属校验（id+user 双条件 → 404001，不泄漏存在性，cancel_turn 同款）；
-        - choice 防御性校验（400001——REST 面 pydantic Literal 为第一道，本层为
-          程序化调用方的第二道）；note ≤ hitl.note_max_chars（服务层真实消费键值，
-          缺省 500、值域 100~1000——评审遗留④批次 5 清偿；pydantic 边界取值域
-          上界 1000 为宽防线）；
-        - **条件 UPDATE**（`WHERE status='awaiting_approval'`，沿 regenerate
-          rowcount 守卫先例）：并发裁决/超时扫描共用 turns 行锁串行化（R37 先到
-          先得）——rowcount==1 即赢方，落审批行 approved + 轮置 running；
-        - rowcount==0：轮已不在 awaiting——按 `_classify_repeat_decision` 判读已
-          记录裁决：同 choice 且 decided_by=user → 幂等成功（`idempotent=true`，
-          REST 面映射 200）；其余（异 choice / 超时·取消收口后 / 无审批行）→
-          409008。
+        - choice 域校验按门轮 kind 分派（400001——REST 面 pydantic Literal 为第一
+          道，本层为程序化调用方第二道 + 行级 kind 判读）；note ≤ hitl.note_max_chars；
+        - **条件 UPDATE**（`WHERE status='awaiting_approval'`）：approve/adjust→
+          running（阶段 2 恢复）；cancel→canceled 终态。rowcount==1 赢方落审批行；
+        - rowcount==0：轮已不在 awaiting——`_classify_repeat_decision` 判读（travel
+          三值同 choice 等值幂等、selection 不参与——契约「同 choice」逐字）。
         """
-        if choice not in APPROVAL_CHOICES:
-            raise BadRequestException(
-                "审批选项非法", detail=f"choice={choice!r} ∉ {APPROVAL_CHOICES}"
-            )
         # note 上限=hitl.note_max_chars 真实消费（评审遗留④批次 5 清偿——原实现
         # 硬编码 500；快照不可用 fail-open 缺省 500，同 _sanitize_note 先例）
         note_limit = 500
@@ -2146,13 +2624,38 @@ class ThreadScheduler:
                     detail=f"turn_id={turn_id} 不存在或不属于当前用户",
                 )
             thread_id = str(owner_row.thread_id)
+            # 行级 kind 判读先于 choice 域校验（K6——判据载体=审批行 gate_payload.kind）
+            approval = (
+                await session.scalars(
+                    select(TurnApproval).where(TurnApproval.turn_id == turn_uuid)
+                )
+            ).first()
+            gate_kind = _resolve_gate_kind(
+                approval.gate_payload if approval is not None else None
+            )
+            gate_payload = approval.gate_payload if approval is not None else None
+            _validate_travel_decision(
+                gate_kind=gate_kind,
+                choice=choice,
+                selection=selection,
+                gate_payload=gate_payload,
+            )
+            # adjust 选中值随裁决落行内 gate_payload（R-T6 零 DDL——selection 无
+            # 独立列，行载体单一事实源供 resume 重建链读取）
+            if (
+                approval is not None
+                and gate_kind == "trip_approval"
+                and selection is not None
+                and isinstance(gate_payload, Mapping)
+            ):
+                approval.gate_payload = {**dict(gate_payload), "selection": str(selection)}
             # 惰性过期兜底（评审遗留⑤批次 5 清偿）：审批行 pending 且已过
             # expires_at 而扫描器未及（≤30s 窗口）——approval 端点本身即惰性
             # 判定点（approval_timeout_sweep 模块口径「惰性判定为主，扫描兜底」），
-            # 按 on_timeout 语义先行收口（hybrid→轮回 running/cancel→canceled），
-            # 裁决随后经 rowcount==0 落 409008「超时后再到的人为裁决」
-            # （api.md §2.13；并发裁决先行竞态下 collect 条件 UPDATE 落败零触碰，
-            # 本端点条件 UPDATE 同样落败 → 同码，先到先得 R37 不变）
+            # 按行级 on_timeout 语义先行收口（KB hybrid→轮回 running / KB cancel 或
+            # travel cancel→canceled），裁决随后经 rowcount==0 落 409008「超时后
+            # 再到的人为裁决」（api.md §2.13；并发裁决先行竞态下 collect 条件
+            # UPDATE 落败零触碰，本端点条件 UPDATE 同样落败 → 同码，先到先得 R37 不变）
             moment = datetime.now(UTC)
             stale = (
                 await session.scalars(
@@ -2165,24 +2668,35 @@ class ThreadScheduler:
             ).first()
             if stale is not None:
                 await self.collect_expired_approvals(now=moment)
-            stmt = (
-                update(Turn)
-                .where(
-                    Turn.id == turn_uuid,
-                    Turn.user_id == user_uuid,
-                    Turn.status == AWAITING_APPROVAL_STATUS,
+            # 条件 UPDATE：cancel 臂收口终态；approve/adjust 臂置 running
+            if gate_kind == "trip_approval" and choice == "cancel":
+                stmt = (
+                    update(Turn)
+                    .where(
+                        Turn.id == turn_uuid,
+                        Turn.user_id == user_uuid,
+                        Turn.status == AWAITING_APPROVAL_STATUS,
+                    )
+                    .values(
+                        status="canceled",
+                        cancel_reason="user",
+                        finished_at=datetime.now(UTC),
+                    )
                 )
-                .values(status="running")
-            )
+            else:
+                stmt = (
+                    update(Turn)
+                    .where(
+                        Turn.id == turn_uuid,
+                        Turn.user_id == user_uuid,
+                        Turn.status == AWAITING_APPROVAL_STATUS,
+                    )
+                    .values(status="running")
+                )
             result = cast(Any, await session.execute(stmt))
             if result.rowcount == 1:
                 # 审批行按 turn_id 列定位（UNIQUE(turn_id) 一轮一行；session.get 是
                 # PK=id 查找，这里手里是 turn id——不能误用）
-                approval = (
-                    await session.scalars(
-                        select(TurnApproval).where(TurnApproval.turn_id == turn_uuid)
-                    )
-                ).first()
                 if approval is None:
                     # turns awaiting 但审批行缺失=不变式破坏（open_approval 同事务
                     # 两写保证两行齐在）——整体回滚（未 commit 即退出 async with）
@@ -2190,22 +2704,76 @@ class ThreadScheduler:
                         "轮次不在待审批态或审批裁决冲突",
                         detail=f"turn {turn_id} awaiting 但审批行缺失（不变式破坏）",
                     )
+                if gate_kind == "trip_approval" and choice == "cancel":
+                    # 用户 cancel 裁决=审批行 canceled 收口（api.md §2.5「status=
+                    # canceled 的审批行 approval 键整体省略」+ §2.7 cancel 面同口径
+                    # _finalize_cancelled_approval_row 先例；_classify_repeat_decision
+                    # 语义「取消记录一律 conflict」同向——置 approved 会投影出自相矛盾
+                    # 的 {status:"approved", choice:"cancel"} 并把重复 cancel 误判幂等）
+                    approval.status = "canceled"
+                    approval.choice = choice
+                    approval.note = note
+                    approval.decided_by = "user"
+                    approval.responded_at = datetime.now(UTC)
+                    awaiting_ms = (
+                        max(0, int((approval.responded_at - approval.requested_at).total_seconds() * 1000))
+                        if approval.requested_at is not None else 0
+                    )
+                    created_at = await session.scalar(
+                        select(Turn.created_at).where(Turn.id == turn_uuid)
+                    )
+                    wall_ms = (
+                        max(0, int((moment - created_at).total_seconds() * 1000))
+                        if created_at is not None else 0
+                    )
+                    await session.commit()
+                    ctx_like = _RunContext(turn_id=turn_id, thread_id=thread_id)
+                    # approval_resolved（choice=cancel，decided_by=user）+ done 关通道
+                    # （§7.4 travel 序列 cancel 臂——先落库后发布不变式）
+                    await self._publish_and_persist(
+                        ctx_like,
+                        "approval_resolved",
+                        {"choice": choice, "decided_by": "user", "resolved_by": "submit"},
+                    )
+                    await self._publish_and_persist(
+                        ctx_like,
+                        "done",
+                        {
+                            "finish": "canceled",
+                            "degraded": False,
+                            "degraded_reason": None,
+                            "duration_ms": max(0, wall_ms - awaiting_ms),
+                            "source_count": 0,
+                            "usage": {},
+                            "cancel_reason": "user",
+                        },
+                    )
+                    return {
+                        "turn_id": turn_id,
+                        "status": "canceled",
+                        "choice": choice,
+                        "idempotent": False,
+                    }
                 approval.status = "approved"
                 approval.choice = choice
                 approval.note = note
                 approval.decided_by = "user"
                 approval.responded_at = datetime.now(UTC)
                 await session.commit()
-                # approval_resolved（api.md §7.2——裁决提交路径；先落库后发布不变式）
+                # approval_resolved（api.md §7.2——裁决提交路径；先落库后发布不变式；
+                # travel 门轮 next_stage=write（approve/adjust 直达 writer 重建链））
+                resolved_payload: dict[str, Any] = {
+                    "choice": choice,
+                    "decided_by": "user",
+                    "resolved_by": "submit",
+                }
+                resolved_payload["next_stage"] = (
+                    "write" if gate_kind == "trip_approval" else "search"
+                )
                 await self._publish_and_persist(
                     _RunContext(turn_id=turn_id, thread_id=thread_id),
                     "approval_resolved",
-                    {
-                        "choice": choice,
-                        "decided_by": "user",
-                        "resolved_by": "submit",
-                        "next_stage": "search",
-                    },
+                    resolved_payload,
                 )
                 return {
                     "turn_id": turn_id,
@@ -2243,26 +2811,26 @@ class ThreadScheduler:
     async def collect_expired_approvals(
         self, *, now: datetime | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
-        """惰性过期收口（hitl.on_timeout 读 spec——hybrid 缺省/cancel 双分支；
-        R32 审批死轮缓解的判定面）。
+        """惰性过期收口（**双载体**——签名不变，钉定书 §四.3；R32 审批死轮缓解）。
 
-        - 扫 `turn_approvals WHERE status='pending' AND expires_at < now`
-          （idx_turn_approvals_expiry 部分索引判据面）；`now` 可注入（单测/惰性
-          判定点传固定时钟）；
-        - `on_timeout` 自轮级 spec 快照解析（_resolve_on_timeout：hybrid 缺省/
-          cancel/非法回落 hybrid——快照不可用同回落，等效 hitl 键族缺省灰度态）；
+        - **turn_approvals 臂**（签名形态逐字保留）：扫 pending ∧ expires_at<now
+          （部分索引判据面）；**行级 on_timeout 分派**（K6 行级判据）：KB 门行
+          （kind=None）读 `hitl.on_timeout`（hybrid 缺省/cancel/非法回落 hybrid）；
+          **trip_approval 门行读 `travel.approval.on_timeout`——值域 {cancel} 唯一
+          策略（红线=裁决门禁止静默放行）** → choice="cancel"/decided_by=timeout/
+          轮 canceled+cancel_reason="timeout"（api.md §2.13 travel 形态 :496）；
+        - **turn_intakes 臂**（OQ-14 批次 5 同体扩展——B22 30s cron 同体）：扫
+          pending ∧ expires_at 非空 ∧ 到期（部分索引 WHERE 条件同构）∧ 偏好开启
+          （注入缝 provider——关闭缺省/查询异常 fail-open False→NULL 行与关闭态
+          行永不收口）→ 行 assisted + resolved_at + 轮置 running + 发布
+          intake_resolved(resolution=timeout_assist, brief=assist 兜底 brief
+          ——节点复检共用 build_assist_brief 防两源漂移）；
         - 逐行条件 UPDATE turns（WHERE status='awaiting_approval'）先到先得；
-          **hybrid 分支**：审批行 expired + choice=APPROVAL_TIMEOUT_CHOICE（「两者
-          都要」）+ decided_by=timeout + 轮置 running（后续 resume_turn 阶段 2）；
-          **cancel 分支**：审批行 canceled + decided_by=timeout + 轮收口 canceled
-          + done 帧关通道（cancel_reason 落 "timeout"——api.md §2.5 v1.38
-          cancel_reason 第 4 值「审批等待超时静默收口」，nacos-config.md §3 v1.50
-          `hitl.on_timeout=cancel`「静默收尾 canceled(timeout)」的执行面）；
-        - rowcount==0（并发裁决已收口/轮已非 awaiting）→ 跳过且不动审批行（赢方
-          已在同一 turns 行锁下收口该行）；
-        - 单事务批量 commit；**先落库后发布** approval_resolved（hybrid 带缺省
-          choice；cancel 无 choice 键——api.md §7.4:1083 同款）；返回收口清单
-          （含 on_timeout 标记；cancel 条目 resume_turn 自然 no-op——非 running）。
+          rowcount==0（并发裁决已收口/轮已非 awaiting）→ 跳过且不动行；
+        - 单事务批量 commit；**先落库后发布**（approval_resolved/intake_resolved
+          + cancel 臂 done 关通道）；返回收口清单（含 carrier 标记；cancel 条目
+          resume_turn 自然 no-op——非 running；intake 条目 resume_turn 分派
+          intake 复检路径 timeout_assist 臂）。
         """
         moment = now if now is not None else datetime.now(UTC)
         try:
@@ -2278,6 +2846,23 @@ class ThreadScheduler:
         )
         hitl = hitl if isinstance(hitl, Mapping) else {}
         on_timeout = _resolve_on_timeout(hitl)
+        travel_section = (
+            spec.get("travel") if isinstance(spec, Mapping) else None
+        )
+        travel_section = travel_section if isinstance(travel_section, Mapping) else {}
+        travel_approval = (
+            travel_section.get("approval")
+            if isinstance(travel_section.get("approval"), Mapping)
+            else {}
+        )
+        # travel.approval.on_timeout 值域 {cancel} 唯一策略（红线钉字三处同源——
+        # nacos validator 枚举外拒收之外的运行面回落 cancel，永不放行）
+        travel_on_timeout = (
+            "cancel"
+            if not isinstance(travel_approval, Mapping)
+            or travel_approval.get("on_timeout") in (None, "cancel")
+            else "cancel"
+        )
         collected: list[dict[str, Any]] = []
         async with self._session_factory() as session:
             rows = (
@@ -2292,6 +2877,8 @@ class ThreadScheduler:
                 )
             ).all()
             for approval, created_at, thread_id in rows:
+                is_travel = _resolve_gate_kind(approval.gate_payload) == "trip_approval"
+                row_on_timeout = travel_on_timeout if is_travel else on_timeout
                 stmt = (
                     update(Turn)
                     .where(
@@ -2299,7 +2886,7 @@ class ThreadScheduler:
                         Turn.status == AWAITING_APPROVAL_STATUS,
                     )
                     .values(
-                        status="canceled" if on_timeout == "cancel" else "running",
+                        status="canceled" if row_on_timeout == "cancel" else "running",
                         **(
                             {
                                 # cancel_reason=timeout（api.md §2.5 v1.38 第 4 值——
@@ -2307,7 +2894,7 @@ class ThreadScheduler:
                                 "cancel_reason": "timeout",
                                 "finished_at": moment,
                             }
-                            if on_timeout == "cancel"
+                            if row_on_timeout == "cancel"
                             else {}
                         ),
                     )
@@ -2315,9 +2902,11 @@ class ThreadScheduler:
                 result = cast(Any, await session.execute(stmt))
                 if result.rowcount == 0:
                     continue  # 并发裁决先行赢——审批行由赢方收口，本扫描零触碰
-                if on_timeout == "cancel":
+                if row_on_timeout == "cancel":
                     approval.status = "canceled"
-                    approval.choice = None
+                    # travel 门超时 choice=cancel（api.md §2.13 :496 travel 形态；
+                    # KB cancel 收口 choice=None 现状逐字）
+                    approval.choice = "cancel" if is_travel else None
                     approval.decided_by = APPROVAL_TIMEOUT_DECIDED_BY
                     approval.responded_at = moment
                     awaiting_ms = (
@@ -2340,7 +2929,7 @@ class ThreadScheduler:
                         {
                             "turn_id": str(approval.turn_id),
                             "thread_id": str(thread_id),
-                            "choice": None,
+                            "choice": approval.choice,
                             "decided_by": APPROVAL_TIMEOUT_DECIDED_BY,
                             "on_timeout": "cancel",
                             "duration_ms": duration_ms,
@@ -2360,11 +2949,78 @@ class ThreadScheduler:
                             "on_timeout": "hybrid",
                         }
                     )
+            # turn_intakes 臂（OQ-14）：expires_at 非空 ∧ 到期 ∧ 偏好开启 → timeout_assist
+            intake_rows = (
+                await session.execute(
+                    select(TurnIntake, Turn.created_at, Turn.thread_id, Turn.user_id)
+                    .join(Turn, Turn.id == TurnIntake.turn_id)
+                    .where(
+                        TurnIntake.status == "pending",
+                        TurnIntake.expires_at.is_not(None),
+                        TurnIntake.expires_at < moment,
+                    )
+                    .limit(limit)
+                )
+            ).all()
+            for intake_row, created_at, thread_id, turn_user_id in intake_rows:
+                if not await self._ask_continue_enabled(str(turn_user_id)):
+                    continue  # 偏好关闭（缺省）——不收口（一直挂起=现状语义）
+                stmt = (
+                    update(Turn)
+                    .where(
+                        Turn.id == intake_row.turn_id,
+                        Turn.status == AWAITING_APPROVAL_STATUS,
+                    )
+                    .values(status="running")
+                )
+                result = cast(Any, await session.execute(stmt))
+                if result.rowcount == 0:
+                    continue  # 并发裁决先行赢——本扫描零触碰
+                # 行载体同源写回（评审 P2——docstring「防两源漂移」兑现）：assist 兜底
+                # 合并 brief 先写回 turn_intakes.brief 再入收口清单，SSE intake_resolved
+                # 事件/§2.5 已收口投影/§2.16 线程 brief 三源与行单一事实源同形
+                # （api.md §7.2「brief…与 turn_intakes.brief 列同形」钉字）
+                merged_brief = _contract_intake_brief(
+                    build_assist_brief(
+                        dict(intake_row.brief or {}),
+                        list(intake_row.missing_fields or []),
+                    )
+                )
+                intake_row.status = "assisted"
+                intake_row.resolved_at = moment
+                intake_row.brief = merged_brief
+                collected.append(
+                    {
+                        "turn_id": str(intake_row.turn_id),
+                        "thread_id": str(thread_id),
+                        "choice": None,
+                        "decided_by": APPROVAL_TIMEOUT_DECIDED_BY,
+                        "on_timeout": "timeout_assist",
+                        "carrier": "intake",
+                        "brief": merged_brief,
+                        "missing_fields": list(intake_row.missing_fields or []),
+                    }
+                )
             if collected:
                 await session.commit()
-                # approval_resolved（api.md §7.2——超时收口路径；先落库后发布不变式；
-                # cancel 分支无 choice 键——api.md §7.4:1083 cancel 收口同款）
+                # 收口事件面（先落库后发布不变式）：approval 臂 approval_resolved
+                #（travel 超时带 choice=cancel）+cancel 臂 done 关通道；intake 臂
+                # intake_resolved(timeout_assist, brief=assist 兜底)
                 for item in collected:
+                    if item.get("carrier") == "intake":
+                        await self._publish_and_persist(
+                            _RunContext(
+                                turn_id=item["turn_id"], thread_id=item["thread_id"]
+                            ),
+                            "intake_resolved",
+                            {
+                                "resolution": "timeout_assist",
+                                # 收口清单已携带行载体合并 brief（写回同源）——事件直引
+                                # 不再二次合并（P2 两源漂移清偿）
+                                "brief": item["brief"],
+                            },
+                        )
+                        continue
                     resolved_payload: dict[str, Any] = {
                         "decided_by": item["decided_by"],
                         "resolved_by": "timeout",
@@ -2397,6 +3053,757 @@ class ThreadScheduler:
                             },
                         )
         return collected
+
+    async def _ask_continue_enabled(self, user_id: str) -> bool:
+        """「提问后继续」偏好判据（注入缝 fail-open——钉定书 §四.4）：provider 缺席
+        （缺省装配缝未接线）→ False（关闭态=一直挂起=现状语义，两序皆安全）；查询
+        异常视同关闭（不阻塞扫描批内其余行）。"""
+        provider = self._ask_continue_provider
+        if provider is None:
+            return False
+        try:
+            return bool(await provider(user_id))
+        except Exception as exc:  # noqa: BLE001 —— fail-open（关闭态同向）
+            AgentLog(
+                message=(
+                    f"ask_continue provider 查询异常（视同关闭）："
+                    f"{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning()
+            return False
+
+    # ---- intake 门事务面（api.md §2.15/§2.16——钉定书 §四.1/§四.2 签名逐字）----
+
+    async def _intake_snapshot(
+        self, session: Any, turn_uuid: uuid.UUID
+    ) -> tuple[set[str], list[dict[str, Any]]]:
+        """intake 键域快照（K10——挂起时 registry_version 代次）：intake_requested
+        落库事件 fields[] 键集（挂起代次注册表全文——契约钉 fields[]=注册表 20 项
+        全文镜像）；事件缺席 → 当次 spec 快照注册表键集（fail-open）。"""
+        key_domain: set[str] = set()
+        event_row = (
+            await session.scalars(
+                select(TurnEvent)
+                .where(
+                    TurnEvent.turn_id == turn_uuid,
+                    TurnEvent.event_type == "intake_requested",
+                )
+                .order_by(TurnEvent.seq.desc())
+            )
+        ).first()
+        registry_fields: list[dict[str, Any]] = []
+        if event_row is not None and isinstance(event_row.payload, Mapping):
+            fields = event_row.payload.get("fields")
+            if isinstance(fields, list):
+                for entry in fields:
+                    if isinstance(entry, Mapping) and entry.get("key"):
+                        key_domain.add(str(entry["key"]))
+                        registry_fields.append(
+                            {"key": str(entry["key"]), "tier": int(entry.get("tier") or 3)}
+                        )
+        if not key_domain:
+            registry, _rules, _floor = resolve_intake_config(self._capture_spec_payload())
+            key_domain = {str(entry["key"]) for entry in registry}
+            registry_fields = [
+                {"key": str(entry.get("key")), "tier": int(entry.get("tier") or 3)}
+                for entry in registry
+            ]
+        return key_domain, registry_fields
+
+    async def submit_intake(
+        self,
+        turn_id: str,
+        *,
+        user_id: str,
+        answers: dict[str, Any],
+        assist_fields: list[str],
+    ) -> dict[str, Any]:
+        """intake 表单提交（api.md §2.15——钉定书 §四.1 签名逐字）。
+
+        - 校验（服务层第二道）：answers 键 ⊆ 挂起代次注册表键域 / 值类型 /
+          assist 同域 / 两键集交集空——违规 400001；
+        - 归属：id+user 双条件→404001；载体判读：turn_intakes 行缺失或非 pending
+          →409008（intake 载体措辞 detail——复用 ApprovalConflictException 同码件
+          零新领域异常，钉定书 §三 B7）；
+        - 惰性过期兜底：pending ∧ expires_at≤now → 先 collect（偏好开启收口
+          timeout_assist）再落 409008「超时后再到」（§5.4-3 双载体惰性判定对齐）；
+        - 幂等：行 answered/assisted ∧ 同载荷（brief 同源重建比较——`_intake_
+          submission_matches_brief`）→ 200 idempotent；异载荷→409008；
+        - 赢方（条件 UPDATE turns awaiting→running rowcount==1）：answers 合并
+          brief（source=user）/assist_fields 经 build_assist_brief 合并（source=
+          assist+assumptions 醒目标注）；行 status=answered（有 answers）|assisted
+          （仅 assist 或零答案）；resolved_at 落值；**missing_fields/expires_at
+          保留供审计不清空**（data-model §1.24 收口注）；先落库后发布
+          intake_resolved(resolution=submitted, brief=合并后 brief)；
+        - 响应 status=复检预判现态（api.md §2.15「running 或仍挂起态」G3 两值）：
+          合并后 tier1 仍缺（防死循环收口面在节点复检臂）→ "awaiting_approval"；
+          齐 → "running"。
+        """
+        turn_uuid = _uuid_or_404(turn_id, "turn")
+        user_uuid = _uuid_or_404(user_id, "user")
+        async with self._session_factory() as session:
+            owner_row = (
+                await session.execute(
+                    select(Turn.id, Turn.thread_id).where(
+                        Turn.id == turn_uuid, Turn.user_id == user_uuid
+                    )
+                )
+            ).first()
+            if owner_row is None:
+                raise NotFoundException(
+                    "轮次不存在",
+                    detail=f"turn_id={turn_id} 不存在或不属于当前用户",
+                )
+            thread_id = str(owner_row.thread_id)
+            intake_row = (
+                await session.scalars(
+                    select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                )
+            ).first()
+            if intake_row is None:
+                raise ApprovalConflictException(
+                    "轮次不在待作答态或表单裁决冲突",
+                    detail=f"turn {turn_id} 无 intake 载体行（非 intake 门轮）",
+                )
+            key_domain, registry_fields = await self._intake_snapshot(session, turn_uuid)
+            normalized_answers, normalized_assist = _validate_intake_payload(
+                answers=dict(answers or {}),
+                assist_fields=list(assist_fields or []),
+                key_domain=key_domain,
+            )
+            moment = datetime.now(UTC)
+            # 惰性过期兜底（§5.4-3 intake 臂）：pending ∧ expires_at≤now → 先收口
+            if (
+                intake_row.status == "pending"
+                and intake_row.expires_at is not None
+                and intake_row.expires_at <= moment
+            ):
+                await self.collect_expired_approvals(now=moment)
+                await session.refresh(intake_row)
+            if intake_row.status in ("answered", "assisted"):
+                # 幂等判读（同载荷深比较——brief 同源重建）
+                if _intake_submission_matches_brief(
+                    answers=normalized_answers,
+                    assist_fields=normalized_assist,
+                    brief=intake_row.brief or {},
+                ):
+                    turn_status = await session.scalar(
+                        select(Turn.status).where(Turn.id == turn_uuid)
+                    )
+                    status = str(turn_status or "running")
+                    if status not in ("running", "awaiting_approval"):
+                        # 轮已终态（completed/canceled/degraded/failed）后的同载荷
+                        # 网络重试：响应 G3 两值域钳制（IntakeSubmitData.status
+                        # Literal——api.md §2.15「恒 running 或仍挂起态」；终态轮
+                        # 复检语义上已完结，非挂起即归 running）
+                        status = "running"
+                    return {
+                        "turn_id": turn_id,
+                        "status": status,
+                        "idempotent": True,
+                    }
+                raise ApprovalConflictException(
+                    "轮次不在待作答态或表单裁决冲突",
+                    detail=f"turn {turn_id} intake 行已收口（status={intake_row.status}）",
+                )
+            if intake_row.status != "pending":
+                raise ApprovalConflictException(
+                    "轮次不在待作答态或表单裁决冲突",
+                    detail=f"turn {turn_id} intake 行 status={intake_row.status}（非挂起态）",
+                )
+            brief = dict(intake_row.brief or {})
+            fields = dict(brief.get("fields") or {})
+            for key, value in normalized_answers.items():
+                fields[key] = {"value": value, "source": "user"}
+            brief["fields"] = fields
+            if normalized_assist:
+                # 「帮我建议」假设模式合并（OQ-14——assumptions 醒目标注同源 helper）
+                brief = build_assist_brief(brief, normalized_assist)
+            merged_missing = [
+                entry["key"]
+                for entry in registry_fields
+                if int(entry.get("tier") or 3) == 1
+                and (
+                    not isinstance(fields.get(entry["key"]), Mapping)
+                    or not str(fields[entry["key"]].get("value") or "").strip()
+                )
+            ]
+            stmt = (
+                update(Turn)
+                .where(
+                    Turn.id == turn_uuid,
+                    Turn.user_id == user_uuid,
+                    Turn.status == AWAITING_APPROVAL_STATUS,
+                )
+                .values(status="running")
+            )
+            result = cast(Any, await session.execute(stmt))
+            if result.rowcount == 0:
+                raise ApprovalConflictException(
+                    "轮次不在待作答态或表单裁决冲突",
+                    detail=f"turn {turn_id} 条件推进落败（非 awaiting/已收口）",
+                )
+            intake_row.status = "answered" if normalized_answers else "assisted"
+            # 契约形状归一（P1-A——合并存量行 brief 时一并归一落库：行载体自愈 +
+            # 事件/投影读面同形；l0/l1/confidence 内部形态不出列）
+            merged_contract_brief = _contract_intake_brief(brief)
+            intake_row.brief = merged_contract_brief
+            intake_row.resolved_at = moment
+            await session.commit()
+            await self._publish_and_persist(
+                _RunContext(turn_id=turn_id, thread_id=thread_id),
+                "intake_resolved",
+                {"resolution": "submitted", "brief": merged_contract_brief},
+            )
+            # 复检预判现态（G3 两值 Literal）：仍缺 tier1 → 复检臂将再挂
+            return {
+                "turn_id": turn_id,
+                "status": "awaiting_approval" if merged_missing else "running",
+                "idempotent": False,
+            }
+
+    async def resume_intake(self, turn_id: str) -> dict[str, Any] | None:
+        """intake 复检恢复（submit 路径 BackgroundTask 入口——钉定书 §四.1/§四.6；
+        travel_intake 复检：过门→续跑 stage(intake,done) 起 / 仍缺项→再挂
+        intake_requested 行回 pending 重置 / 目的地空不可假设→「缺目的地未规划」
+        completed 收尾——防死循环收口归节点复检臂）。"""
+        turn_uuid = _uuid_or_404(turn_id, "turn")
+        async with self._session_factory() as session:
+            row = await session.get(Turn, turn_uuid)
+            intake_row = (
+                await session.scalars(
+                    select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                )
+            ).first()
+            if (
+                row is None
+                or row.status != "running"
+                or intake_row is None
+                or intake_row.status not in ("answered", "assisted")
+            ):
+                return None  # 重复 resume / 竞态收口——零副作用退出
+            registry_fields = await self._intake_registry_fields(session, turn_uuid)
+        await self._execute_turn(
+            row,
+            resume={
+                "intake_resume": {
+                    "brief": dict(intake_row.brief or {}),
+                    "registry_fields": registry_fields,
+                    # submit 路径显式 False（防死循环收口臂仅超时兜底合法——K4：
+                    # timeout_assist 自动续跑仅 intake 载体超时路径）
+                    "timeout_assist": False,
+                }
+            },
+        )
+        return {"turn_id": turn_id, "status": "running"}
+
+    async def latest_thread_intake(
+        self, thread_id: str, *, user_id: str
+    ) -> dict[str, Any] | None:
+        """线程最近有效 intake brief（api.md §2.16——钉定书 §四.2 签名逐字）。
+
+        - 判定：status ∈ {answered, assisted} 中 resolved_at 最新一行（pending/
+          passthrough/canceled 不入选）；查询 JOIN turns.thread_id（无 thread_id
+          冗余列——OQ-9/data-model §1.24:907）；
+        - 归属：线程不存在/越权→404001（不泄漏存在性）；只读无副作用；
+        - 无有效行→None（REST data:null 非 404——契约 :573）；投影键恰=api.md
+          :564-570 八键。
+        """
+        try:
+            thread_uuid = uuid.UUID(thread_id)
+            user_uuid = uuid.UUID(user_id)
+        except ValueError as exc:
+            raise NotFoundException(
+                "线程不存在", detail=f"非法 thread/user id：{thread_id!r}"
+            ) from exc
+        async with self._session_factory() as session:
+            thread_row = (
+                await session.execute(
+                    select(Thread.id).where(
+                        Thread.id == thread_uuid, Thread.user_id == user_uuid
+                    )
+                )
+            ).first()
+            if thread_row is None:
+                raise NotFoundException(
+                    "线程不存在",
+                    detail=f"thread_id={thread_id} 不存在或不属于当前用户",
+                )
+            row = (
+                await session.execute(
+                    select(TurnIntake)
+                    .join(Turn, Turn.id == TurnIntake.turn_id)
+                    .where(
+                        Turn.thread_id == thread_uuid,
+                        Turn.user_id == user_uuid,
+                        TurnIntake.status.in_(("answered", "assisted")),
+                    )
+                    .order_by(TurnIntake.resolved_at.desc())
+                    .limit(1)
+                )
+            ).scalars().first()
+        if row is None:
+            return None
+        return {
+            "turn_id": str(row.turn_id),
+            "status": str(row.status),
+            "intent": str(row.intent),
+            # 契约形状归一（P1-A——§2.16 ThreadIntakeBrief→IntakeFieldValue.source
+            # Literal 校验面：l0/l1 内部值/confidence 内部键不出读面）
+            "brief": _contract_intake_brief(row.brief),
+            "missing_fields": list(row.missing_fields or []),
+            "requested_at": row.requested_at.isoformat() if row.requested_at else None,
+            "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
+        }
+
+    async def _finish_intake_awaiting(
+        self, ctx: _RunContext, final_state: dict[str, Any]
+    ) -> None:
+        """travel intake 门挂起收口（批次 5——_finish_awaiting 同构，载体=turn_intakes）：
+
+        - 取消竞态先决：有标志=取消已发生——直接 canceled 收尾（零挂起行）；
+        - open_intake（一事务两写：turns→awaiting_approval + turn_intakes 行
+          pending；复检回挂=UPDATE 既有行重置——K7）；expires_at=偏好开启
+          now()+ask_continue_timeout_s（轮级 spec 快照）/关闭缺省 NULL（OQ-14）；
+        - awaiting usage/timing 快照预写（复检趟跨阶段合计——_finish_awaiting
+          同款口径）；
+        - **落库后发布** intake_requested（先落库后发布不变式；payload=节点组装
+          载荷+expires_at 注入——偏好开启携带、关闭键省略）；
+        - 协程释放：零终态落库零 done 零 close——SSE 仅心跳。
+        """
+        turn_id = ctx.turn_id
+        thread_id = ctx.thread_id
+        cancel_reason = self._cancel_flags.pop(turn_id, None)
+        if cancel_reason is not None:
+            await self._finish_canceled(
+                turn_id,
+                thread_id,
+                reason=cancel_reason,
+                source_count=ctx.sources_count,
+                stages=ctx.stages,
+                thinking_segments=ctx.thinking_segments,
+            )
+            self._nudge_thread(thread_id)
+            return
+        # 偏好供料经注入缝（§四.4——provider 缺席/异常=关闭态 NULL 一直挂起）
+        ask_continue_enabled = await self._ask_continue_enabled(
+            str(ctx.user_id) if ctx.user_id else ""
+        )
+        timeout_s = self._intake_ask_continue_timeout_s(ctx.spec_payload)
+        requested_at = datetime.now(UTC)
+        expires_at = (
+            requested_at + timedelta(seconds=timeout_s) if ask_continue_enabled else None
+        )
+        payload = final_state.get("intake_requested")
+        payload = dict(payload) if isinstance(payload, Mapping) else {}
+        brief = final_state.get("travel_brief")
+        brief = dict(brief) if isinstance(brief, Mapping) else {}
+        intent = str(brief.get("intent") or "new_trip")
+        missing_fields = [str(m) for m in (payload.get("missing_fields") or [])]
+        try:
+            await self.open_intake(
+                turn_id,
+                user_id=str(ctx.user_id) if ctx.user_id else "",
+                intent=intent,
+                brief=brief,
+                missing_fields=missing_fields,
+                expires_at=expires_at,
+                requested_at=requested_at,
+            )
+        except RuntimeError:
+            # 并发取消已在 open_intake 前把轮收口（running 前置落败）——零事件退出
+            AgentLog(
+                message="intake 挂起开行竞态落败（轮已收口）——零事件退出",
+                graph="turn_runner",
+            ).warning()
+            return
+        late_cancel = self._cancel_flags.pop(turn_id, None)
+        if late_cancel is not None:
+            await self._cancel_awaiting_turn(turn_id, thread_id, late_cancel, ctx)
+            return
+        # awaiting 快照预写（usage/timing——复检趟 usage restore_totals/终态
+        # merge_stages 消费，_finish_awaiting 同款口径）
+        await self._prewrite_awaiting_snapshot(ctx)
+        if ask_continue_enabled and expires_at is not None:
+            payload["expires_at"] = expires_at.isoformat()
+        await self._publish_and_persist(ctx, "intake_requested", payload)
+
+    async def _finish_trip_approval_awaiting(
+        self, ctx: _RunContext, final_state: dict[str, Any]
+    ) -> None:
+        """travel trip_approval 门挂起收口（批次 5——B22 _finish_awaiting 同构，
+        载体=turn_approvals 行 gate_payload={schema_version:2, kind:"trip_approval",
+        …} 复用零 DDL，R-T6）：
+
+        - 取消竞态先决同款；open_approval（verdict=触发源 budget|transport|conflict、
+          expires_at=now()+travel.approval.timeout_s 轮级 spec 快照 600）；
+        - awaiting usage/timing 快照预写；
+        - **落库后发布** approval_requested（gate_kind:"trip_approval" 判别键 +
+          conflicts/budget_overage?/transport_options? 三可选键——空列表键省略，
+          api.md §7.2:1167 键可省先例）；红线：裁决门禁止静默放行——超时唯一
+          策略 cancel（collect 臂承担）。
+        """
+        turn_id = ctx.turn_id
+        thread_id = ctx.thread_id
+        cancel_reason = self._cancel_flags.pop(turn_id, None)
+        if cancel_reason is not None:
+            await self._finish_canceled(
+                turn_id,
+                thread_id,
+                reason=cancel_reason,
+                source_count=ctx.sources_count,
+                stages=ctx.stages,
+                thinking_segments=ctx.thinking_segments,
+            )
+            self._nudge_thread(thread_id)
+            return
+        payload = dict(final_state.get("trip_gate_payload") or {})
+        verdict = str(final_state.get("trip_gate_verdict") or "conflict")
+        timeout_s = self._travel_approval_timeout_s(ctx.spec_payload)
+        requested_at = datetime.now(UTC)
+        expires_at = requested_at + timedelta(seconds=timeout_s)
+        try:
+            await self.open_approval(
+                turn_id,
+                user_id=str(ctx.user_id) if ctx.user_id else "",
+                verdict=verdict,
+                hits_summary=[],
+                previews=[],
+                gate_payload=payload,
+                expires_at=expires_at,
+                requested_at=requested_at,
+            )
+        except RuntimeError:
+            AgentLog(
+                message="trip_approval 挂起开行竞态落败（轮已收口）——零事件退出",
+                graph="turn_runner",
+            ).warning()
+            return
+        except _ApprovalGateAlreadyResolvedError as exc:
+            # 幂等防线命中（同 turn 审批行已存在且非 pending——如 approve 后 resume
+            # 误重入 conflict 再挂门的回归场景）：不二次挂门、不盲 INSERT——按既有
+            # 裁决语义收口（approve/adjust→续跑出票；cancel→canceled 终态）
+            await self._resume_existing_decided_gate(ctx, exc)
+            return
+        late_cancel = self._cancel_flags.pop(turn_id, None)
+        if late_cancel is not None:
+            await self._cancel_awaiting_turn(turn_id, thread_id, late_cancel, ctx)
+            return
+        # K7「passthrough 也落一行」的挂门前时机（评审 P2-d）：brief 齐备直通轮在
+        # trip 门挂起时无 turn_intakes 行（_persist_intake_passthrough_row 仅该轮
+        # 终态可达）——此处预写 brief 行，approve 重建链 _resume_trip_approval_turn
+        # 经行读 brief（:3880）不落空（否则 plan 诚实缺席→writer 兜底渲染降级）
+        brief_state = final_state.get("travel_brief")
+        if isinstance(brief_state, Mapping):
+            await self._prewrite_intake_brief_row(turn_id, brief_state)
+        await self._prewrite_awaiting_snapshot(ctx)
+        event_payload: dict[str, Any] = {
+            "expires_at": expires_at.isoformat(),
+            "gate_kind": TRIP_GATE_KIND,
+        }
+        conflicts = payload.get("conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            event_payload["conflicts"] = conflicts
+        if payload.get("budget_overage") is not None:
+            event_payload["budget_overage"] = payload["budget_overage"]
+        options = payload.get("transport_options")
+        if isinstance(options, list) and options:
+            event_payload["transport_options"] = options
+        await self._publish_and_persist(ctx, "approval_requested", event_payload)
+
+    async def _resume_existing_decided_gate(
+        self, ctx: _RunContext, signal: _ApprovalGateAlreadyResolvedError
+    ) -> None:
+        """挂起开行遇既有已裁决审批行（幂等防线 —— open_approval 不盲 INSERT）：
+
+        按既有裁决语义收口，不二次挂门：
+        - ``approved``/``expired`` ∧ choice ∈ 可续跑值（travel approve|adjust / KB
+          四值）→ 重进对应阶段 2 重建链（writer 出票 / KB resume）；
+        - ``canceled`` 或 choice==``cancel``（用户 cancel / 超时 cancel）→ canceled
+          终态收口（cancel_reason 取 decided_by 语义）；
+        - 审计态（shadow/no_hit）或无 choice 的异常组合 = 不变式破坏 → RuntimeError
+          上抛，由 `_execute_turn` 收尾兜底置 failed（不永卡 running）。
+        重入防死循环：同 turn 续跑中再次命中本信号 → 停手上抛 RuntimeError。
+        """
+        turn_id = ctx.turn_id
+        thread_id = ctx.thread_id
+        status = signal.status
+        choice = signal.choice
+        if status == "canceled" or choice == "cancel":
+            reason = "timeout" if signal.decided_by == "timeout" else "user"
+            await self._finish_canceled(
+                turn_id,
+                thread_id,
+                reason=reason,
+                source_count=ctx.sources_count,
+                stages=ctx.stages,
+                duration_offset_ms=ctx.awaiting_ms,
+                thinking_segments=ctx.thinking_segments,
+            )
+            self._nudge_thread(thread_id)
+            return
+        if status not in ("approved", "expired") or not choice:
+            raise RuntimeError(
+                "既有审批行无法按裁决语义收口（不变式破坏）："
+                f"turn_id={turn_id} status={status!r} choice={choice!r}"
+            )
+        if turn_id in self._gate_redispatch_guards:
+            raise RuntimeError(
+                "既有审批行续跑重入超限（防死循环）："
+                f"turn_id={turn_id} status={status!r} choice={choice!r}"
+            )
+        self._gate_redispatch_guards.add(turn_id)
+        try:
+            async with self._session_factory() as session:
+                turn_uuid = uuid.UUID(turn_id)
+                row = await session.get(Turn, turn_uuid)
+                approval = (
+                    await session.scalars(
+                        select(TurnApproval).where(TurnApproval.turn_id == turn_uuid)
+                    )
+                ).first()
+                if row is None or approval is None:
+                    raise RuntimeError(
+                        f"既有审批行续跑缺行（turn/approval）：turn_id={turn_id}"
+                    )
+                if row.status != "running":
+                    raise RuntimeError(
+                        "既有审批行续跑前置不满足：turn 非 running "
+                        f"（turn_id={turn_id} status={row.status!r}）"
+                    )
+                awaiting_ms = 0
+                if approval.responded_at is not None and approval.requested_at is not None:
+                    awaiting_ms = max(
+                        0,
+                        int(
+                            (approval.responded_at - approval.requested_at).total_seconds()
+                            * 1000
+                        ),
+                    )
+                payload = (
+                    dict(approval.gate_payload)
+                    if isinstance(approval.gate_payload, Mapping)
+                    else {}
+                )
+                if _resolve_gate_kind(payload) == "trip_approval":
+                    if choice not in ("approve", "adjust"):
+                        raise RuntimeError(
+                            "travel 门既有裁决值不可续跑（不变式破坏）："
+                            f"turn_id={turn_id} choice={choice!r}"
+                        )
+                    await self._resume_trip_approval_turn(
+                        row, approval, payload, awaiting_ms=awaiting_ms
+                    )
+                else:
+                    await self._resume_kb_turn(
+                        row, approval, payload, awaiting_ms=awaiting_ms
+                    )
+        finally:
+            self._gate_redispatch_guards.discard(turn_id)
+
+    async def _cancel_awaiting_turn(
+        self, turn_id: str, thread_id: str, reason: str, ctx: _RunContext
+    ) -> None:
+        """挂起开行后窗内的 cancel 二次 drain（_finish_awaiting 同款口径——评审
+        medium#3）：awaiting 行收尾 canceled+审批/intake 行收口+两帧发布。"""
+        async with self._session_factory() as session:
+            stmt = (
+                update(Turn)
+                .where(
+                    Turn.id == uuid.UUID(turn_id),
+                    Turn.status == AWAITING_APPROVAL_STATUS,
+                )
+                .values(
+                    status="canceled",
+                    cancel_reason=reason,
+                    finished_at=datetime.now(UTC),
+                )
+            )
+            result = cast(Any, await session.execute(stmt))
+            if result.rowcount == 1:
+                duration_ms = await self._finalize_cancelled_approval_row(
+                    session, uuid.UUID(turn_id)
+                )
+                # intake 载体行同事务收口（canceled——§1.24 五态含 canceled 关联轮
+                # 取消收尾；UNIQUE(turn_id) 行已在档）
+                intake_row = (
+                    await session.scalars(
+                        select(TurnIntake).where(TurnIntake.turn_id == uuid.UUID(turn_id))
+                    )
+                ).first()
+                if intake_row is not None and intake_row.status == "pending":
+                    intake_row.status = "canceled"
+                    intake_row.resolved_at = datetime.now(UTC)
+                await session.commit()
+            else:
+                await session.rollback()
+        if result.rowcount == 1:
+            ctx_like = _RunContext(turn_id=turn_id, thread_id=thread_id)
+            await self._flush_thinking_segments(ctx_like, ctx.thinking_segments)
+            await self._publish_and_persist(
+                ctx_like,
+                "approval_resolved",
+                {"decided_by": "system", "resolved_by": "cancel"},
+            )
+            await self._publish_and_persist(
+                ctx_like,
+                "done",
+                {
+                    "finish": "canceled",
+                    "degraded": False,
+                    "degraded_reason": None,
+                    "duration_ms": duration_ms,
+                    "source_count": ctx.sources_count,
+                    "usage": {},
+                    "cancel_reason": reason,
+                },
+            )
+            self._nudge_thread(thread_id)
+
+    async def _prewrite_awaiting_snapshot(self, ctx: _RunContext) -> None:
+        """awaiting usage/timing 快照预写（_finish_awaiting 同款——跨阶段 usage
+        回灌/终态 merge_stages 依赖；失败不阻断挂起，阶段 2 零回灌）。"""
+        awaiting_timing: dict[str, Any] = {"stages": ctx.stages}
+        if ctx.vision_timing:
+            awaiting_timing["vision"] = dict(ctx.vision_timing)
+        try:
+            async with self._session_factory() as session:
+                await session.execute(
+                    update(Turn)
+                    .where(Turn.id == uuid.UUID(ctx.turn_id))
+                    .values(
+                        usage=ctx.usage_collector.total(),
+                        timing=awaiting_timing,
+                    )
+                )
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001 —— 快照失败不阻断挂起
+            AgentLog(
+                message=f"awaiting usage/timing 快照预写失败（阶段 2 零回灌）：{type(exc).__name__}",
+                graph="turn_runner",
+            ).warning()
+
+    def _travel_approval_timeout_s(self, spec_payload: Mapping[str, Any]) -> int:
+        """travel.approval.timeout_s 运行面读取（钉值 600——快照给值优先，畸形
+        回落 600；值域钳 30~3600 防 validator 漏网后的极端窗）。"""
+        travel = spec_payload.get("travel") if isinstance(spec_payload, Mapping) else None
+        approval = travel.get("approval") if isinstance(travel, Mapping) else None
+        raw = approval.get("timeout_s") if isinstance(approval, Mapping) else None
+        try:
+            value = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return TRAVEL_APPROVAL_TIMEOUT_S
+        return value if 30 <= value <= 3600 else TRAVEL_APPROVAL_TIMEOUT_S
+
+    def _intake_ask_continue_timeout_s(self, spec_payload: Mapping[str, Any]) -> int:
+        """travel.intake.ask_continue_timeout_s 运行面读取（缺省 300——OQ-14；畸形
+        回落 300；值域钳 30~3600）。"""
+        travel = spec_payload.get("travel") if isinstance(spec_payload, Mapping) else None
+        intake = travel.get("intake") if isinstance(travel, Mapping) else None
+        raw = intake.get("ask_continue_timeout_s") if isinstance(intake, Mapping) else None
+        try:
+            value = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return TRAVEL_INTAKE_ASK_CONTINUE_TIMEOUT_S
+        return value if 30 <= value <= 3600 else TRAVEL_INTAKE_ASK_CONTINUE_TIMEOUT_S
+
+    async def _persist_intake_passthrough_row(
+        self, ctx: _RunContext, final_state: dict[str, Any]
+    ) -> None:
+        """travel 轮 intake 审计面（§1.24 passthrough——零缺项直通「不挂起也落一行」，
+        §1.20 no_hit 留痕先例）：
+
+        - 判据：brief.complete=True ∧ intent≠non_travel（守门轮非 passthrough 语义）
+          ∧ 该轮无既有 turn_intakes 行（挂起/复检回挂轮零重复——UNIQUE(turn_id)）；
+        - G3：关闸期 travel 轮结构性不存在（API 边界 400001）——无执行面直通退化
+          轮不经本面（direct ainvoke 无 TurnRunner）；passthrough 行 expires_at/
+          resolved_at=落行时刻（非挂起即时收口）。
+        """
+        brief = final_state.get("travel_brief")
+        brief = dict(brief) if isinstance(brief, Mapping) else {}
+        if not brief.get("complete") or str(brief.get("intent") or "") == "non_travel":
+            return
+        turn_id = ctx.turn_id
+        now = datetime.now(UTC)
+        try:
+            async with self._session_factory() as session:
+                existing = (
+                    await session.scalars(
+                        select(TurnIntake).where(TurnIntake.turn_id == uuid.UUID(turn_id))
+                    )
+                ).first()
+                if existing is not None:
+                    return  # 挂起/复检回挂轮行已在档——零重复
+                session.add(
+                    TurnIntake(
+                        turn_id=uuid.UUID(turn_id),
+                        status="passthrough",
+                        intent=str(brief.get("intent") or "new_trip"),
+                        brief=brief,
+                        missing_fields=[],
+                        requested_at=now,
+                        expires_at=None,
+                        resolved_at=now,
+                    )
+                )
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001 —— 审计行失败不阻断终态（WARN 留痕）
+            AgentLog(
+                message=f"intake passthrough 审计行落库失败（不阻断）：{type(exc).__name__}",
+                graph="turn_runner",
+            ).warning()
+
+    async def _prewrite_intake_brief_row(
+        self, turn_id: str, brief: Mapping[str, Any]
+    ) -> None:
+        """trip_approval 门挂起前的 intake brief 行预写（评审 P2-d——K7「passthrough
+        也落一行」的挂门前时机补齐）：
+
+        - 判据：brief.complete=True ∧ intent≠non_travel ∧ 该轮无既有 turn_intakes 行
+          （UNIQUE(turn_id)——挂起/复检轮行已在档零重复，_persist_intake_passthrough_row
+          同判据）；
+        - status=passthrough（intake 门「判了零缺项直通」的审计语义，§1.24——trip 门
+          挂起不改变 intake 载体已直通收口的事实）、resolved_at=落行时刻（intake 载体
+          于挂门时刻收口——§2.5 已收口投影 resolved_at 契约形态）；
+        - 审计/重建面数据：失败不阻断挂起（WARN 留痕，同 _persist_intake_passthrough_row
+          口径——崩溃窗口内 approve 重建回落空 brief 诚实降级=现状行为）。
+        """
+        if not brief.get("complete") or str(brief.get("intent") or "") == "non_travel":
+            return
+        now = datetime.now(UTC)
+        try:
+            async with self._session_factory() as session:
+                existing = (
+                    await session.scalars(
+                        select(TurnIntake).where(
+                            TurnIntake.turn_id == uuid.UUID(turn_id)
+                        )
+                    )
+                ).first()
+                if existing is not None:
+                    return  # 挂起/复检回挂轮行已在档——零重复
+                session.add(
+                    TurnIntake(
+                        turn_id=uuid.UUID(turn_id),
+                        status="passthrough",
+                        intent=str(brief.get("intent") or "new_trip"),
+                        brief=_contract_intake_brief(dict(brief)),
+                        missing_fields=[],
+                        requested_at=now,
+                        expires_at=None,
+                        resolved_at=now,
+                    )
+                )
+                await session.commit()
+        except Exception as exc:  # noqa: BLE001 —— 预写失败不阻断挂起（WARN 留痕）
+            AgentLog(
+                message=(
+                    f"trip 门挂起前 intake brief 行预写失败（不阻断）："
+                    f"{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning()
 
     async def _persist_gate_audit_row(
         self,
@@ -2533,6 +3940,11 @@ class ThreadScheduler:
                 graph="turn_runner",
             ).warning()
             return
+        except _ApprovalGateAlreadyResolvedError as exc:
+            # 幂等防线命中（同 turn 审批行已存在且非 pending）：不再挂门、不盲 INSERT
+            # ——按既有裁决语义收口（续跑阶段 2 / canceled 终态 / 不变式破坏失败）
+            await self._resume_existing_decided_gate(ctx, exc)
+            return
         # 评审 medium#3/F3：提交窗内到达的 cancel 二次 drain——首次 pop 之后、
         # open_approval 条件 UPDATE 提交之前登记的标志（cancel 端点见 running 态走
         # 登记路径）在 awaiting 后无人消费，会被 resume 入口 pop 误收口已裁决轮
@@ -2626,14 +4038,17 @@ class ThreadScheduler:
         )
 
     async def resume_turn(self, turn_id: str) -> dict[str, Any] | None:
-        """阶段 2 恢复入口（plan §3.4——裁决/超时收口后由 REST 端点与超时扫描调）。
+        """阶段 2 恢复入口（plan §3.4——裁决/超时收口后由 REST 端点与超时扫描调；
+        批次 5 起**双载体分派**，签名不变——钉定书 §四.6）。
 
-        - 前置：turn running（decide/collect 条件 UPDATE 已置）+ 审批行
-          approved/expired 带 gate_payload；不满足（重复 resume/竞态）→ None 零
-          副作用退出；
-        - **R30 跨进程契约**：`gate_payload.schema_version` ≠ 当前代码版本 → 轮
-          failed + 明确 error（error 事件落库后关通道，无 done——零内容直接关闭
-          api.md §7.1 v1.10 例外条），不猜；
+        - **intake 载体分派**（先于审批行判读——二载体互斥）：turn_intakes 行
+          answered/assisted ∧ turn running（submit 复检走 resume_intake、扫描
+          timeout_assist 走本入口）→ intake 复检 resume（timeout_assist=True——
+          本入口只被扫描器对 intake 行调用，submit 路径走 resume_intake 显式 False）；
+        - **审批载体分派**：审批行 approved/expired 带 gate_payload；**R30 kind/
+          schema_version 分派表**（K5）：v1 无 kind→KB 形态既有路径逐字节；v2+
+          kind=trip_approval→travel 重建链；未知组合→_fail_resumed_payload
+          （500001「读不懂不猜」）；不满足（重复 resume/竞态）→ None 零副作用退出；
         - awaiting_ms=审批行 responded_at−requested_at（终态 duration 扣除注入）；
         - 阶段 2 = `_execute_turn(turn, resume=...)`：独立完整包络（asyncio.timeout
           与 TurnDeadline 重建）、首 stage 归属按 api.md §7.2:845、kb_only 候选注入
@@ -2647,10 +4062,37 @@ class ThreadScheduler:
                     select(TurnApproval).where(TurnApproval.turn_id == turn_uuid)
                 )
             ).first()
+            intake_row = (
+                await session.scalars(
+                    select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                )
+            ).first()
+            if row is None or row.status != "running":
+                return None  # 重复 resume / 竞态收口——零副作用退出
+            # ── intake 载体分派（OQ-14 timeout_assist 扫描臂）──
             if (
-                row is None
-                or row.status != "running"
-                or approval is None
+                approval is None
+                and intake_row is not None
+                and intake_row.status in ("answered", "assisted")
+            ):
+                registry_fields = await self._intake_registry_fields(
+                    session, turn_uuid
+                )
+                await self._execute_turn(
+                    row,
+                    resume={
+                        "intake_resume": {
+                            "brief": dict(intake_row.brief or {}),
+                            "registry_fields": registry_fields,
+                            # 本入口对 intake 行只被扫描器调用（submit 路径走
+                            # resume_intake）——timeout_assist 臂=超时兜底语义
+                            "timeout_assist": True,
+                        }
+                    },
+                )
+                return {"turn_id": turn_id, "status": "running"}
+            if (
+                approval is None
                 or approval.status not in ("approved", "expired")
                 or approval.gate_payload is None
             ):
@@ -2676,22 +4118,33 @@ class ThreadScheduler:
                 )
                 return {"turn_id": turn_id, "status": "failed"}
             payload = dict(approval.gate_payload)
-            # R30 + 审计形态防御（v1.24，终验 P2）：版本不符或 `form="audit"`
-            # （shadow/no_hit 审计行被外部翻 approved 的形态——审计形态永不进恢复
-            # 读取面）同走 _fail_resumed_payload（与脏形状同族口径：不猜、不消费）
-            if (
-                payload.get("schema_version") != GATE_PAYLOAD_SCHEMA_VERSION
-                or payload.get("form") == "audit"
-            ):
-                await self._fail_resumed_payload(
-                    turn_id, str(row.thread_id), duration_offset_ms=awaiting_ms
+            # R30 kind/schema_version 分派表（K5 批次 5 实现缝）：v1 KB 形态既有
+            # 路径逐字节（audit 审计形态防御臂保留）；v2 trip_approval→travel 重建
+            # 链；未知组合→_fail_resumed_payload（读不懂不猜 R30）
+            classification = _classify_resume_payload(payload)
+            if classification == "kb":
+                return await self._resume_kb_turn(
+                    row, approval, payload, awaiting_ms=awaiting_ms
                 )
-                return {"turn_id": turn_id, "status": "failed"}
-            choice = approval.choice or APPROVAL_TIMEOUT_CHOICE
-            # M4 批次 3（F3）：阶段 2 恢复跳过 planner、不发 stage(plan,done)——
-            # vision 观测载体自 turns.timing.vision / turn_images 行重建（阶段 1
-            # awaiting 收口快照已落 vision 键；兜底仅对 vision_note 已落库轮生效
-            # ——评审 F-A，disabled/失败/过滤命中轮零键=G3）
+            if classification == "trip_approval":
+                return await self._resume_trip_approval_turn(
+                    row, approval, payload, awaiting_ms=awaiting_ms
+                )
+            await self._fail_resumed_payload(
+                turn_id, str(row.thread_id), duration_offset_ms=awaiting_ms
+            )
+            return {"turn_id": turn_id, "status": "failed"}
+
+    async def _resume_kb_turn(
+        self, row: Any, approval: Any, payload: dict[str, Any], *, awaiting_ms: int
+    ) -> dict[str, Any] | None:
+        """B22 KB 形态阶段 2（原 resume_turn 主干逐字节迁移——G3 套件零改动承载面）。"""
+        choice = approval.choice or APPROVAL_TIMEOUT_CHOICE
+        # M4 批次 3（F3）：阶段 2 恢复跳过 planner、不发 stage(plan,done)——
+        # vision 观测载体自 turns.timing.vision / turn_images 行重建（阶段 1
+        # awaiting 收口快照已落 vision 键；兜底仅对 vision_note 已落库轮生效
+        # ——评审 F-A，disabled/失败/过滤命中轮零键=G3）
+        async with self._session_factory() as session:
             timing = row.timing if isinstance(row.timing, dict) else {}
             vision_extra = (
                 dict(timing["vision"]) if isinstance(timing.get("vision"), dict) else None
@@ -2733,7 +4186,97 @@ class ThreadScheduler:
                 "vision_extra": vision_extra,
             },
         )
-        return {"turn_id": turn_id, "status": "running"}
+        return {"turn_id": str(row.id), "status": "running"}
+
+    async def _resume_trip_approval_turn(
+        self, row: Any, approval: Any, payload: dict[str, Any], *, awaiting_ms: int
+    ) -> dict[str, Any] | None:
+        """trip_approval 门阶段 2（批次 5——钉定书 §四.6 重建链）：
+
+        ``turns.travel_domain_cards``（map→list，K9）+ ``turn_intakes.brief`` +
+        gate_payload（conflicts/selection）→ ``_assemble_plan`` 确定性重装配
+        （批次 4 B4-07 零 LLM 先例）→ `_execute_turn(resume={approval_choice,
+        selection, note, gate_payload, awaiting_ms, usage_prior, trip_rebuild})`。
+
+        cancel/timeout 收口轮不恢复（choice∉{approve,adjust}→None——轮已终态，
+        resume_turn 零副作用退出）。"""
+        choice = str(approval.choice or "")
+        if choice not in ("approve", "adjust"):
+            return None  # cancel（用户/超时收口）——轮已终态，不恢复
+        turn_uuid = row.id
+        async with self._session_factory() as session:
+            intake_row = (
+                await session.scalars(
+                    select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                )
+            ).first()
+        cards_map = getattr(row, "travel_domain_cards", None)
+        cards = domain_cards_map_to_list(cards_map)
+        brief = dict(intake_row.brief) if intake_row is not None and isinstance(intake_row.brief, Mapping) else {}
+        # 确定性重装配（零 LLM——B4-07 先例；装配失败=plan 缺席诚实降级，writer
+        # 兜底渲染承担，不置 failed）
+        try:
+            plan_dump, _plan_errors = _assemble_plan(cards, brief, str(row.query))
+        except Exception as exc:  # noqa: BLE001 —— 装配异常非终止：plan 诚实缺席
+            AgentLog(
+                message=(
+                    "trip_approval 重建链 TripPlan 装配失败（plan 诚实缺席）："
+                    f"{type(exc).__name__}"
+                ),
+                graph="turn_runner",
+            ).warning()
+            plan_dump = None
+        await self._execute_turn(
+            row,
+            resume={
+                "approval_choice": choice,
+                "selection": payload.get("selection"),
+                "note": approval.note,
+                "gate_payload": payload,
+                "awaiting_ms": awaiting_ms,
+                "usage_prior": dict(row.usage) if isinstance(row.usage, Mapping) else {},
+                "trip_rebuild": {
+                    "cards": cards,
+                    "brief": brief,
+                    "plan": plan_dump if isinstance(plan_dump, dict) else {},
+                    "conflicts": list(payload.get("conflicts") or []),
+                },
+            },
+        )
+        return {"turn_id": str(row.id), "status": "running"}
+
+    async def _intake_registry_fields(
+        self, session: Any, turn_uuid: uuid.UUID
+    ) -> list[dict[str, Any]]:
+        """挂起时注册表快照取面（K10 热更不回改在途表单）：intake_requested 落库
+        事件（seq 首见=挂起时刻载荷）fields[] 条目即挂起代次注册表全文；事件缺席
+        （防御）→ 当次 spec 快照注册表（fail-open 与 G3 同向）。"""
+        event_row = (
+            await session.scalars(
+                select(TurnEvent)
+                .where(
+                    TurnEvent.turn_id == turn_uuid,
+                    TurnEvent.event_type == "intake_requested",
+                )
+                .order_by(TurnEvent.seq.desc())
+            )
+        ).first()
+        if event_row is not None and isinstance(event_row.payload, Mapping):
+            fields = event_row.payload.get("fields")
+            if isinstance(fields, list) and fields:
+                return [
+                    {"key": str(entry.get("key")), "tier": int(entry.get("tier") or 3)}
+                    for entry in fields
+                    if isinstance(entry, Mapping) and entry.get("key")
+                ]
+        try:
+            registry, _rules, _floor = resolve_intake_config(self._capture_spec_payload())
+            return [
+                {"key": str(entry.get("key")), "tier": int(entry.get("tier") or 3)}
+                for entry in registry
+            ]
+        except Exception:  # noqa: BLE001 —— 快照不可用防御（空面=复检回落当前注册表）
+            return []
 
     async def _fail_resumed_payload(
         self, turn_id: str, thread_id: str, *, duration_offset_ms: int = 0
@@ -2761,28 +4304,36 @@ class ThreadScheduler:
 
     # ---- regenerate（api.md §2.12 v1.19 / REQ-063：degraded|failed-with-sources 仅重生成）----
 
-    async def regenerate_turn(self, turn_id: str, *, user_id: str) -> dict[str, str]:
+    async def regenerate_turn(
+        self,
+        turn_id: str,
+        *,
+        user_id: str,
+        intake_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
         """regenerate 请求面：归属校验（404001）+ 前置裁决 + 条件推进 + 通道重开。
 
+        批次 5 travel 分支（api.md §2.12 v1.66——钉定书 §四.5/K3）：**分支判据=
+        「键出现」**——`is None` 判别：缺省 None=既有 fast/deep 路径**逐字节不动**
+        （G3：四前置+条件 UPDATE 现行判据保留）；非 None（**含空对象 {}**）=travel
+        分支：前置 `mode=travel ∧ status∈{completed,degraded,failed} ∧ 同线程无
+        其他进行中/排队轮`，任一不满足→409006 单码（TurnNotRegenerableException
+        409006 族——api.md:444「fast/deep 轮带键同落本码」零新错误码）；
+        intake_overrides 非 Mapping→400001。overrides 传递=**行载体单一事实源**：
+        推进成功时 UPDATE 既有 `turn_intakes.overrides` 列（提交值原样留痕——
+        UNIQUE(turn_id) 禁 INSERT）；D1 组合判据种子（failed∧域卡在档→只重派缺失域；
+        completed/degraded→四域全量重跑）随推进登记进程内 seed（_hitl_overrides
+        同款先例——重启丢=回落全量重规划 fail-safe）。
+
+        fast/deep 分支（既有口径逐字）：
         - 归属：id+user 双条件（不存在/越权/非法 UUID 一律 404001，不泄漏存在性）；
         - 前置（全满足才 200，任一不满足 `409006`，§2.12 v1.28）：`status ∈
-          {degraded, failed}`、`mode ∈ {fast, deep}`（v1.28 前置第 3 条放开——deep
-          分支前置同第 1/2 条判据）、sources 非空（显式校验——degraded 蕴含非空的
-          实现不变式之外，failed-with-sources 仅崩溃孤儿路径可达故显式兜住）；
-        - **线程行锁串行化**：进会话后 `select(Thread).with_for_update()`（与
-          resolve_conflict_on_submit 同型、锁序 Thread→Turn 一致）再查活跃轮——
-          否则并发 ask 未提交的 running 轮在 READ COMMITTED 下对预检与条件 UPDATE
-          均不可见，同线程会两轮并行（不变式破坏 + 双份 LLM 成本）；
-        - **条件 UPDATE 防双击**：`WHERE status IN ('degraded','failed') AND
-          mode IN ('fast','deep') AND EXISTS(sources) AND NOT EXISTS(同线程其他
-          pending/running/queued)`——并发双击落败方 rowcount=0 → 409006（与
-          `_promote_running` 同型）；deep 分支完全复用同码同路径零新分支（§2.12
-          v1.28：deep 零源/进行中重复点击形态仍单码覆盖）；推进同时清
-          `error`/`degraded_reason`/`finished_at`（running 期不携带上一轮终态留痕）
-          并刷 started_at；
-        - **通道重开先于响应**（§7.1 regenerate 注）：客户端收到 200 后立即重订阅——
-          若等 BackgroundTask 再 reopen，重订阅可能撞 terminal_seq 短路被零帧关闭；
-          reopen 幂等、历史缓冲保留。
+          {degraded, failed}`、`mode ∈ {fast, deep}`、sources 非空（显式校验）；
+        - **线程行锁串行化**：进会话后 `select(Thread).with_for_update()`（锁序
+          Thread→Turn 一致）再查活跃轮；
+        - **条件 UPDATE 防双击**：并发双击落败方 rowcount=0 → 409006；推进同时清
+          `error`/`degraded_reason`/`finished_at` 并刷 started_at；
+        - **通道重开先于响应**（§7.1 regenerate 注）。
         """
         try:
             turn_uuid = uuid.UUID(turn_id)
@@ -2791,6 +4342,159 @@ class ThreadScheduler:
             raise NotFoundException(
                 "轮次不存在", detail=f"非法 turn/user id：{turn_id!r}"
             ) from exc
+        # ── travel 分支（intake_overrides 键出现——显式分叉并列，K3）──
+        if intake_overrides is not None:
+            if not isinstance(intake_overrides, Mapping):
+                raise BadRequestException(
+                    "intake_overrides 形态非法",
+                    detail="intake_overrides 须为 object（api.md §2.12 travel 分支 400001）",
+                )
+            async with self._session_factory() as session:
+                row = (
+                    await session.execute(
+                        select(Turn.id, Turn.thread_id, Turn.status, Turn.mode).where(
+                            Turn.id == turn_uuid, Turn.user_id == user_uuid
+                        )
+                    )
+                ).first()
+                if row is None:
+                    raise NotFoundException(
+                        "轮次不存在",
+                        detail=f"turn_id={turn_id} 不存在或不属于当前用户",
+                    )
+                if not is_travel_mode(str(row.mode)):
+                    raise TurnNotRegenerableException(
+                        "轮次不支持重新生成",
+                        detail=(
+                            f"turn {turn_id} mode={row.mode} ∉ travel（intake_overrides"
+                            " 键出现即入 travel 分支——fast/deep 轮带键同落 409006，"
+                            "api.md:444）"
+                        ),
+                    )
+                pre_status = str(row.status)
+                if pre_status not in ("completed", "degraded", "failed"):
+                    raise TurnNotRegenerableException(
+                        "轮次不支持重新生成",
+                        detail=(
+                            f"turn {turn_id} status={pre_status} ∉ {{completed, degraded,"
+                            " failed}}（travel 分支前置——api.md §2.12 v1.66）"
+                        ),
+                    )
+                # 线程级单轮不变式（先锁 Thread 行再查活跃轮——与 fast/deep 分支
+                # 同型锁序 Thread→Turn）
+                await session.execute(
+                    select(Thread).where(Thread.id == row.thread_id).with_for_update()
+                )
+                busy_turn = (
+                    await session.execute(
+                        select(Turn.id)
+                        .where(
+                            Turn.thread_id == row.thread_id,
+                            Turn.id != turn_uuid,
+                            Turn.status.in_([*ACTIVE_STATUSES, QUEUED_STATUS]),
+                        )
+                        .limit(1)
+                    )
+                ).first()
+                if busy_turn is not None:
+                    raise TurnNotRegenerableException(
+                        "轮次不支持重新生成",
+                        detail=(
+                            f"thread {row.thread_id} 另有进行中/排队轮 {busy_turn[0]}"
+                            "（每线程同时一轮——待其终态后重试）"
+                        ),
+                    )
+                # overrides 键域校验（评审 P2-h——data-model §1.24「fields 键集合=
+                # 注册表适用子集」不变式的第二道：与 submit_intake 同面复用
+                # _validate_intake_payload，域外键/值类型非法一律 400001）。**校验在
+                # 条件 UPDATE 前置**——异常即会话未提交零半开态；键域按该轮挂起代次
+                # 快照（_intake_snapshot——intake_requested 事件 fields[] 键集）。快照
+                # 供料不可用（AssetCenter 未启动/事件缺席双回落失败）→ fail-open 跳过
+                # 键域校验（与 collect「spec 快照不可用=缺省灰度态」同向），仅做值归一
+                try:
+                    key_domain, _overrides_registry = await self._intake_snapshot(
+                        session, turn_uuid
+                    )
+                    normalized_overrides, _ = _validate_intake_payload(
+                        answers=dict(intake_overrides),
+                        assist_fields=[],
+                        key_domain=key_domain,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, BadRequestException):
+                        raise  # 校验面 400001 原样上抛（键域在档时正常执法）
+                    AgentLog(
+                        message=(
+                            f"regenerate overrides 键域快照不可用（fail-open 跳过校验）："
+                            f"{type(exc).__name__}"
+                        ),
+                        graph="turn_runner",
+                    ).warning()
+                    normalized_overrides = {
+                        str(k): _normalize_intake_value(v)
+                        for k, v in dict(intake_overrides).items()
+                    }
+                stmt = (
+                    update(Turn)
+                    .where(
+                        Turn.id == turn_uuid,
+                        Turn.user_id == user_uuid,
+                        Turn.mode == "travel",
+                        Turn.status.in_(("completed", "degraded", "failed")),
+                        ~select(Turn.id)
+                        .where(
+                            Turn.thread_id == row.thread_id,
+                            Turn.id != turn_uuid,
+                            Turn.status.in_([*ACTIVE_STATUSES, QUEUED_STATUS]),
+                        )
+                        .exists(),
+                    )
+                    .values(
+                        status="running",
+                        started_at=datetime.now(UTC),
+                        finished_at=None,
+                        error=None,
+                        degraded_reason=None,
+                    )
+                )
+                result = cast(Any, await session.execute(stmt))
+                if result.rowcount == 0:
+                    raise TurnNotRegenerableException(
+                        "轮次不支持重新生成",
+                        detail=f"turn {turn_id} 条件推进落败（并发 regenerate 或状态已变化）",
+                    )
+                # overrides 行载体单一事实源（K7——UNIQUE(turn_id) 禁 INSERT：
+                # UPDATE 既有行 overrides 列；行缺失（passthrough 行缺失防御形态）
+                # WARN 跳过留痕）
+                intake_row = (
+                    await session.scalars(
+                        select(TurnIntake).where(TurnIntake.turn_id == turn_uuid)
+                    )
+                ).first()
+                if intake_row is not None:
+                    intake_row.overrides = dict(normalized_overrides)
+                else:
+                    AgentLog(
+                        message=(
+                            f"travel regenerate overrides 留痕跳过（turn_intakes 行缺席）："
+                            f"turn={turn_id}"
+                        ),
+                        graph="turn_runner",
+                    ).warning()
+                # D1 组合判据种子：failed ∧ 域卡在档 → 只重派缺失域（进程中断恢复
+                # 形态）；completed/degraded → 全量重跑不注入（附 D1 建议钉法）
+                if pre_status == "failed":
+                    cards_row = await session.scalar(
+                        select(Turn.travel_domain_cards).where(Turn.id == turn_uuid)
+                    )
+                    if isinstance(cards_row, Mapping) and cards_row:
+                        self._travel_replan_failed_seeds.add(turn_id)
+                await session.commit()
+        self._bus.reopen_channel(turn_id)
+        # travel 分支推进成功在此返回（通道重开先于响应同款）；fast/deep 分支下行
+        # 既有路径逐字节（G3）
+        if intake_overrides is not None:
+            return {"turn_id": turn_id, "status": "running"}
         async with self._session_factory() as session:
             row = (
                 await session.execute(
@@ -2924,6 +4628,16 @@ class ThreadScheduler:
         try:
             turn = await self._load_turn(turn_id)
             if turn is None or str(turn.status) != "running":
+                return
+            if is_travel_mode(str(turn.mode)):
+                # travel 分支（api.md §2.12 v1.66——同轮全量重规划，§7.4:1454
+                # stage(intake,running) 起）：非 fast/deep 微图重放——走 _execute_turn
+                # 完整包络（resume={"travel_replan"}：不重复注入 HumanMessage
+                # 〔checkpointer 通道首轮已有〕、节点复检自持首 stage 配对帧）。
+                # brief 合并=行内 overrides×brief（通道 A 快照单一事实源）；D1 种子
+                # 在场（failed∧域卡在档）→ 注入域卡只重派缺失域。
+                await self._execute_turn(turn, resume={"travel_replan": True})
+                self._travel_replan_failed_seeds.discard(turn_id)
                 return
             ctx = await self._build_regenerate_context(turn)
             await self._run_regenerate_graph(turn, ctx)
@@ -5389,6 +7103,22 @@ class ThreadScheduler:
                 "travel_plan": {},
                 "travel_conflict_round": 0,
                 "travel_artifacts": [],
+                # travel 批次 5 双门键逐轮重置（图内 state-only 零落库列——输出键
+                # 防前轮挂起信号泄漏后轮；输入键 intake_resume/selection 由恢复
+                # 路径显式注入，键可省=常规轮零键 G3）
+                # 根因防泄漏（P0）：intake_resume 曾漏重置——根图 checkpointer 跨
+                # `_execute_turn` 调用持久 MainState 通道，intake 复检 resume 注入的
+                # intake_resume 会残留到 trip_approval approve 后的阶段 2 首跑；
+                # route_by_travel_resume 优先命中 intake_resume 分支 → 重入
+                # intake→orchestrate→conflict → 二次挂门撞 uq_turn_approvals_turn。
+                # 每轮初态显式清空，仅恢复路径按需显式注入。
+                "intake_resume": {},
+                "intake_action": "",
+                "intake_requested": {},
+                "intake_wrapup": False,
+                "trip_gate_payload": None,
+                "trip_gate_verdict": "",
+                "selection": "",
                 "degraded": False,
                 "degraded_reason": None,
                 "errors": [],
@@ -5447,10 +7177,40 @@ class ThreadScheduler:
                 # （deep 侧供 research 子代理 time_range 透传）。
                 gate_payload = resume.get("gate_payload") or {}
                 if is_travel_mode(turn.mode):
-                    # travel 轮恢复显式钉分支（批次 2 雷区⑥——`!= "deep"` 形态曾把
-                    # travel 误吞进下方 deep 的 planner 产物恢复）：批次 2 桩零挂起
-                    # 零恢复注入；intake/trip_approval 两挂起恢复归批次 5 双门实装
-                    pass
+                    # 批次 5 travel 恢复注入（双门实装——批次 2 雷区⑥ `!= "deep"`
+                    # 形态钉分支保留）：
+                    trip_rebuild = resume.get("trip_rebuild")
+                    if isinstance(trip_rebuild, Mapping) and trip_rebuild:
+                        # trip_approval 重建链（approve/adjust 直达 writer——图
+                        # START 条件入口分派）：域卡 list/plan/冲突/brief 注入
+                        initial_state["approval_choice"] = str(
+                            resume.get("approval_choice") or ""
+                        )
+                        initial_state["travel_domain_cards"] = list(
+                            trip_rebuild.get("cards") or []
+                        )
+                        initial_state["travel_brief"] = dict(
+                            trip_rebuild.get("brief") or {}
+                        )
+                        initial_state["travel_plan"] = dict(
+                            trip_rebuild.get("plan") or {}
+                        )
+                        initial_state["travel_conflicts"] = list(
+                            trip_rebuild.get("conflicts") or []
+                        )
+                        selection = str(resume.get("selection") or "")
+                        if selection:
+                            initial_state["selection"] = selection
+                        if resume.get("note"):
+                            initial_state["approval_note"] = str(resume["note"])
+                    intake_resume = resume.get("intake_resume")
+                    if isinstance(intake_resume, Mapping) and intake_resume:
+                        # intake 复检（过门/再挂/超时兜底收尾三臂——节点复检；
+                        # submit 复检与扫描 timeout_assist 两源共用）
+                        initial_state["intake_resume"] = dict(intake_resume)
+                        initial_state["travel_brief"] = dict(
+                            intake_resume.get("brief") or {}
+                        )
                 elif fast_mode:
                     initial_state["rewritten_queries"] = list(gate_payload.get("rewritten_queries") or [])
                     initial_state["query_type"] = str(gate_payload.get("query_type") or "other")
@@ -5478,6 +7238,42 @@ class ThreadScheduler:
                     # 随批次 4 契约增量钉正；注入本身模式无关）
                     if resume.get("note"):
                         initial_state["approval_note"] = str(resume["note"])
+            if resume is not None and resume.get("travel_replan") and is_travel_mode(turn.mode):
+                # travel regenerate 全量重规划（钉定书 §四.5——§7.4:1454
+                # stage(intake,running) 起；同轮非新轮）：行内 overrides×brief 合并
+                # 成新 brief（overrides 通道 A 快照=提交值原样留痕的单一事实源）→
+                # intake_resume 注入（复检臂：仍缺硬必答→再挂 intake 门——api.md
+                # :444「brief 合并后仍缺硬必答→复检再挂」；registry_fields 缺省=
+                # 复检回落当次 spec 注册表——regenerate 用当次新快照语义）。
+                # D1 组合判据：种子在场（regenerate 提交时 failed∧域卡在档）→ 注入
+                # 域卡只重派缺失域；completed/degraded → 不注入四域全量重跑。
+                async with self._session_factory() as session:
+                    intake_row = (
+                        await session.scalars(
+                            select(TurnIntake).where(TurnIntake.turn_id == uuid.UUID(turn_id))
+                        )
+                    ).first()
+                base_brief = dict(intake_row.brief or {}) if intake_row is not None else {}
+                overrides = (
+                    dict(intake_row.overrides)
+                    if intake_row is not None and isinstance(intake_row.overrides, Mapping)
+                    else {}
+                )
+                fields = dict(base_brief.get("fields") or {})
+                for key, value in overrides.items():
+                    fields[str(key)] = {"value": value, "source": "user"}
+                base_brief["fields"] = fields
+                if turn_id in self._travel_replan_failed_seeds:
+                    cards = domain_cards_map_to_list(
+                        getattr(turn, "travel_domain_cards", None)
+                    )
+                    if cards:
+                        initial_state["travel_domain_cards"] = cards
+                initial_state["travel_brief"] = base_brief
+                initial_state["intake_resume"] = {
+                    "brief": base_brief,
+                    "source": "regenerate",
+                }
             # M5 批次 2b→M6 批次 6：记忆注入钩子（memory-api.md §2「TurnRunner 图
             # 启动前」；M6 批次 6 起**提前至首 stage 发布前**——§5.2 memory 事件
             # 「注入完成后、首个 stage 事件之前」时序钉定；注入检索 P50≈170ms 在
@@ -5861,91 +7657,124 @@ class ThreadScheduler:
             )
             return
         self._cancel_flags.pop(turn_id, None)  # 防御：清理运行中登记的残留标志
-        # 评测轮终态捕获（s1 D5）：astream 循环结束后、finish 分发前——API 进程
-        # sink=None 零行为（current_capture_sink 直 None 短路）；评测进程经
-        # contextvar 注入 sink 后在此收 (turn_id, final_state) 判分输入
-        _capture_sink = current_capture_sink()
-        if _capture_sink is not None:
-            _capture_sink.record(turn_id, final_state)
-        if cancel_reason is not None:
-            await self._finish_canceled(
-                turn_id,
-                thread_id,
-                reason=cancel_reason,
-                source_count=ctx.sources_count,
-                stages=ctx.stages,
-                # 评审第 2 轮 F2 残余：事件边界 break 收尾面同样扣除 awaiting 时长
-                duration_offset_ms=ctx.awaiting_ms,
-                # 终验 P2：事件边界取消（rewrite/planner 已完成）同样落题型
-                query_type=_terminal_query_type(),
-                thinking_segments=ctx.thinking_segments,
-            )
-            self._nudge_thread(thread_id)
-            return
-        if resume is not None and resume.get("approval_choice") == "kb_only":
-            # B22 kb_only 阶段 2 search 段合档（评审 medium#4(a)）：无 web/kb Send——
-            # 恢复入口 running 帧在此配对 done（timing.stages 收口 search 条目，
-            # §2.5 回看时间线与非门轮一致）；web 形态由 web_search 副本自持 done。
-            # **fast 专属（批次 4 第四段评审前置修复）**：deep kb_only 零候选注入
-            # 通道（merge_dedupe/candidates 不存在于 deep 面），该 done 帧泄入 deep
-            # 轮=无 running 配对的孤儿帧+fast 语义 detail——mode 门控与 :3654 running
-            # 发射同款；deep 侧 search 事件面归 research/supplement 节点自持
-            if fast_mode:
-                search_done: dict[str, Any] = {
+        try:
+            # 评测轮终态捕获（s1 D5）：astream 循环结束后、finish 分发前——API 进程
+            # sink=None 零行为（current_capture_sink 直 None 短路）；评测进程经
+            # contextvar 注入 sink 后在此收 (turn_id, final_state) 判分输入
+            _capture_sink = current_capture_sink()
+            if _capture_sink is not None:
+                _capture_sink.record(turn_id, final_state)
+            if cancel_reason is not None:
+                await self._finish_canceled(
+                    turn_id,
+                    thread_id,
+                    reason=cancel_reason,
+                    source_count=ctx.sources_count,
+                    stages=ctx.stages,
+                    # 评审第 2 轮 F2 残余：事件边界 break 收尾面同样扣除 awaiting 时长
+                    duration_offset_ms=ctx.awaiting_ms,
+                    # 终验 P2：事件边界取消（rewrite/planner 已完成）同样落题型
+                    query_type=_terminal_query_type(),
+                    thinking_segments=ctx.thinking_segments,
+                )
+                self._nudge_thread(thread_id)
+                return
+            if resume is not None and resume.get("approval_choice") == "kb_only":
+                # B22 kb_only 阶段 2 search 段合档（评审 medium#4(a)）：无 web/kb Send——
+                # 恢复入口 running 帧在此配对 done（timing.stages 收口 search 条目，
+                # §2.5 回看时间线与非门轮一致）；web 形态由 web_search 副本自持 done。
+                # **fast 专属（批次 4 第四段评审前置修复）**：deep kb_only 零候选注入
+                # 通道（merge_dedupe/candidates 不存在于 deep 面），该 done 帧泄入 deep
+                # 轮=无 running 配对的孤儿帧+fast 语义 detail——mode 门控与 :3654 running
+                # 发射同款；deep 侧 search 事件面归 research/supplement 节点自持
+                if fast_mode:
+                    search_done: dict[str, Any] = {
+                        "stage_key": "search",
+                        "status": "done",
+                        "detail": "KB 门内候选注入",
+                    }
+                    await self._publish_and_persist(ctx, "stage", search_done)
+                    self._absorb_stage(ctx, search_done)
+            elif final_state.get("kb_gate_action") == "pure_kb" and fast_mode:
+                # REQ-073/A59 门三段置信带 pure 直答（zone-OQ-08）：门节点已发
+                # stage(search,running,label=检索知识库)、零 web/kb Send——流收尾在此配对
+                # done（与 kb_only 阶段 2 恢复同形）。fast 专属（deep 无 candidates 注入面）。
+                search_done_pure: dict[str, Any] = {
                     "stage_key": "search",
                     "status": "done",
                     "detail": "KB 门内候选注入",
                 }
-                await self._publish_and_persist(ctx, "stage", search_done)
-                self._absorb_stage(ctx, search_done)
-        elif final_state.get("kb_gate_action") == "pure_kb" and fast_mode:
-            # REQ-073/A59 门三段置信带 pure 直答（zone-OQ-08）：门节点已发
-            # stage(search,running,label=检索知识库)、零 web/kb Send——流收尾在此配对
-            # done（与 kb_only 阶段 2 恢复同形）。fast 专属（deep 无 candidates 注入面）。
-            search_done_pure: dict[str, Any] = {
-                "stage_key": "search",
-                "status": "done",
-                "detail": "KB 门内候选注入",
-            }
-            await self._publish_and_persist(ctx, "stage", search_done_pure)
-            self._absorb_stage(ctx, search_done_pure)
-        # B22 门轮 rewrite 条目 extra.hitl 补写（timing 面 gate_ms 观测，评审 R2）——
-        # 非门轮 no-op；awaiting 挂起快照/终态落库两路共用
-        _merge_gate_hitl_extra(ctx, final_state)
-        # v1.46 override 轮留痕补写（机制同上——SSE/turn_events 帧照发，
-        # timing.stages 条目 extra.hitl 由本函数承载 §2.5 重建面；非 override 轮 no-op）
-        _merge_override_hitl_extra(ctx)
-        if final_state.get("kb_gate_action") == "await":
-            # B22 阶段 1 门判定有命中（enforce）：审批行落库→turn 置 awaiting→
-            # 协程释放（零 done 零 close——SSE 连接保持仅心跳，api.md §2.5 awaiting
-            # 语义③；两阶段执行 plan §3.4/ADR-019）
-            await self._finish_awaiting(ctx, final_state)
-            return
-        if final_state.get("kb_gate_action") == "web_only":
-            # B22 web 直达轮审计行（data-model §1.20「web 直达轮亦落一行（轻量无
-            # 载荷）」——R28 最坏失效〔KB 有答案却被静默跳过〕的事后追查依据；
-            # 图一次跑完不中断，行随终态流程并行落库，评审 high#2）
-            await self._persist_gate_audit_row(
-                ctx, final_state, row_status="no_hit"
+                await self._publish_and_persist(ctx, "stage", search_done_pure)
+                self._absorb_stage(ctx, search_done_pure)
+            if is_travel_mode(ctx.mode) and str(final_state.get("intake_action") or "") == "await":
+                # travel intake 门挂点（批次 5——route_after_intake 挂点臂 intake_wait
+                # END）：turn_intakes 行落库→turn 置 awaiting→intake_requested 发布→
+                # 协程释放（SSE 仅心跳——api.md §2.5 awaiting 语义③；两阶段执行）
+                await self._finish_intake_awaiting(ctx, final_state)
+                return
+            if is_travel_mode(ctx.mode) and isinstance(
+                final_state.get("trip_gate_payload"), Mapping
+            ):
+                # travel trip_approval 门挂点（批次 5——route_after_conflict 挂点臂
+                # trip_approval_wait END）：turn_approvals 行复用（gate_payload=
+                # {schema_version:2, kind:"trip_approval", …}——R-T6 零 DDL）→
+                # approval_requested(gate_kind) 发布→协程释放
+                await self._finish_trip_approval_awaiting(ctx, final_state)
+                return
+            if is_travel_mode(ctx.mode) and str(final_state.get("intake_action") or "") != "await":
+                # travel 轮 intake 审计面（§1.24 passthrough——「门判了零缺项」可查，
+                # §1.20 no_hit 留痕先例；挂起/复检回挂轮行已在档零重复；non_travel
+                # 守门轮/缺项直通退化轮不落行）
+                await self._persist_intake_passthrough_row(ctx, final_state)
+            # B22 门轮 rewrite 条目 extra.hitl 补写（timing 面 gate_ms 观测，评审 R2）——
+            # 非门轮 no-op；awaiting 挂起快照/终态落库两路共用
+            _merge_gate_hitl_extra(ctx, final_state)
+            # v1.46 override 轮留痕补写（机制同上——SSE/turn_events 帧照发，
+            # timing.stages 条目 extra.hitl 由本函数承载 §2.5 重建面；非 override 轮 no-op）
+            _merge_override_hitl_extra(ctx)
+            if final_state.get("kb_gate_action") == "await":
+                # B22 阶段 1 门判定有命中（enforce）：审批行落库→turn 置 awaiting→
+                # 协程释放（零 done 零 close——SSE 连接保持仅心跳，api.md §2.5 awaiting
+                # 语义③；两阶段执行 plan §3.4/ADR-019）
+                await self._finish_awaiting(ctx, final_state)
+                return
+            if final_state.get("kb_gate_action") == "web_only":
+                # B22 web 直达轮审计行（data-model §1.20「web 直达轮亦落一行（轻量无
+                # 载荷）」——R28 最坏失效〔KB 有答案却被静默跳过〕的事后追查依据；
+                # 图一次跑完不中断，行随终态流程并行落库，评审 high#2）
+                await self._persist_gate_audit_row(
+                    ctx, final_state, row_status="no_hit"
+                )
+            elif final_state.get("kb_gate_action") == "pure_kb":
+                # REQ-073/A59 门三段置信带 pure 直答轮审计行（zone-OQ-05）：系统静默
+                # 替用户选了 KB（R28 同类事后无处可查风险面）——enforce 下 pure 轮落一行
+                # status=pure_kb 供抽样；载荷为审计形态（含 zones 键）；REST §2.5 对该
+                # 行不投影 approval 键（zone-OQ-07，前端零改动）。轮照常 completed。
+                await self._persist_gate_audit_row(
+                    ctx, final_state, row_status="pure_kb"
+                )
+            elif "kb_gate_verdict" in final_state:
+                # shadow 观测态审计行（data-model §1.20 六态含 shadow——行为一律现状
+                # hybrid，行承载 hits_summary/previews 供噪声地板 T 标定〔hitl-OQ-17〕
+                # 与弹窗率观测；门 hybrid 回落〔通道失败/异常/竞态防御〕无 verdict 不落行）
+                await self._persist_gate_audit_row(
+                    ctx, final_state, row_status="shadow"
+                )
+            await self._finish_completed(
+                ctx, final_state, query_type=_terminal_query_type()
             )
-        elif final_state.get("kb_gate_action") == "pure_kb":
-            # REQ-073/A59 门三段置信带 pure 直答轮审计行（zone-OQ-05）：系统静默
-            # 替用户选了 KB（R28 同类事后无处可查风险面）——enforce 下 pure 轮落一行
-            # status=pure_kb 供抽样；载荷为审计形态（含 zones 键）；REST §2.5 对该
-            # 行不投影 approval 键（zone-OQ-07，前端零改动）。轮照常 completed。
-            await self._persist_gate_audit_row(
-                ctx, final_state, row_status="pure_kb"
+        except Exception as exc:
+            # 收尾段兜底（P0 轮僵尸面）：挂门开行/终态落库等收尾异常不得外泄为
+            # 未处理栈（后台任务崩、轮永卡 running）——统一走 _fail_turn 收口
+            # failed + error + close_channel（终态已落则 _persist_terminal 返回
+            # None 零重复事件）。
+            await self._fail_turn(
+                ctx,
+                code="500001",
+                message="内部错误",
+                exc=exc,
+                query_type=_terminal_query_type(),
             )
-        elif "kb_gate_verdict" in final_state:
-            # shadow 观测态审计行（data-model §1.20 六态含 shadow——行为一律现状
-            # hybrid，行承载 hits_summary/previews 供噪声地板 T 标定〔hitl-OQ-17〕
-            # 与弹窗率观测；门 hybrid 回落〔通道失败/异常/竞态防御〕无 verdict 不落行）
-            await self._persist_gate_audit_row(
-                ctx, final_state, row_status="shadow"
-            )
-        await self._finish_completed(
-            ctx, final_state, query_type=_terminal_query_type()
-        )
 
     def _maybe_extend_file_gen_envelope(
         self, ctx: _RunContext, business: Mapping[str, Any]

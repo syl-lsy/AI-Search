@@ -3530,7 +3530,7 @@ async def test_get_turn_detail_projects_stage_detail_and_omits_when_absent() -> 
             "detail": "代码执行未完成（沙箱执行面失败，本轮报告继续）",
         },
     ])
-    session = _DetailSession([[turn]])
+    session = _DetailSession([[turn], [], [], [], [], [], [], [], []])
     detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
 
     plan, code_exec = detail.stages
@@ -3569,7 +3569,7 @@ async def test_get_turn_detail_rebuilds_artifacts_from_done_frame() -> None:
 
     turn = _detail_turn_row([])
     session = _DetailSession(
-        [[turn], [], [], [_done_event_row({"artifacts": _FILE_GEN_BRIEFS})], [], [], [], []]
+        [[turn], [], [], [_done_event_row({"artifacts": _FILE_GEN_BRIEFS})], [], [], [], [], []]
     )
     detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
 
@@ -3585,7 +3585,7 @@ async def test_get_turn_detail_omits_artifacts_for_plain_round() -> None:
 
     turn = _detail_turn_row([])
     session = _DetailSession(
-        [[turn], [], [], [_done_event_row({"finish": "completed"})], [], [], [], []]
+        [[turn], [], [], [_done_event_row({"finish": "completed"})], [], [], [], [], []]
     )
     detail = await get_turn_detail(session, str(turn.id), user_id=str(turn.thread_id))
 
@@ -3702,8 +3702,8 @@ def _detail_session_with_thinking(
     turn: Any, thinking_rows: list[Any]
 ) -> _DetailSession:
     """按 get_turn_detail 查询序出列：turn → sources → images → done → feedback →
-    approval → turn_images → thinking 聚合行。"""
-    return _DetailSession([[turn], [], [], [], [], [], [], thinking_rows])
+    approval → intake（批次 5 A6 随批同步）→ turn_images → thinking 聚合行。"""
+    return _DetailSession([[turn], [], [], [], [], [], [], [], thinking_rows])
 
 
 def _event_row(payload: dict[str, Any], seq: int) -> Any:
@@ -3801,8 +3801,8 @@ def _detail_session_with_images(
     turn: Any, image_rows: list[Any], thinking_rows: list[Any] | None = None
 ) -> _DetailSession:
     """按 get_turn_detail 查询序出列：turn → sources → images → done → feedback →
-    approval → turn_images → thinking 聚合行。"""
-    return _DetailSession([[turn], [], image_rows, [], [], [], [], thinking_rows or []])
+    approval → intake（批次 5 A6 随批同步）→ turn_images → thinking 聚合行。"""
+    return _DetailSession([[turn], [], image_rows, [], [], [], [], [], thinking_rows or []])
 
 
 async def test_get_turn_detail_images_preserves_kb_origin_and_ref_no() -> None:

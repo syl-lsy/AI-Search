@@ -236,6 +236,34 @@ class TestL0ShortCircuit:
         _run_node(_base_state(_FULL_QUERY))
         assert emitted == [{"stage_key": "intake", "status": "done"}]
 
+    def test_brief_fields_contract_shape_no_internal_keys(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """brief.fields 契约形状根修（评审 P1-A——data-model §1.24 条目 {value,source}
+        两键同形）：L0 命中 source=extracted（内部 l0 不落）、L1 补面 source=extracted
+        （内部 l1 不落）、confidence 内部键全链剥离——turn_intakes.brief 列 /
+        intake_requested 帧 / 复检 state 单一事实源从落库根上零内部形态。"""
+        l1 = {
+            "intent": "new_trip",
+            "fields": {
+                "hotel_pref": {"value": "西湖边", "confidence": 0.9},
+            },
+            "missing_fields": [],
+            "assumptions": [],
+        }
+        fake = _FakeLightModel({"raw": None, "parsed": IntakeParseOutput(**l1)})
+        monkeypatch.setattr("app.agent.nodes.travel_intake.build_light_model", lambda *_: fake)
+        update = _run_node(_base_state("从上海出发去杭州玩，酒店想住西湖边"))
+        fields = update["travel_brief"]["fields"]
+        # L0 命中键：extracted + 无 confidence
+        assert fields["destination"] == {"value": "杭州", "source": "extracted"}
+        assert fields["origin"] == {"value": "上海", "source": "extracted"}
+        # L1 补面键：extracted + 无 confidence（内部 l1/confidence 不出 brief）
+        assert fields["hotel_pref"] == {"value": "西湖边", "source": "extracted"}
+        for _key, entry in fields.items():
+            assert set(entry) == {"value", "source"}, f"条目键集违约：{entry}"
+            assert entry["source"] in ("extracted", "user", "assist")
+
 
 class TestL0TimeoutGuard:
     def test_l0_extract_timeout_falls_back_to_full_pending(

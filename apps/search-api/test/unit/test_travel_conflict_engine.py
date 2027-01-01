@@ -731,36 +731,46 @@ class TestResolveFixActions:
         assert "lead_anchor" not in result["travel_plan"]["days"][0]
 
 
-# ---- ④ 回路终止性（≤3 轮）与 hard 冲突批次 4 行为 ----
+# ---- ④ 回路终止性（≤3 轮）与 hard 冲突批次 5 挂门行为 ----
 
 
 class TestConflictLoop:
     def _drive_loop(self, state: dict[str, Any], resolver: Any = _resolver()) -> dict[str, Any]:
-        """按图拓扑手工驱动回路：conflict_check → conflict_resolve → route_after_conflict。"""
+        """按图拓扑手工驱动回路：conflict_check → conflict_resolve → route_after_conflict。
+
+        批次 5 三叉（钉定书 §三 A1）：回路 conflict_check ｜ trip_approval_wait 挂点
+        ｜ travel_writer——批次 4「hard 未解直通 writer 出票带标注」形态随挂点启用
+        退役（A3 钉定），终止臂=挂点或 writer 两者。"""
         rounds = 0
         for _ in range(10):  # 远超帽值——证明终止靠帽不靠运气
             state.update(asyncio.run(_run_check(state, resolver)))
             rounds += 1
             state.update(conflict_resolve(state))
             nxt = route_after_conflict(state)
-            if nxt == "travel_writer":
+            if nxt in ("travel_writer", "trip_approval_wait"):
                 return {"state": state, "rounds": rounds, "next": nxt}
         return {"state": state, "rounds": rounds, "next": "loop"}
 
     def test_unfixable_hard_terminates_within_three_rounds(self) -> None:
-        """r6（fixable=False）唯一 hard——无 fixable 未解冲突 → 单轮即出 writer；
-        conflicts[] 载荷留存（批次 5 挂门消费）。"""
+        """r6（fixable=False）唯一 hard——无 fixable 未解冲突 → 单轮即出挂点；
+        conflicts[] 载荷留存 + trip_approval 挂门载荷组装（批次 5 A3——批次 4
+        「直通 writer 出票带标注」形态退役）。"""
         plan = _plan(
             [_day("2027-01-01", [_slot("西湖", "09:00")])],
             budget={"region_band": "华东", "overage_percent": 0.30},
         )
         outcome = self._drive_loop(_state(plan))
-        assert outcome["next"] == "travel_writer"
+        assert outcome["next"] == "trip_approval_wait"
         assert outcome["rounds"] == 1
         assert any(f["rule_id"] == "r6" for f in outcome["state"]["travel_conflicts"])
+        payload = outcome["state"]["trip_gate_payload"]
+        assert payload["kind"] == "trip_approval"
+        assert payload["schema_version"] == 2
+        assert outcome["state"]["trip_gate_verdict"] == "budget"
 
     def test_unresolvable_fixable_terminates_at_cap(self) -> None:
-        """fixable=true 但无 backups 可换——帽值终止（3 轮），不无限回路。"""
+        """fixable=true 但无 backups 可换——帽值终止（3 轮），不无限回路；
+        帽值出回路=挂点 trip_approval_wait（批次 5 A1 三叉）。"""
         attraction = {
             "name": "灵隐寺",
             "city": "杭州",
@@ -770,13 +780,15 @@ class TestConflictLoop:
         days = [_day("2027-01-02", [_slot("灵隐寺", "09:30", lng=120.10)], attractions=["灵隐寺"])]
         state = _state(_plan(days, attractions=[attraction]))  # 零 backups
         outcome = self._drive_loop(state)
-        assert outcome["next"] == "travel_writer"
+        assert outcome["next"] == "trip_approval_wait"
         assert outcome["rounds"] == CONFLICT_LOOP_MAX
         assert outcome["state"]["travel_conflict_round"] == CONFLICT_LOOP_MAX
+        assert outcome["state"]["trip_gate_verdict"] == "conflict"
 
     def test_fixable_conflict_fixed_then_exits(self) -> None:
         """r3 超密度（leisurely×4）——首轮修复删 slot，次轮零冲突出 writer；
-        修复处数与 plan 变更落 state。"""
+        修复处数与 plan 变更落 state；出回路前一轮挂点残留载荷被显式清空
+        （conflict_resolve 恒写两键——LastValue 通道清残留语义）。"""
         coords = [120.15, 120.16, 120.17, 120.18]
         slots = [_slot(f"景点{i}", f"{9 + i * 2:02d}:00", lng=coords[i]) for i in range(4)]
         state = _state(_plan([_day("2027-01-01", slots)], pace="leisurely"))
@@ -785,20 +797,23 @@ class TestConflictLoop:
         assert outcome["rounds"] <= CONFLICT_LOOP_MAX
         fixed_plan = TripPlan.model_validate(outcome["state"]["travel_plan"])
         assert len(fixed_plan.days[0].slots) == 3
+        # 零 hard 终态：挂点载荷 None（writer 直通——零误挂门）
+        assert outcome["state"]["trip_gate_payload"] is None
 
     def test_route_after_conflict_writer_without_conflicts(self) -> None:
         assert route_after_conflict({"travel_conflicts": [], "travel_conflict_round": 1}) == "travel_writer"
 
-    def test_hard_conflicts_retained_not_suspended(self) -> None:
-        """批次 4 无门（§5.4）：hard 冲突不挂起——route 恒出 writer，conflicts[] 留存。"""
+    def test_hard_conflicts_retained_gate_engages(self) -> None:
+        """批次 5 挂点（A3——批次 4 无门形态退役）：未解 hard → route 出
+        trip_approval_wait，conflicts[] 留存进挂门载荷。"""
         plan = _plan(
             [_day("2027-01-01", [_slot("西湖", "09:00")])],
             budget={"region_band": "华东", "overage_percent": 0.30},
         )
         state = _state(plan)
         state.update(asyncio.run(_run_check(state)))
-        assert route_after_conflict(state) == "travel_writer"
-        assert state["travel_conflicts"]  # 载荷留存待批次 5
+        assert route_after_conflict(state) == "trip_approval_wait"
+        assert state["travel_conflicts"]  # 载荷留存（挂门 conflicts 源）
 
 
 # ---- ⑤ 坏形态防御（plan 缺席/非法 → 零冲突 + errors 留痕，不阻塞） ----

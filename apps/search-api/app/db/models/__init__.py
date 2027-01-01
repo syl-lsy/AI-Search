@@ -20,6 +20,8 @@ from app.db.models.eval import EvalItem, EvalRun
 from app.db.models.kb import KbChunk, KbDocument, KbImportJob
 from app.db.models.kb_image import KbImage
 from app.db.models.memory import MemoryArchive, MemoryEvent, MemoryExtractionJob, UserMemorySettings
+from app.db.models.intake import TurnIntake
+from app.db.models.preference import UserPreference
 from app.db.models.source import Source
 from app.db.models.snapshot import Snapshot
 from app.db.models.thread import Thread
@@ -49,6 +51,8 @@ __all__ = [
     "TurnEvent",
     "TurnFeedback",
     "TurnImage",
+    "TurnIntake",
     "User",
     "UserMemorySettings",
+    "UserPreference",
 ]

@@ -104,7 +104,7 @@
 当前阶段（~2026-12-31，分支 `feature/travel-agent`）：
 - 记忆注入域修复包全交付（盘点型问答三点根治，ADR-025，2026-12-24；`docs/memory-inject-delivery-20261224.md`）
 - travel 旅游规划子图进行中（批次 0~4 闭环——批次 4=四专家+统筹+conflict 引擎+writer 真件+域卡持久化，关闸态交付；`docs/travel-b4-delivery-20261231.md`）
-- filegen 意图调优线（2026-12-31 候选载荷与探针证据在 `docs/research/filegen-intent-tuning-20261231/`，运行态发布归用户）
+- filegen 意图调优线收口（候选 v2 已合入仓库三源+无键资产，2027-01-01，A62② HEAD 红清偿；证据在 `docs/research/filegen-intent-tuning-20261231/`）
 - 细节与在途挂账一律见 `docs/PROGRESS.md`。
 
 ## 全局铁律
@@ -116,7 +116,7 @@
 5. **git 分工**：AI 不执行任何 git 写操作（commit/push/stash/branch），完成后停在工作区改动状态并报告清单；git 仅只读诊断。
 6. **一切命令从仓库根跑**：`.env` 的 env_file 相对运行时 cwd 解析；compose 必须走 `make infra-*`（已封装 `--project-directory .`）。
 7. **文档巡检**：每闭环一个环节（批次/工单）必盘点受影响文档 → 逐份判定更新或「无需更新」（留理由）→ 当批更完不留待办 → 留痕 `docs/PROGRESS.md`；巡检未做不算收尾完成；禁止机械 bump 版本号。细则见 `docs/AGENTS.md`。
-8. **AGENTS.md 联邦维护**：含代码/配置/文档内容且职责独立的目录须建卡（纯叶子目录如迁移版本 versions/、测试夹具 fixtures/、提示词模板分域子目录、插件资源等不建卡，由上级卡目录地图登记一行覆盖）；每批巡检的盘点基线纳入「受影响目录的 AGENTS.md」；体量红线：根 ≤12KB / 总纲 ≤6KB / 域卡 ≤3KB / 薄卡 ≤1.5KB，超红线即拆分或下沉。
+8. **AGENTS.md 联邦维护**：含代码/配置/文档内容且职责独立的目录须建卡（纯叶子目录如 datasets/probes/judges/indexers/normalizers/handler、提示词模板分域子目录、插件资源等不建卡，由上级卡目录地图登记一行覆盖）；每批巡检的盘点基线纳入「受影响目录的 AGENTS.md」；体量红线：根 ≤12KB / 总纲 ≤6KB / 域卡 ≤3KB / 薄卡 ≤1.5KB，超红线即拆分或下沉。
 9. **分层依赖方向**：`api/ → services/ → agent/ → config_center/`，agent 永不 import api；`core/` 横切；细节见 `apps/search-api/AGENTS.md`。
 
 ## 命令速查（均从仓库根跑）
@@ -126,7 +126,7 @@
 | 基建 | `preflight` `infra-up` `infra-down` `infra-ps` `infra-logs` `smoke-infra` `nacos-init` |
 | 开发 | `dev`(:8300) `dev-frontend`(:5173) `studio`(:2024) |
 | 测试 | `test` `test-unit` `test-integration` `test-e2e` `test-frontend`（`-unit`/`-component`/`-integration`）`test-changed` |
-| 检查 | `typecheck` `typecheck-backend` `build-frontend` `audit` |
+| 检查 | `typecheck` `typecheck-backend` `build-frontend` `audit` `agents-drift` |
 | 数据库 | `db-migrate` `db-current` `db-upgrade` `db-downgrade` `kb-es-backfill` |
 | 评测 | `eval-sync` `eval-run` `eval-report` `eval-contam` `eval-judge-probe` `eval-probes` |
 

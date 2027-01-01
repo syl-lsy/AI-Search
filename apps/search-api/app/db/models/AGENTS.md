@@ -12,6 +12,7 @@
 | `turn_feedback.py` / `turn_image.py` / `approval.py` | 轮反馈 / 附图登记 / HITL 审批（`TurnApproval`） |
 | `source.py` / `snapshot.py` / `artifact.py` | 来源 / 快照 / 产物 |
 | `kb.py` / `kb_image.py` | KB 文档+分块+导入任务 / KB 图片 |
+| `intake.py` / `preference.py` | travel intake 挂起行（`TurnIntake`，0027）/ 用户偏好键值（`UserPreference`，0028） |
 | `memory.py` | 记忆辅助四表（`UserMemorySettings`/`MemoryEvent`/`MemoryArchive`/`MemoryExtractionJob`）；store 记忆条目不建 ORM |
 | `eval.py` / `decision_divergence.py` | 评测镜像表（`EvalRun`/`EvalItem`）/ 决策分歧样本 |
 | `user.py` | 默认用户 |

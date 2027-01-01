@@ -11,7 +11,7 @@ from starlette.exceptions import HTTPException
 from app.agent.tools.registry import get_tools_registry, start_tools_registry
 from app.api import webhooks
 from app.api.internal import kb_image as internal_kb_image
-from app.api.v1 import artifacts, kb, kb_images, memory, models, sources, threads, turns
+from app.api.v1 import artifacts, kb, kb_images, memory, models, preferences, sources, threads, turns
 from app.api.v1.health import router as health_router
 from app.config_center import start_asset_center
 from app.core.config import common_settings, nacos_settings
@@ -396,6 +396,11 @@ app.include_router(internal_kb_image.router)
 
 # 记忆域（memory-api.md §4，M5/MB1 起）：settings 双端点先行（P0 其余随 MB3）
 app.include_router(memory.router)
+
+# 用户偏好（api.md §9，travel 批次 5 REQ-079/OQ-14）：travel intake「提问后继续」
+# 开关 GET/PUT（§6 总表 #51/#52）——路由零业务逻辑（无行回落缺省不建行/upsert 在
+# PreferenceService，钉定书 §四.4；集成缝延迟 import 见 preferences.py 模块注）
+app.include_router(preferences.router)
 
 # Langfuse webhooks（langfuse-webhooks.md v1.0，M4 批次 2 s4 实装）：非 /api/v1
 # 前缀（/api/webhooks/* 命中 /api/ 成功信封包装前缀，core/middleware/response.py

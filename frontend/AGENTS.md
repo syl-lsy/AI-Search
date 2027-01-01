@@ -6,6 +6,7 @@
 ## 目录地图
 | 文件/子目录 | 职责 |
 |---|---|
+| `package.json` | pnpm workspace 成员清单与脚本（dev/build/typecheck/test/test:e2e）；依赖版本 `==` 锁定 |
 | `index.html` | 入口 HTML；CSP 最小集（`script-src 'self'`、`img-src 'self' http: https: data:`、`style-src 'self' 'unsafe-inline'`）+ 首帧主题预置脚本 |
 | `vite.config.ts` | 别名 `@`→`./src`；host 钉死 `127.0.0.1:5173`；proxy `/api`→`http://127.0.0.1:8300` |
 | `vitest.config.ts` | jsdom；收集 `test/unit` `test/integration` `test/component`；coverage `src/**`（排除 main.ts/css/d.ts）四维阈值 80 |

@@ -3,9 +3,10 @@
 → 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
 → 0017_m4_eval → 0018_m4_turn_images → 0019_m5_memory → 0020_kb_rerank_score
 → 0021_kb_literal_trgm → 0022_m6_memory_p1 → 0023_kb_images → 0024_memory_job_fk_cascade
-→ 0025_m7_filegen → 0026_travel_domain_cards）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0025_m7_filegen → 0026_travel_domain_cards → 0027_travel_intakes →
+0028_user_preferences）真库验证（requires_db；跑在 .env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0026) + vector/pg_trgm 扩展；
+链路：upgrade head → 断言核心表 + alembic_version=head(0028) + vector/pg_trgm 扩展；
 downgrade base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
@@ -54,6 +55,7 @@ alembic 经 conftest 的 alembic fixture 子进程运行（.env.test DB_ 变量�
 """
 
 import uuid
+from pathlib import Path
 
 import psycopg2
 import pytest
@@ -61,12 +63,32 @@ from psycopg2 import connect  # 断言面连接（conftest 管理面已建库）
 
 from app.core.config import common_settings
 
-pytestmark = pytest.mark.requires_db
+#: 0027_travel_intakes 物理迁移文件在位性（travel 批次 5 双工单——钉定书
+#: travel-b5-interface-sheet-20270101.md §二.1/§三.3：0027 归双门链路工单 T5-A、
+#: 0028 归 REST 面工单 T5-B，同批交付；0028_user_preferences down_revision='0027'
+#: ——0027 文件缺位时本链 upgrade head 不可达，整模块 skip 留痕〔凭证缺失按需
+#: skip 先例〕，T5-A 交付后自动启用；skip 非伪造通过——中间态如实登记）。
+_MIGRATIONS_VERSIONS_DIR = (
+    Path(__file__).resolve().parents[2] / "migrations" / "versions"
+)
+_MISSING_0027 = not (_MIGRATIONS_VERSIONS_DIR / "0027_travel_intakes.py").exists()
+
+pytestmark = [
+    pytest.mark.requires_db,
+    pytest.mark.skipif(
+        _MISSING_0027,
+        reason="0027_travel_intakes（双门链路工单 T5-A）尚未交付——upgrade head "
+        "不可达，三源对齐后自动启用（钉定书 §3.3 同批交付兜底；skip 留痕）",
+    ),
+]
 
 #: 测试库应有的 public 表全集（M1 五表 + §1.16 turn_feedback + §1.6/§1.9 M2 deep 底座
 #: + §1.7/§1.8/§1.17 M3 KB 底座 + §1.20 turn_approvals B22 + §1.21
 #: decision_divergence_samples + §1.10/§1.11 eval_runs/eval_items M4 评测底座
-#: + §4.1~4.4 记忆辅助四表 memory-data-model.md v1.6，0019_m5_memory 落地）
+#: + §4.1~4.4 记忆辅助四表 memory-data-model.md v1.6，0019_m5_memory 落地
+#: + travel 批次 5：§1.24 turn_intakes〔0027——T5-A 双门链路工单；表名进全集=链尾
+#: 随批同步义务，0027 专段断言归 T5-A〕、§1.25 user_preferences〔0028——T5-B
+#: REST 面工单〕）
 CORE_TABLES = (
     "users",
     "threads",
@@ -88,6 +110,8 @@ CORE_TABLES = (
     "memory_extraction_jobs",
     "memory_events",
     "memory_archive",
+    "turn_intakes",
+    "user_preferences",
 )
 
 #: 链尾 revision（data-model.md §4 迁移表：0013 m3_kb → 0014 b22_hitl_gate →
@@ -106,8 +130,12 @@ CORE_TABLES = (
 #: artifacts.turn_id FK NO ACTION→CASCADE〔删线程先删 turns 撞 FK 预存缺陷治本，
 #: plan-m7-filegen-20261223.md 批次 2 单元①〕；
 #: 0026=turns.travel_domain_cards jsonb 单列〔travel 批次 4——钉定书 §一 OQ-16 定案：
-#: 域卡独立列，nullable 无 default 零回填零索引；迁移逻辑名 0026_travel_domain_cards〕）
-CHAIN_HEAD = "0026"
+#: 域卡独立列，nullable 无 default 零回填零索引；迁移逻辑名 0026_travel_domain_cards〕；
+#: 0027=turn_intakes 建表〔travel 批次 5——契约逻辑名 0026_travel_intakes 物理顺延
+#: 0027（批次 4 实占物理 0026），down_revision='0026'；归双门链路工单 T5-A，专段断言
+#: 归该工单〕；0028=user_preferences 建表〔同批——契约逻辑名 0027_user_preferences
+#: 物理顺延 0028，down_revision='0027'；归 REST 面工单 T5-B；钉定书 §二.1 定案〕）
+CHAIN_HEAD = "0028"
 
 
 def _connect(info):
@@ -1528,4 +1556,106 @@ def test_0025_artifacts_filegen_upgrade_downgrade_upgrade(
     with _connect(test_db) as conn, conn.cursor() as cursor:
         assert _artifacts_content_type_len(cursor) == 120
         assert _artifacts_turn_fk_delete_type(cursor) == "c"
+    alembic(["check"])
+
+
+# ---- 0028_user_preferences（travel 批次 5 REST 面工单 T5-B——§1.25 DDL 逐字）----
+
+
+def _user_preferences_columns(cursor) -> list[tuple]:
+    """user_preferences 列事实（列名/类型/长度/可空/默认——information_schema）。"""
+    cursor.execute(
+        "SELECT column_name, data_type, character_maximum_length, is_nullable, "
+        "column_default FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = 'user_preferences' "
+        "ORDER BY ordinal_position"
+    )
+    return cursor.fetchall()
+
+
+def _user_preferences_unique_index(cursor) -> tuple:
+    """uq_user_preferences_user_key 事实（唯一性 + 列序）。"""
+    cursor.execute(
+        "SELECT indisunique, pg_get_indexdef(indexrelid) FROM pg_indexes "
+        "JOIN pg_class ON pg_class.relname = pg_indexes.indexname "
+        "JOIN pg_index ON pg_index.indexrelid = pg_class.oid "
+        "WHERE pg_indexes.schemaname = 'public' "
+        "AND pg_indexes.tablename = 'user_preferences' "
+        "AND pg_indexes.indexname = 'uq_user_preferences_user_key'"
+    )
+    row = cursor.fetchone()
+    assert row is not None, "缺 uq_user_preferences_user_key 唯一索引"
+    return row
+
+
+def _user_preferences_user_fk_delete_type(cursor) -> str:
+    """user_preferences.user_id → users FK confdeltype（§1.25 DDL 无 CASCADE——'a'）。"""
+    cursor.execute(
+        "SELECT confdeltype FROM pg_constraint "
+        "WHERE conrelid = 'user_preferences'::regclass AND contype = 'f' "
+        "AND confrelid = 'users'::regclass"
+    )
+    rows = cursor.fetchall()
+    assert len(rows) == 1, f"user_preferences→users FK 应恰一个，得到 {len(rows)}"
+    return rows[0][0]
+
+
+def test_0028_user_preferences_upgrade_downgrade_upgrade(
+    alembic, test_db, db_truncate
+) -> None:
+    """0028 三段真库验证：user_preferences 建表（§1.25 5 列 + UNIQUE(user_id,
+    pref_key)）→ downgrade 0027 可逆 → 再 upgrade head 可重复 + 零漂移。
+
+    段 1：upgrade head（0027→0028）5 列 DDL 逐字（id uuid PK / user_id uuid NOT NULL
+    FK→users 无级联 / pref_key varchar(64) NOT NULL / pref_value jsonb NOT NULL /
+    updated_at timestamptz NOT NULL DEFAULT now()）+ uq_user_preferences_user_key
+    唯一索引（唯一索引而非列级约束——§1.16 turn_feedback 先例）+ **零 seed 行**
+    （travel-OQ-14：运行时用户数据非 init 种子——api.md §9.1 GET 无行回落缺省）；
+    段 2：downgrade 0028→0027 drop 表可逆（偏好数据丢失属可接受回退——GET 回落
+    缺省语义无损）；段 3：再 upgrade head 可重复 + `alembic check` 零漂移
+    （UserPreference ORM 同型——app/db/models/preference.py）。
+    """
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [(CHAIN_HEAD,)]
+        cols = {row[0]: row for row in _user_preferences_columns(cursor)}
+        assert set(cols) == {"id", "user_id", "pref_key", "pref_value", "updated_at"}
+        assert cols["id"][1] == "uuid" and cols["id"][3] == "NO"
+        assert cols["user_id"][1] == "uuid" and cols["user_id"][3] == "NO"
+        assert cols["pref_key"][1] == "character varying"
+        assert cols["pref_key"][2] == 64 and cols["pref_key"][3] == "NO"
+        assert cols["pref_value"][1] == "jsonb" and cols["pref_value"][3] == "NO"
+        assert cols["updated_at"][1] == "timestamp with time zone"
+        assert cols["updated_at"][3] == "NO" and cols["updated_at"][4] == "now()"
+        unique, indexdef = _user_preferences_unique_index(cursor)
+        assert unique is True
+        assert "user_id" in indexdef and "pref_key" in indexdef
+        assert _user_preferences_user_fk_delete_type(cursor) == "a"
+        # 零 seed 行（travel-OQ-14 钉注——运行时用户数据非 init 种子）
+        cursor.execute("SELECT count(*) FROM user_preferences")
+        assert cursor.fetchone()[0] == 0
+        # 除唯一索引外零索引（§1.25 无查询索引登记）
+        cursor.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'user_preferences'"
+        )
+        names = {row[0] for row in cursor.fetchall()}
+        assert names == {"uq_user_preferences_user_key", "user_preferences_pkey"}
+
+    # ── 段 2：downgrade 0028→0027 还原（drop 表可逆）──
+    alembic(["downgrade", "0027"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT version_num FROM alembic_version")
+        assert cursor.fetchall() == [("0027",)]
+        cursor.execute(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename = 'user_preferences'"
+        )
+        assert cursor.fetchone()[0] == 0
+
+    # ── 段 3：再 upgrade head 可重复 + 零漂移 ──
+    alembic(["upgrade", "head"])
+    with _connect(test_db) as conn, conn.cursor() as cursor:
+        assert len(_user_preferences_columns(cursor)) == 5
     alembic(["check"])

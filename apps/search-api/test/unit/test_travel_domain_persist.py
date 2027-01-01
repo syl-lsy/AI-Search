@@ -169,5 +169,28 @@ class TestPersistDomainCard:
 
         assert callable(persist_module._default_session_factory)
 
+    async def test_default_assembly_path_regression(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """缺省装配路径回归（批次 5 验收探针实证缺陷）：不传 session_factory 时，
+        _default_session_factory() 必须返回 async_sessionmaker 本体（零参可调用、
+        调用产出 AsyncSession/async 上下文管理器）——调用点再 factory() 取会话。
+        历史缺陷：实现多调用一层（get_session_factory()()），缺省路径二次调用直接
+        TypeError → 被包成 DomainCardPersistError；注入缝单测全绿掩盖了它。
+
+        懒导入源在 app.db.session.get_session_factory——patch 其导入源（零网络全 mock），
+        断言缺省路径走通不抛 TypeError 且合并语义正确。"""
+        existing = {"hotel": _card("H1")}
+        session = _FakeSession(row=_FakeRow(dict(existing)))
+        stub_factory = _FakeFactory(session)
+        monkeypatch.setattr(
+            "app.db.session.get_session_factory", lambda: stub_factory
+        )
+
+        await persist_domain_card(str(_TURN_UUID), "transport", _card())  # 缺省装配
+
+        assert stub_factory.calls == 1  # 调用点 factory() 恰好取一次会话
+        assert session.commits == 1
+        assert session.assigned == {"hotel": _card("H1"), "transport": _card()}
+        assert existing == {"hotel": _card("H1")}  # 既有 map 零突变
+
     def test_error_type_exported(self) -> None:
         assert issubclass(DomainCardPersistError, Exception)

@@ -16,6 +16,8 @@
 | `judge_client.py` | JudgeClient 判分调用（经 litellm 网关，schema 重试 2 次） |
 | `contamination.py` / `setops.py` / `probes.py` | 污染块名单过滤、检索集合运算、探针族纯函数分析 |
 | `datasets_io.py` / `experiment_runner.py` / `seed_online_eval_dataset.py` | 数据集快照 IO（加密集仅内存解密）、实验子进程 runner、线上评估数据集播种 |
+| `benchmark_blocklist.json` | 污染块名单屏蔽 URL 前缀（`blocked_prefixes`） |
+| `judge_models.json` | 判分模型路由配置（`default` / `local`） |
 
 ## 硬规则
 1. `eval-*` 全族**不进 CI**，人工经 Makefile 触发（`make eval-sync|eval-run|eval-report|eval-contam|eval-judge-probe|eval-probes`）；单元测试只覆盖纯函数与装配契约。

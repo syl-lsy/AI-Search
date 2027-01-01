@@ -249,11 +249,20 @@ class MainState(TypedDict, total=False):
     travel_conflicts: list[dict[str, Any]]  # conflict_check 产出（批次 4 冲突引擎）
     travel_fixed: int  # conflict_resolve 回路 auto-fix 修复处数（stage(conflict,done).extra.fixed 同源）
     # travel 批次 4 真件扩三键（钉定书 §四/§五/§八——route_after_conflict 回路计数面/
-    # TripPlan 汇总载体/writer trip artifact 登记行旁路捕获源；test_stub_graphs 增量
+    # TripPlan 汇总载体/登记行旁路捕获源；test_stub_graphs 增量
     # 锁双面投影）
     travel_plan: dict[str, Any]  # travel_orchestrate 汇总 TripPlan.model_dump（snake dict）
     travel_conflict_round: int  # conflict_check 入口 +1 回路计数（route_after_conflict 判据）
     travel_artifacts: list[dict[str, Any]]  # travel_writer trip 登记行（TurnRunner 旁路捕获→done.artifacts，file_gen 同款惯例）
+    # travel 批次 5 双门产出同名回填（R14① 与 TravelState 同名投影——语义见 TravelState
+    # 批次 5 块注；输入键 approval_choice/approval_note 复用上方 B22 既有声明）
+    intake_action: str  # intake 门挂起信号（TurnRunner final_state 消费）
+    intake_requested: dict[str, Any]  # intake_requested 帧载荷（TurnRunner 发布源）
+    intake_resume: dict[str, Any]  # 复检输入（TurnRunner resume 注入投影）
+    intake_wrapup: bool  # 缺目的地收尾信号（route_after_intake END 臂判据）
+    trip_gate_payload: dict[str, Any] | None  # trip_approval 门载荷（open_approval 写入源）
+    trip_gate_verdict: str  # 门触发源留痕（verdict 列）
+    selection: str  # 阶段 2 输入投影（TurnRunner resume 注入）
     # 横切（批次 2a ADR-M3 落型：**MainState 侧改普通类型**——checkpointer 挂根图后
     # 全通道跨轮持久，add/or_ 无法经输入重置，前轮 errors/degraded 会污染后轮图内判据
     # （merge_dedupe _has_real_source_failure 等）与 done.diagnostics 聚合；普通
@@ -488,6 +497,23 @@ class TravelState(TypedDict, total=False):
     travel_plan: dict[str, Any]  # TripPlan.model_dump（travel_orchestrate 汇总——批次 4 真件）
     travel_conflict_round: int  # conflict_check 回路计数（批次 4 真件；初始 0）
     travel_artifacts: list[dict[str, Any]]  # trip 登记行（travel_writer 产出→done.artifacts）
+    # travel 批次 5 双门（钉定书 §三 A5——图内 state-only，零新落库列；TurnRunner
+    # 逐轮重置输出键/复检与恢复路径注入输入键；MainState 同名投影见其批次 5 块）：
+    intake_action: str  # intake 门挂起信号：""（常态）|"await"（tier1 缺+执行面在场——
+    #                     route_after_intake 挂点臂；关闸/无执行面=批次 2 直通退化 G3）
+    intake_requested: dict[str, Any]  # intake_requested SSE 帧载荷（api.md §7.2——
+    #                                   fields[]/missing_fields/registry_version/expires_at?）
+    intake_resume: dict[str, Any]  # 复检输入（TurnRunner 注入：{brief, registry_fields,
+    #                                 timeout_assist?, source?}——regenerate 重规划复检同键）
+    intake_wrapup: bool  # 缺目的地收尾信号（timeout_assist+目的地空不可假设——
+    #                      route_after_intake END 臂；OQ-14/G2 实施批评审钉字落地面）
+    trip_gate_payload: dict[str, Any] | None  # trip_approval 门 gate_payload
+    #   （{schema_version:2, kind:"trip_approval", conflicts, budget_overage?,
+    #   transport_options}——turn_approvals 复用行载体，R-T6 零 DDL）
+    trip_gate_verdict: str  # 门触发源：budget|transport|conflict（verdict 列留痕）
+    selection: str  # 阶段 2 输入（TurnRunner 注入）：adjust 选中 transport option_id
+    approval_choice: str  # 阶段 2 输入（TurnRunner 注入）：approve|adjust（cancel 不恢复）
+    approval_note: str  # 阶段 2 输入（TurnRunner 注入）：裁决补充指令（R35 sanitize 后）
     answer_md: str  # TurnRunner 终态落库统一读该键（travel_writer 产出——行程报告）
     # 横切（与 DeepState 同形——批次 4/5 消费面预声明，桩轮零写入）
     usage_total: int

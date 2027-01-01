@@ -3,7 +3,7 @@
 
 .PHONY: dev dev-frontend studio test test-frontend test-frontend-unit test-frontend-integration \
         test-frontend-component test-unit test-integration test-e2e test-changed typecheck \
-        typecheck-backend \
+        typecheck-backend agents-drift \
         build-frontend audit \
         db-migrate db-current db-upgrade db-downgrade \
         preflight infra-up infra-down infra-ps infra-logs nacos-init smoke-infra \
@@ -139,6 +139,11 @@ typecheck-backend:
 typecheck:
 	pnpm --filter frontend exec vue-tsc --noEmit
 	$(MAKE) typecheck-backend
+
+# AGENTS.md 联邦漂移检测（L1；目录地图/缺卡/体量红线/断链/根卡导航，只读）。
+# exit 0=干净（warn 不计） 1=有漂移。Stop/PostToolUse hook（L2/L3）内部跑同一检测器
+agents-drift:
+	uv run python scripts/check_agents_md_drift.py --full
 
 # ── 构建与依赖审计 ───────────────────────────────────────────────────
 

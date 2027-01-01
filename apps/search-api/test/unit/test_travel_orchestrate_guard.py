@@ -420,6 +420,30 @@ class TestGuards:
         assert "杭州" in block
         assert "2027-05-01" in block
 
+    def test_brief_block_defensive_truncation(self) -> None:
+        """投影侧防御截断（评审 P2-h 注入面兜底——值链路无长度帽时的提示词 token
+        放大防线）：单值 >500 字符截断到帽值、数组 >10 项截到前 10 项；正常值
+        原样透传（截断纯投影内部行为，零契约语义）。"""
+        long_value = "长" * 2000
+        big_list = [f"项{i}" for i in range(50)]
+        brief = {
+            "fields": {
+                "origin": {"value": long_value, "source": "user"},
+                "companion": {"value": big_list, "source": "user"},
+                "destination": {"value": "杭州", "source": "user"},
+            },
+            "missing_fields": [],
+            "assumptions": [],
+        }
+        block = orch._brief_block(brief)
+        origin_line = next(line for line in block.splitlines() if line.startswith("- origin:"))
+        assert len(origin_line.removeprefix("- origin:").strip()) == orch._BRIEF_VALUE_CAP
+        companion_line = next(
+            line for line in block.splitlines() if line.startswith("- companion:")
+        )
+        assert "项9" in companion_line and "项10" not in companion_line
+        assert "杭州" in block  # 正常值原样
+
     def test_disclosure_line_wording(self) -> None:
         outcome = {"domain": "hotel", "status": "unverified", "failed": True}
         line = orch._disclosure_line(outcome)

@@ -37,13 +37,14 @@ class DomainCardPersistError(Exception):
 def _default_session_factory() -> Any:
     """生产会话工厂（懒导入——工具模块导入期不触 db 引擎单例；save_snapshot 同款）。
 
-    形态契约：零参可调用返回 AsyncSession 实例（async with 直用）——
-    get_session_factory() 返回 async_sessionmaker 本体，此处再调用一层产出会话
-    （批次 2 修复轮 live 验证形态，错配必抛 TypeError 的教训面）。
+    形态契约：返回 async_sessionmaker 本体（零参可调用对象）——调用点
+    ``factory()`` 才产出 AsyncSession（async with 直用），本函数**不再**多调用
+    一层（批次 2 修复轮 live 验证形态：多调用一层 / 少调用一层都会让调用点
+    二次调用抛 TypeError 的教训面——批次 5 验收探针曾实证此回归）。
     """
     from app.db.session import get_session_factory
 
-    return get_session_factory()()
+    return get_session_factory()
 
 
 async def persist_domain_card(

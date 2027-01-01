@@ -52,6 +52,25 @@ APPROVAL_CHOICES = ("kb_only", "web_only", "both", "custom")
 #: 的版本门槛——读不懂的版本 → 轮 failed + 明确 error，不猜（TurnRunner 恢复段消费）
 GATE_PAYLOAD_SCHEMA_VERSION = 1
 
+# ---- travel trip_approval 门形状常量（travel 批次 5 / data-model.md §1.20 travel
+# ---- 形态 / api.md §2.13 v1.66；与 v1 常量同址——K5 批次 5 第一优先实现缝）----
+
+#: travel 门 gate_payload.schema_version=2（立项「schema_version=1 新起点」为技术性
+#: 口误、批次决定书勘误为 2——api.md §2.13 gate_payload travel 形态逐字）
+TRIP_GATE_PAYLOAD_SCHEMA_VERSION = 2
+
+#: gate_payload 判别键 kind 值（R30 读侧按 kind/schema_version 分派表——钉定书 §四.6）
+TRIP_GATE_KIND = "trip_approval"
+
+#: travel 门轮 choice 三值（api.md §2.13 v1.66——**仅 gate_kind="trip_approval" 轮
+#: 合法**；跨模式混用一律 400001，判定载体=审批行 gate_payload.kind 行级）。
+#: **APPROVAL_CHOICES 四值常量不动**——B22 KB 门轮值域锚逐字节（K6）。
+TRIP_APPROVAL_CHOICES = ("approve", "adjust", "cancel")
+
+#: travel 门 verdict 列触发源（budget=预算超支 r6 非 fixable；transport=交通多解
+#: 待选〔MVP 不可达时空转零键〕；conflict=硬冲突 ≤3 轮未解）——varchar(12) 容量内
+TRIP_VERDICT_SOURCES = ("budget", "transport", "conflict")
+
 
 class TurnApproval(Base):
     """轮次审批门记录（UNIQUE(turn_id) 一轮一行；超时部分索引 WHERE status='pending'）。"""

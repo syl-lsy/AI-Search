@@ -60,6 +60,7 @@ from app.agent.tools.registry import CircuitBreaker
 from app.agent.tools.travel.amap import AMAP_ROUTE_IMPLEMENTED_MODES, AmapChannel
 from app.agent.tools.travel.guards import ToolCallBudget, TravelBudgetExhaustedError
 from app.config_center.validator import TravelConflictSpec
+from app.db.models.approval import TRIP_GATE_KIND, TRIP_GATE_PAYLOAD_SCHEMA_VERSION
 from app.schemas.trip import (
     BBox,
     DayPlan,
@@ -74,11 +75,13 @@ __all__ = [
     "ConflictFinding",
     "ConflictRule",
     "RULE_REGISTRY",
+    "assemble_trip_gate_payload",
     "conflict_check",
     "conflict_check_node",
     "conflict_resolve",
     "default_route_time_resolver",
     "route_after_conflict",
+    "trip_gate_verdict_of",
 ]
 
 # ── 代码常量（与环境无关的纯逻辑值——配置三分法归代码层）──
@@ -1104,6 +1107,90 @@ conflict_check = conflict_check_node()
 # ── 节点：conflict_resolve（零 LLM 零 IO 确定性修复）──
 
 
+# ── trip_approval 挂门（travel 批次 5——钉定书 §三 A3；api.md §7.2:1167 形状）──
+
+
+def trip_gate_verdict_of(
+    hard_findings: list[Mapping[str, Any]], *, transport_options: list[Mapping[str, Any]]
+) -> str:
+    """触发源判定（verdict 列留痕，varchar(12) 容量内）：
+
+    - ``budget``=预算超支触发（r6 非 fixable——须 HITL 确认，立项 §3.4 表值 15%）；
+    - ``transport``=交通多解待选（transport_options 非空——**MVP 不可达时空转零键**：
+      TripPlan.transport 多腿方案/统筹标注为源，实施批评审钉字；options 缺席恒不判
+      transport）；
+    - ``conflict``=硬冲突 ≤3 轮未解（round≥3 或仅 non-fixable hard）。"""
+    if any(str(f.get("rule_id")) == "r6" for f in hard_findings):
+        return "budget"
+    if transport_options:
+        return "transport"
+    return "conflict"
+
+
+def assemble_trip_gate_payload(
+    snapshot: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """挂门载荷组装（conflict_resolve 消费——api.md §2.13/§7.2 travel 形态逐字）。
+
+    返回 ``(payload, verdict)``：payload=契约四键形态（无内部键——直接落
+    turn_approvals.gate_payload）；verdict=触发源 budget|transport|conflict（payload
+    为 None 时 ""）。
+
+    ``{schema_version: 2, kind: "trip_approval", conflicts[], budget_overage?,
+    transport_options[]}``。
+
+    挂点判据（与 route_after_conflict 挂点臂同构）：存在 hard 冲突 ∧（round≥
+    CONFLICT_LOOP_MAX ∨ 无 fixable hard——仅 non-fixable 如 r6/r4-window/r9）。
+    零 hard / 回路轮（round<3 且有 fixable 待复检）→ (None, "")（键可省，
+    TurnRunner 不挂门）。conflicts[] 仅承载 hard 条目（soft 建议性不进门）；
+    budget_overage 自 plan.budget.overage_percent 透传（超 0 才携带——键可省）；
+    transport_options MVP 恒空列表（不可达空转零键——A3 钉定）。"""
+    findings = snapshot.get("travel_conflicts")
+    if not isinstance(findings, list):
+        return None, ""
+    hard = [
+        f
+        for f in findings
+        if isinstance(f, Mapping) and f.get("severity") == "hard"
+    ]
+    if not hard:
+        return None, ""
+    round_no = int(snapshot.get("travel_conflict_round") or 0)
+    has_fixable = any(f.get("fixable") is True for f in hard)
+    if round_no < CONFLICT_LOOP_MAX and has_fixable:
+        return None, ""  # 回路轮——复检未收敛，不挂门
+    plan = snapshot.get("travel_plan")
+    budget_overage = 0.0
+    if isinstance(plan, Mapping):
+        budget = plan.get("budget")
+        if isinstance(budget, Mapping):
+            try:
+                budget_overage = float(budget.get("overage_percent") or 0.0)
+            except (TypeError, ValueError):
+                budget_overage = 0.0
+    conflicts_payload = [
+        {
+            "rule_id": str(f.get("rule_id")),
+            "severity": "hard",
+            "entities": [str(e) for e in (f.get("entities") or []) if e],
+            **({"suggestion": str(f["suggestion"])} if f.get("suggestion") else {}),
+        }
+        for f in hard
+    ]
+    # MVP 不可达空转零键：transport_options 无源恒空（多解形态挂门组装归实施批评审钉字）
+    transport_options: list[Mapping[str, Any]] = []
+    verdict = trip_gate_verdict_of(hard, transport_options=transport_options)
+    payload: dict[str, Any] = {
+        "schema_version": TRIP_GATE_PAYLOAD_SCHEMA_VERSION,
+        "kind": TRIP_GATE_KIND,
+        "conflicts": conflicts_payload,
+        "transport_options": [],
+    }
+    if budget_overage > 0:
+        payload["budget_overage"] = budget_overage
+    return payload, verdict
+
+
 def conflict_resolve(state: Mapping[str, Any], config: RunnableConfig | None = None) -> dict[str, Any]:
     """修复动作执行 + 修复处数回填（``stage(conflict,done).extra={"fixed": N}``——
     api.md §7.4 冻结例形态；travel_fixed 同源）。plan 缺席/非法=零修复直通（不阻塞）。
@@ -1137,29 +1224,51 @@ def conflict_resolve(state: Mapping[str, Any], config: RunnableConfig | None = N
         )
         fixed += action(plan, finding)
     emit_stage("conflict", "done", extra={"fixed": fixed})
-    result: dict[str, Any] = {"travel_fixed": fixed}
+    # 批次 5 trip_approval 挂门载荷（A3）：修复后仍有未解 hard（round≥帽值或仅
+    # non-fixable）→ 组装挂点载荷；每轮恒写两键（None 显式清前轮回残留——LastValue
+    # 通道语义），TurnRunner 只在图终态挂点臂消费。
+    gate_payload, gate_verdict = assemble_trip_gate_payload(
+        {
+            "travel_conflicts": findings,
+            "travel_plan": plan.model_dump(by_alias=True) if by_alias else plan.model_dump(),
+            "travel_conflict_round": snapshot.get("travel_conflict_round") or 0,
+        }
+    )
+    result: dict[str, Any] = {
+        "travel_fixed": fixed,
+        "trip_gate_payload": gate_payload,
+        "trip_gate_verdict": gate_verdict,
+    }
     if fixed:
         result["travel_plan"] = plan.model_dump(by_alias=True) if by_alias else plan.model_dump()
     return result
 
 
-# ── 条件边：route_after_conflict（回路判据——钉定书 §5.2）──
+# ── 条件边：route_after_conflict（回路/挂点判据——钉定书 §三 A1 三叉扩）──
 
 
 def route_after_conflict(state: Mapping[str, Any]) -> str:
-    """conflict_resolve 出条件边：``round < CONFLICT_LOOP_MAX ∧ 存在 fixable 未解
-    hard 冲突`` → 回 conflict_check（≤3 轮回路）；否则进 travel_writer。
-    批次 4 无门（§5.4）：hard 冲突未解**不挂起**——出票带 conflicts 标注收口
-    completed（载荷留存待批次 5 trip_approval 挂门）。"""
+    """conflict_resolve 出条件边三叉（批次 4 回路判据逐字保留+挂点臂扩员）：
+
+    - ``round < CONFLICT_LOOP_MAX ∧ 存在 fixable 未解 hard 冲突`` → 回 conflict_check
+      （≤3 轮回路——既有判据逐字节不动）；
+    - 存在未解 hard（round≥帽值 或 仅 non-fixable 如 r6/r4-window/r9）→
+      ``trip_approval_wait`` 挂点（trip_approval 门——批次 4 出票带标注收口形态
+      随挂点启用而退役，hard 不再直通 writer）；
+    - else（零 hard / soft-only）→ travel_writer。"""
     snapshot: dict[str, Any] = dict(state)
     round_no = int(snapshot.get("travel_conflict_round") or 0)
     findings = snapshot.get("travel_conflicts")
-    unresolved_fixable = isinstance(findings, list) and any(
-        isinstance(f, Mapping) and f.get("fixable") is True and f.get("severity") == "hard"
-        for f in findings
+    hard_findings = (
+        [f for f in findings if isinstance(f, Mapping) and f.get("severity") == "hard"]
+        if isinstance(findings, list)
+        else []
     )
+    unresolved_fixable = any(f.get("fixable") is True for f in hard_findings)
     if round_no < CONFLICT_LOOP_MAX and unresolved_fixable:
         return "conflict_check"
+    if hard_findings:
+        return "trip_approval_wait"
     return "travel_writer"
 
 

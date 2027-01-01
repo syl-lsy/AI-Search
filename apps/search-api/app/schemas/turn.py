@@ -13,9 +13,17 @@ SourceBrief/StageBrief 对齐 §2.5 sources[]/stages[] 形状。
 - has_artifacts 属 ThreadDetail（thread.py）：已转真实投影（service 层 EXISTS artifacts）。
 """
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Union
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    model_serializer,
+    model_validator,
+)
 
 from app.schemas.common import SearchMode, TurnStatus
 from app.schemas.thread import ThreadCreate
@@ -45,7 +53,13 @@ SourceType = Literal["web", "kb"]
 # 与 frontend/src/types/api.d.ts CancelReason 镜像同批）
 CancelReason = Literal["user", "superseded", "rolled_back", "timeout"]
 DegradedReason = Literal["timeout", "budget", "source_failure"]
-ApprovalChoice = Literal["kb_only", "web_only", "both", "custom"]
+# v1.66 travel trip_approval 门 choice 三值（REQ-079——仅 gate_kind="trip_approval"
+# 轮合法，判据载体=审批行 gate_payload.kind 行级；B22 KB 门轮四值仍合法、跨模式
+# 混用一律 400001——判定归服务层，本 Literal 为请求/响应联合值域 additive 扩展）
+TravelApprovalChoice = Literal["approve", "adjust", "cancel"]
+# §2.13 v1.66 起 choice 联合值域（B22 四值 + travel 三值）——与 frontend api.d.ts
+# ApprovalChoice 镜像同批同构（七值联合；B22 门轮请求体形状逐字节不变 G3）
+ApprovalChoice = Literal["kb_only", "web_only", "both", "custom", "approve", "adjust", "cancel"]
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -57,10 +71,21 @@ class ApprovalDecisionRequest(BaseModel):
     （decide_approval，评审遗留④批次 5 清偿——原实现边界与服务层均硬编码 500、
     键不消费）；**任意 choice 可附带**——协议面无 choice 限制，api.md §2.13 note
     宽口径钉正；服务端过 query 同款 sanitize 管道〔R35〕后落库，不改检索范围。
+
+    **v1.66 travel trip_approval 门 additive 扩展（REQ-079，批次 5）**：choice 值域
+    扩 travel 三值 approve|adjust|cancel（仅 gate_kind="trip_approval" 轮合法——
+    跨模式混用判定归服务层 gate_payload.kind 行级判读）；**可选键 selection**
+    （string）——仅 choice="adjust" 时必填、值=gate_payload.transport_options[]
+    .option_id，其余 choice 携带或取值不在域 → 400001（须行内 gate_payload 域数据，
+    判定归服务层第二道）；B22 KB 门轮请求体形状逐字节不变〔G3〕——不携带 selection
+    的既有调用行为零变化。
     """
 
     choice: ApprovalChoice
     note: str | None = Field(default=None, max_length=1000)
+    # v1.66 travel 门 selection（§2.13）——DTO 第一道只管形状（可选 string），
+    # adjust 必填与值域归服务层（需要 gate_payload.transport_options 行级数据）
+    selection: str | None = Field(default=None, description="travel adjust 选中交通方案 option_id（仅 choice=adjust 合法——域校验归服务层）")
 
 
 class ApprovalDecisionData(BaseModel):
@@ -235,6 +260,107 @@ class TurnRegenerateResult(BaseModel):
     status: Literal["running"]
 
 
+# ---- §2.15/§2.16 intake 问询门（travel 批次 5，REQ-079；api.md v1.66 增节）----
+
+
+#: §2.15 answers 值域 / brief.fields[].value（`string | number | string[]`——api.md
+#: §2.15「类型不合 400001」逐字）：Strict 三值拒 lax 静默转换——bool 不入 number
+#: 域（pydantic v2 strict int/float 拒 bool）、`"3"` 不静默收 3、数值数组/嵌套数组
+#: 不入 string[]。与 frontend api.d.ts IntakeAnswerValue 镜像同构。
+IntakeAnswerValue = Union[StrictStr, StrictInt, StrictFloat, list[StrictStr]]
+
+
+class TurnRegenerateRequest(BaseModel):
+    """POST /turns/{turn_id}/regenerate 请求体（api.md §2.12 v1.66 travel 分支，REQ-079）。
+
+    fast/deep 分支**恒为空请求体**（不带本键——既有前置四条与行为逐字节不动
+    G3）；**键出现即入 travel 分支**（服务层 is None 判别——缺省 None=键省略、
+    空对象 {} 非 None 亦入 travel 分支，钉定书 §四.5/K3）；`intake_overrides`
+    非对象形态 → 400001（pydantic dict 判型第一道）。内层值形状按合并目标
+    brief.fields 值域沿 §2.15 answers 落型（api.d.ts RegenerateTurnRequest 同批
+    同构——批次 5 实批评审钉字可收紧）。"""
+
+    intake_overrides: dict[str, IntakeAnswerValue] | None = None
+
+
+class IntakeSubmitRequest(BaseModel):
+    """POST /turns/{turn_id}/intake 请求体（api.md §2.15 v1.66，REQ-079）。
+
+    answers/assist_fields 两键可省——两键皆缺按零答案提交处理（复检缺项判定
+    语义沿 travel_intake 节点，归服务层）；**pydantic 第一道**只管形状：值域
+    string|number|string[]（IntakeAnswerValue——Strict 拒静默转换）+
+    **assist_fields ∩ answers 键交集必须为空**（交集非空 → ValueError →
+    400001）；**answers 键 ∈ 注册表**须 turn_intakes.brief.registry_version 代次
+    注册表数据（nacos-config.md :746 热更特例——在途挂起轮按挂起时快照），
+    **键域校验归服务层第二道**。
+    """
+
+    answers: dict[str, IntakeAnswerValue] | None = None
+    assist_fields: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _answers_assist_disjoint(self) -> "IntakeSubmitRequest":
+        """assist_fields ∩ answers 必须为空（api.md §2.15 逐字；交集非空 400001）。"""
+        if self.answers and self.assist_fields:
+            overlap = sorted(set(self.answers) & set(self.assist_fields))
+            if overlap:
+                raise ValueError(f"assist_fields ∩ answers 交集必须为空：{overlap}")
+        return self
+
+
+class IntakeSubmitData(BaseModel):
+    """§2.15 响应 data（202=首次成功〔沿 §2.13 形态同构〕/ 200=幂等同载荷重复）。
+
+    status 两值 Literal（G3 钉字——钉定书 §一 G3：「恒 running 或仍挂起态」契约
+    文本语义已含、零契约变更；api.d.ts IntakeSubmitData 镜像同批）：running=
+    复检已过门续跑；awaiting_approval=缺项复检未过——再次 intake_requested。"""
+
+    turn_id: str
+    status: Literal["running", "awaiting_approval"]
+
+
+class IntakeFieldValue(BaseModel):
+    """brief.fields 条目值（与 turn_intakes.brief 列同形——data-model.md §1.24）。
+
+    source 三值：extracted=L0/L1 自原问题抽取 / user=表单提交 / assist=「帮我
+    建议」假设模式（OQ-14）。"""
+
+    value: IntakeAnswerValue
+    source: Literal["extracted", "user", "assist"]
+
+
+class IntakeBrief(BaseModel):
+    """合并后 intake brief（§2.5/§2.16/§7.2 与 turn_intakes.brief 列同形）。
+
+    assumptions=假设显式标注（纠错以补充为准/assist 默认值/缺目的地——OQ-14）；
+    registry_version=解析时注册表版本快照（防热更后陈旧判读——nacos-config.md
+    :746 特例）。"""
+
+    fields: dict[str, IntakeFieldValue] = Field(default_factory=dict)
+    assumptions: list[str] = Field(default_factory=list)
+    registry_version: str
+
+
+class ThreadIntakeBrief(BaseModel):
+    """§2.16 响应 data（GET /threads/{thread_id}/intake，#50）——线程最近有效 brief。
+
+    「最近有效」= turn_intakes.status ∈ {answered, assisted} 中 resolved_at 最新
+    一行（api.md :550——pending/passthrough/canceled 不入选）；键恰 = api.md
+    :564-570 投影（turn_id/status/intent/brief/missing_fields/requested_at/
+    resolved_at）；无记录端点出 data:null（ThreadIntakeBrief | None），线程不存在/
+    越权 404001 归服务层。intent 四态=解析留痕（OQ-10 评测/审计承载）。"""
+
+    turn_id: str
+    status: Literal["answered", "assisted"]
+    intent: Literal[
+        "new_trip", "correction_explicit", "correction_ambiguous", "non_travel"
+    ]
+    brief: IntakeBrief
+    missing_fields: list[str] = Field(default_factory=list)
+    requested_at: datetime
+    resolved_at: datetime
+
+
 class AttachedImage(BaseModel):
     """附图元数据条目（api.md §2.5 v1.49 `attached_images[]`，REQ-025 M4 批次 3）。
 
@@ -306,8 +432,9 @@ class TurnDetail(BaseModel):
     # 同步扣除 awaiting 时长，扣除在 TurnRunner 终态落库处）
     awaiting_ms: int | None = None
     # §2.5 v1.37（B22）：approval 四形态投影（pending/approved/no_hit/shadow dict——
-    # 非门轮/canceled 审批行键整体省略不置 null，serializer 弹 None 键；形态见
-    # api.md §2.5 与镜像 TurnApproval 联合）
+    # 非门轮/canceled 审批行键整体省略不置 null，serializer 弹 None 键；v1.72 增
+    # pending travel 形态：trip 门行 gate_kind+冲突摘要三可选键自行内 gate_payload
+    # 投影、verdict 三值扩展——形态见 api.md §2.5 与镜像 TurnApproval 联合）
     approval: dict[str, Any] | None = None
     # §2.5 errors 可选数组（M4 批次 2 D4）：轮内非终态诊断聚合——completed/degraded/
     # failed 都可有；无诊断键整体省略不置 null（serializer 弹 None 键，键可省口径
@@ -339,12 +466,19 @@ class TurnDetail(BaseModel):
     # 空数组，键可省口径同 approval/errors）；A63⑦ 刷新/回看恢复依据（前端
     # GeneratedFileZone done/reconcile 双源之 REST 源——api.d.ts v1.63/64 已镜像）
     artifacts: list[dict[str, Any]] | None = None
+    # §2.5 v1.66（travel intake 问询门投影，REQ-079 批次 5——A6 投影承载面，双门
+    # 链路工单 get_turn_detail 重建段消费）：intake 两形态 dict（pending/已收口——
+    # 非 intake 轮键整体省略不置 null，serializer 弹 None 键；与 approval 二键互斥
+    # 回填——同一轮至多一类挂起载体；v1.72 钉正：互斥判据=挂起载体语义，intake 行
+    # 仅 pending 时抑制 approval 投影，已收口/审计行与 trip 门挂起并存合法——
+    # travel 双门链 §7.4 同轮先 intake 后 trip_approval）
+    intake: dict[str, Any] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_awaiting_ms_optional(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if isinstance(data, dict):
-            for optional_key in ("awaiting_ms", "approval", "errors", "attached_images", "vision", "artifacts"):
+            for optional_key in ("awaiting_ms", "approval", "intake", "errors", "attached_images", "vision", "artifacts"):
                 if data.get(optional_key) is None:
                     data.pop(optional_key, None)
         return data

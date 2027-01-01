@@ -30,6 +30,7 @@ from app.db.models import (
     TurnEvent,
     TurnFeedback,
     TurnImage,
+    TurnIntake,
 )
 from app.dependencies import get_current_user, get_db
 from app.exception import NotFoundException, TurnNotRegenerableException, TurnTerminalException
@@ -73,6 +74,7 @@ class _FakeSession:
         feedback_rows: list[Any] | None = None,
         approval_rows: list[Any] | None = None,
         turn_images: list[Any] | None = None,
+        intake_rows: list[Any] | None = None,
         expect_user_id: uuid.UUID | None = None,
     ) -> None:
         self._turn = turn
@@ -81,6 +83,7 @@ class _FakeSession:
         self._feedback_rows = feedback_rows if feedback_rows is not None else []
         self._approval_rows = approval_rows if approval_rows is not None else []
         self._turn_images = turn_images if turn_images is not None else []
+        self._intake_rows = intake_rows if intake_rows is not None else []
         self._expect_user_id = expect_user_id
 
     async def scalars(self, stmt: Any) -> _FakeResult:
@@ -107,6 +110,10 @@ class _FakeSession:
             # 新增 turn_images 投影查询，未知实体断言面随批同步）：默认无行（无图轮
             # attached_images 键省略）。
             return _FakeResult(list(self._turn_images))
+        if entity is TurnIntake:
+            # travel 批次 5（A6 intake 投影查询随批同步——M4 同款注）：默认无行
+            # （非 intake 轮 intake 键整体省略；intake 行用例经 intake_rows 供料）。
+            return _FakeResult(list(self._intake_rows))
         raise AssertionError(f"未预期的查询实体：{entity}")
 
 
@@ -596,10 +603,213 @@ def _approval_row(**overrides: Any) -> SimpleNamespace:
         expires_at=datetime(2026, 11, 27, 8, 14, 6, tzinfo=UTC),
         responded_at=datetime(2026, 11, 27, 8, 14, 6, tzinfo=UTC),
         previews=[],
+        # G1 投影读面（travel pending 形态 gate_kind/冲突摘要自行内 gate_payload
+        # 投影——KB 行 None=缺省形态逐字节不变）
+        gate_payload=None,
     )
     for key, value in overrides.items():
         setattr(base, key, value)
     return base
+
+
+def _intake_row(**overrides: Any) -> SimpleNamespace:
+    """turn_intakes 行假体（批次 5 intake 投影用例供料面——§1.24 列镜像）。"""
+    base = SimpleNamespace(
+        status="pending",
+        intent="new_trip",
+        brief={"fields": {"origin": {"value": "上海", "source": "extracted"}}, "assumptions": [], "registry_version": "f6@deadbeef"},
+        missing_fields=["destination"],
+        requested_at=datetime(2026, 12, 26, 8, 12, 6, tzinfo=UTC),
+        expires_at=None,
+        resolved_at=None,
+    )
+    for key, value in overrides.items():
+        setattr(base, key, value)
+    return base
+
+
+async def test_get_turn_intake_pending_form_with_expires(
+    overrides: dict,
+) -> None:
+    """intake pending 形态（api.md §2.5 :297——brief/missing_fields/requested_at
+    全量；expires_at 仅偏好开启〔行值非 NULL〕携带——关闭缺省键省略 OQ-14）。"""
+    intake = _intake_row(
+        status="pending",
+        expires_at=datetime(2026, 12, 26, 8, 17, 6, tzinfo=UTC),
+    )
+    session = _FakeSession(
+        turn=_turn_row(status="awaiting_approval"), intake_rows=[intake]
+    )
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    intake_out = response.json()["data"]["intake"]
+    assert intake_out["status"] == "pending"
+    assert intake_out["brief"]["registry_version"]
+    assert intake_out["missing_fields"] == ["destination"]
+    assert intake_out["expires_at"] == "2026-12-26T08:17:06+00:00"
+    # 二键互斥（挂起载体语义）：intake 行 pending（轮挂起载体=intake）→ approval
+    # 键整体省略（本用例无审批行，键省略双因成立）
+    assert "approval" not in response.json()["data"]
+
+
+async def test_get_turn_intake_resolved_form_and_default_omitted(
+    overrides: dict,
+) -> None:
+    """intake 已收口形态（answered 四键）+ 非 intake 轮 intake 键整体省略
+    （不置 null——镜像 approval 键省略先例）。"""
+    intake = _intake_row(
+        status="answered",
+        resolved_at=datetime(2026, 12, 26, 8, 15, 6, tzinfo=UTC),
+    )
+    session = _FakeSession(turn=_turn_row(status="completed"), intake_rows=[intake])
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    intake_out = response.json()["data"]["intake"]
+    assert intake_out["status"] == "answered"
+    assert intake_out["intent"] == "new_trip"
+    assert intake_out["resolved_at"] == "2026-12-26T08:15:06+00:00"
+    assert "expires_at" not in intake_out  # 收口形态不投影 expires_at
+    session_none = _FakeSession(turn=_turn_row(status="completed"))
+    app.dependency_overrides[get_db] = lambda: session_none
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    assert "intake" not in response.json()["data"]
+
+
+async def test_get_turn_approval_pending_projects_with_closed_intake_row(
+    overrides: dict,
+) -> None:
+    """二键互斥按挂起载体判（评审 P1 载体互斥钉正）：trip_approval 门挂起轮 +
+    历史 intake answered 行并存（travel 双门链 §7.4 同一轮先 intake 后 trip 门）
+    → approval pending 形态**照常投影**（刷新恢复 TripApprovalSheet 准源）+ intake
+    出已收口形态——行生命周期不得抑制 approval 投影（旧实现按行在场无条件置 None
+    的误读在此钉死）。"""
+    approval = _approval_row(
+        status="pending",
+        verdict="conflict",
+        decided_by=None,
+        choice=None,
+        responded_at=None,
+        expires_at=datetime(2026, 11, 27, 8, 14, 6, tzinfo=UTC),
+        gate_payload={
+            "schema_version": 2,
+            "kind": "trip_approval",
+            "conflicts": [{"rule_id": "r7", "severity": "hard", "entities": ["a"]}],
+        },
+    )
+    intake = _intake_row(
+        status="answered",
+        resolved_at=datetime(2026, 12, 26, 8, 15, 6, tzinfo=UTC),
+    )
+    session = _FakeSession(
+        turn=_turn_row(status="awaiting_approval"),
+        approval_rows=[approval],
+        intake_rows=[intake],
+    )
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    data = response.json()["data"]
+    approval_out = data["approval"]
+    assert approval_out["status"] == "pending"
+    assert approval_out["verdict"] == "conflict"
+    assert approval_out["gate_kind"] == "trip_approval"
+    assert approval_out["conflicts"] == [
+        {"rule_id": "r7", "severity": "hard", "entities": ["a"]}
+    ]
+    intake_out = data["intake"]
+    assert intake_out["status"] == "answered"
+    assert intake_out["resolved_at"] == "2026-12-26T08:15:06+00:00"
+
+
+async def test_get_turn_intake_canceled_row_projected(
+    overrides: dict,
+) -> None:
+    """canceled intake 行并入已收口投影（评审 P2-f——api.md §2.5 已收口形态 status
+    四值显式含 canceled：挂起中轮被取消收口的行回看面同形出 status/intent/brief/
+    resolved_at，不整体消失）。"""
+    intake = _intake_row(
+        status="canceled",
+        resolved_at=datetime(2026, 12, 26, 8, 16, 6, tzinfo=UTC),
+    )
+    session = _FakeSession(turn=_turn_row(status="canceled"), intake_rows=[intake])
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    intake_out = response.json()["data"]["intake"]
+    assert set(intake_out) == {"status", "intent", "brief", "resolved_at"}
+    assert intake_out["status"] == "canceled"
+    assert intake_out["intent"] == "new_trip"
+    assert intake_out["resolved_at"] == "2026-12-26T08:16:06+00:00"
+    assert intake_out["brief"]["fields"]["origin"] == {
+        "value": "上海",
+        "source": "extracted",
+    }
+
+
+async def test_get_turn_intake_brief_normalized_l0_internal_shape(
+    overrides: dict,
+) -> None:
+    """brief 契约形状归一读面（评审 P1-A）：l0/l1 内部 source 值 → extracted、
+    confidence 内部键不出投影（§2.5 brief 与 turn_intakes.brief 列同形——列契约
+    形状 fields 条目 {value, source}）。"""
+    intake = _intake_row(
+        status="pending",
+        brief={
+            "fields": {
+                "origin": {"value": "上海", "confidence": 1.0, "source": "l0"},
+                "budget": {"value": "5000", "confidence": 0.8, "source": "l1"},
+            },
+            "assumptions": [],
+            "registry_version": "f20@cafe",
+        },
+        expires_at=datetime(2026, 12, 26, 8, 17, 6, tzinfo=UTC),
+    )
+    session = _FakeSession(
+        turn=_turn_row(status="awaiting_approval"), intake_rows=[intake]
+    )
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    fields = response.json()["data"]["intake"]["brief"]["fields"]
+    assert fields["origin"] == {"value": "上海", "source": "extracted"}
+    assert fields["budget"] == {"value": "5000", "source": "extracted"}
+    assert "confidence" not in fields["origin"] and "confidence" not in fields["budget"]
+
+
+async def test_get_turn_approval_pending_kb_form_unchanged_no_gate_keys(
+    overrides: dict,
+) -> None:
+    """G1 缺省形态不变式：KB 门行（gate_payload 无 kind 键）pending 投影不携带
+    gate_kind/冲突摘要键——B22 四键形态逐字节不变（travel 增量仅 trip_approval 行）。"""
+    approval = _approval_row(
+        status="pending",
+        decided_by=None,
+        choice=None,
+        responded_at=None,
+        gate_payload={"schema_version": 1},
+    )
+    session = _FakeSession(
+        turn=_turn_row(status="awaiting_approval"), approval_rows=[approval]
+    )
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: _USER_ID
+    async with _client() as client:
+        response = await client.get(f"/api/v1/turns/{_TURN_ID}")
+    approval_out = response.json()["data"]["approval"]
+    assert approval_out == {
+        "status": "pending",
+        "verdict": "has_hit",
+        "expires_at": "2026-11-27T08:14:06+00:00",
+        "previews": [],
+    }
 
 
 async def test_get_turn_approval_expired_maps_to_approved_timeout(

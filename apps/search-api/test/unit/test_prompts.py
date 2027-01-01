@@ -1176,12 +1176,25 @@ _MEMORY_DIRECTIVE_GUARD_LINE = (
     "提问（含自我盘点/画像/回顾类问句）、寒暄一律填 null，不要替用户保存。）"
 )
 
+# filegen 意图教形调优候选 v2 合入（2026-12-31，docs/research/filegen-intent-tuning-20261231/）
+# 新增的 needs_file_gen 注记行——位于 W 线紧后、坏例警示头紧前（四行窗口序的新成员，
+# 逐字节锁死；真 light 探针实证 0/36 误触发，filegen-probe-candidate-v2-20261231-220857.log）
+_FILE_GEN_NOTE_LINE = (
+    "（注意：needs_file_gen 仅当用户明示要求产出一份可交付文件时才为 true"
+    "（生成/导出/做个表/给我一份 PDF 等字样）；「帮我总结这个文件的核心内容」"
+    "这类对既有文件的总结/分析/读取/校对/排查/翻译/转格式请求是理解型操作、"
+    "不产出新文件，一律 false 且 file_kind=null；仅当用户在总结/整理类请求里"
+    "明示要求输出成文件（如「把总结整理成一份 docx 文件」）才 true。）"
+)
+
 
 def test_rewrite_full_memory_directive_guard_line_locked() -> None:
     """rewrite_full.txt memory_directive 防照抄 W 线（REQ-080 pivot 修复轮）：
-    schema 示例行紧后逐字节锁死该行 + 三行窗口序（schema 行 → W 线 → 坏例警示头），
-    防示例值照抄幻觉 save 回归（预检 exp-01/inv-01/inv-05 幻觉缓解；真模型 A/B
-    探针留档 docs/research/predicate-pivot-20261227/wline_ab_probe_20261227.json）。
+    schema 示例行紧后逐字节锁死该行 + 四行窗口序（schema 行 → W 线 → file_gen
+    注记行 → 坏例警示头；候选 v2 合入后窗口由三行扩四行——file_gen 注记行插在
+    W 线与坏例警示之间，W 线紧跟 schema 行的原锁不变），防示例值照抄幻觉 save
+    回归（预检 exp-01/inv-01/inv-05 幻觉缓解；真模型 A/B 探针留档
+    docs/research/predicate-pivot-20261227/wline_ab_probe_20261227.json）。
     schema 行本身逐字节不动（W3 同形锁）。"""
     from app.agent.nodes.fast_rewrite import _load_full_rewrite_template
 
@@ -1192,8 +1205,11 @@ def test_rewrite_full_memory_directive_guard_line_locked() -> None:
     assert lines[schema_idx + 1] == _MEMORY_DIRECTIVE_GUARD_LINE, (
         "memory_directive 防照抄 W 线缺失或漂移（schema 行紧后须逐字节一致）"
     )
-    assert lines[schema_idx + 2].startswith("坏例警示"), (
-        "W 线与坏例警示头的紧邻序被破坏"
+    assert lines[schema_idx + 2] == _FILE_GEN_NOTE_LINE, (
+        "file_gen 注记行缺失或漂移（W 线紧后须逐字节一致——候选 v2 教形合入面）"
+    )
+    assert lines[schema_idx + 3].startswith("坏例警示"), (
+        "file_gen 注记行与坏例警示头的紧邻序被破坏"
     )
 
 

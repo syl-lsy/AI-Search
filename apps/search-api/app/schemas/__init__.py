@@ -16,6 +16,7 @@ from app.schemas.common import (
 )
 from app.schemas.feedback import FeedbackRequest, FeedbackResponse
 from app.schemas.model import ModelListResponse, ModelOption
+from app.schemas.preferences import AskContinueRead, AskContinueUpsert
 from app.schemas.trip import (
     AttractionCard,
     AttractionExpertOutput,
@@ -55,23 +56,41 @@ from app.schemas.turn import (
     ApprovalDecisionRequest,
     AttachedImage,
     ImageBrief,
+    IntakeAnswerValue,
+    IntakeBrief,
+    IntakeFieldValue,
+    IntakeSubmitData,
+    IntakeSubmitRequest,
     MemoryHits,
     SourceBrief,
     StageBrief,
+    ThreadIntakeBrief,
+    TravelApprovalChoice,
     TurnCancelResult,
     TurnCreate,
     TurnDetail,
+    TurnRegenerateRequest,
     TurnRegenerateResult,
     TurnError,
     UsageBrief,
 )
 
 __all__ = [
+    "AskContinueRead",
+    "AskContinueUpsert",
     "ApprovalDecisionData",
     "AttachedImage",
     "ApprovalDecisionRequest",
     "AttractionCard",
     "AttractionExpertOutput",
+    "IntakeAnswerValue",
+    "IntakeBrief",
+    "IntakeFieldValue",
+    "IntakeSubmitData",
+    "IntakeSubmitRequest",
+    "ThreadIntakeBrief",
+    "TravelApprovalChoice",
+    "TurnRegenerateRequest",
     "Backup",
     "BBox",
     "Budget",

@@ -98,7 +98,10 @@ def test_metadata_contains_exactly_core_tables():
     0013 / §1.20 turn_approvals，0014 / §1.21 decision_divergence_samples，0016 /
     §1.10 eval_runs、§1.11 eval_items，0017 / §1.22 turn_images，0018——M4 批次 3
     附图登记表 REQ-025 / memory-data-model.md §4.1~4.4 记忆辅助四表，0019——M5
-    批次 1 MB1）——不得有多余/漏登表。"""
+    批次 1 MB1 / §1.25 user_preferences，0028——travel 批次 5「提问后继续」偏好
+    表 REQ-079/OQ-14 / §1.24 turn_intakes，0027——travel 批次 5 intake 门挂起表
+    （双门链路工单 T5-A 交付件，ORM app/db/models/intake.py））——
+    不得有多余/漏登表。"""
     assert set(Base.metadata.tables) == {
         "users",
         "threads",
@@ -121,6 +124,8 @@ def test_metadata_contains_exactly_core_tables():
         "memory_extraction_jobs",
         "memory_events",
         "memory_archive",
+        "turn_intakes",
+        "user_preferences",
     }
 
 

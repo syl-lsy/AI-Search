@@ -1,4 +1,4 @@
-"""integration 层：travel 冲突回路真编译图级覆盖（B4-12 评审遗留清偿）。
+"""integration 层：travel 冲突回路真编译图级覆盖（B4-12 评审遗留清偿；批次 5 挂点臂适配）。
 
 覆盖点（unit ``test_travel_conflict_engine._drive_loop`` 手工按拓扑驱动不经过真图边与
 state 合流，集成既有夹具 plan 缺 days 恒零冲突 route 恒直出 writer——本文件补真图面）：
@@ -6,8 +6,10 @@ state 合流，集成既有夹具 plan 缺 days 恒零冲突 route 恒直出 wri
   **真编译 travel 子图**上真实走通：跨节点 ``travel_conflict_round`` 累计经真 LangGraph
   state 合流（round 1→2→3）；
 - ≤3 轮终止性：round 达 ``CONFLICT_LOOP_MAX``(=3，与 graphs/travel.py 回路帽同值常量)
-  即出回路进 travel_writer，决不多跑；
-- fixable 清零：首轮可修 hard 冲突（r3 超密度）修复后次轮复检无 hard fixable → 出回路。
+  即出回路——**批次 5 挂点臂**（route_after_conflict 三叉：未解 hard→trip_approval_wait，
+  钉定书 §三 A1/A3——批次 4「帽值出回路进 writer 出票带标注」形态退役）；
+- fixable 清零：首轮可修 hard 冲突（r3 超密度）修复后次轮复检无 hard fixable → 出回路
+  进 travel_writer（零 hard 臂不变）。
 
 入口形态（绕过 intake/orchestrate）：手工构造**含 days 的 TripPlan fixture**，以
 checkpointer + ``aupdate_state(state, as_node="travel_orchestrate")`` 把状态定位在
@@ -264,15 +266,16 @@ async def test_conflict_resolve_back_edge_traverses_real_graph_and_accumulates_r
     assert result["final_state"]["travel_conflict_round"] == 3
 
 
-# ── ② ≤3 轮终止性（round 达 CONFLICT_LOOP_MAX 即出）──
+# ── ② ≤3 轮终止性（round 达 CONFLICT_LOOP_MAX 即出——批次 5 挂点臂）──
 
 
-async def test_conflict_loop_caps_at_loop_max_and_exits_to_writer(
+async def test_conflict_loop_caps_at_loop_max_and_exits_to_gate(
     fake_env: dict[str, Any],
 ) -> None:
     """不可自动修复冲突：conflict_check 恰被调度 CONFLICT_LOOP_MAX(=3) 次后出回路
-    进 writer（帽值终止，不多跑一轮）；stage 面冲突三轮 running/done 后 write 一次，
-    留存 hard 冲突进 writer 冲突标注块（批次 4 不挂起语义）。"""
+    进 **trip_approval_wait 挂点**（批次 5 A1 三叉——批次 4「帽值出回路进 writer
+    出票带标注」形态随挂点启用退役，hard 不再直通 writer）；stage 面冲突三轮
+    running/done，write 段结构性不出现；挂门载荷组装进 state（TurnRunner 消费面）。"""
     assert CONFLICT_LOOP_MAX == 3  # 钉值（与 graphs/travel.py 回路帽同值常量）
 
     result = await _drive_from_conflict_check(_travel_state(_unresolvable_r7_plan()))
@@ -281,9 +284,10 @@ async def test_conflict_loop_caps_at_loop_max_and_exits_to_writer(
     assert node_seq.count("conflict_check") == CONFLICT_LOOP_MAX
     assert node_seq.count("conflict_resolve") == CONFLICT_LOOP_MAX
     assert node_seq == ["conflict_check", "conflict_resolve"] * CONFLICT_LOOP_MAX + [
-        "travel_writer"
+        "trip_approval_wait"
     ]
     assert result["final_state"]["travel_conflict_round"] == CONFLICT_LOOP_MAX
+    assert "travel_writer" not in node_seq
 
     conflict_done = [
         e
@@ -293,24 +297,18 @@ async def test_conflict_loop_caps_at_loop_max_and_exits_to_writer(
     assert [e.get("extra") for e in conflict_done] == [
         {"fixed": 0}
     ] * CONFLICT_LOOP_MAX
-    write_running = [
-        e
-        for e in result["events"]
-        if e.get("stage_key") == "write" and e.get("status") == "running"
+    # write 段结构性不出现（挂点退役——零出票零 artifact；键可省=writer 未跑）
+    assert not [
+        e for e in result["events"] if e.get("stage_key") == "write"
     ]
-    write_done = [
-        e
-        for e in result["events"]
-        if e.get("stage_key") == "write" and e.get("status") == "done"
-    ]
-    assert len(write_running) == 1
-    assert write_running[0].get("label") == "装配行程报告"
-    assert len(write_done) == 1
+    assert not result["final_state"].get("travel_artifacts")
 
-    # 帽值出回路后 writer 消费留存 hard 冲突（conflicts 标注块入提示词）
-    prompt = fake_env["writer_model"].prompts[0]
-    assert "r7" in prompt and "灵隐寺" in prompt
-    assert result["final_state"]["travel_artifacts"], "trip 登记行应经 travel_artifacts 旁路捕获"
+    # 挂门载荷（A3——TurnRunner open_approval 写入源）：v2+kind+conflicts（r7）
+    payload = result["final_state"]["trip_gate_payload"]
+    assert payload["schema_version"] == 2
+    assert payload["kind"] == "trip_approval"
+    assert payload["conflicts"][0]["rule_id"] == "r7"
+    assert result["final_state"]["trip_gate_verdict"] == "conflict"
 
 
 # ── ③ fixable 清零 → 出回路进 writer（非靠帽值退出）──
