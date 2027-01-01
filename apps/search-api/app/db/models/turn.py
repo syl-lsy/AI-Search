@@ -92,6 +92,13 @@ class Turn(Base):
     memory_hits: Mapped[dict[str, Any]] = mapped_column(
         JSONB, server_default=text("'{}'")
     )
+    # travel 域卡独立列（0026_travel_domain_cards / 钉定书 §一 travel-OQ-16 定案）：
+    # 内容=按域键对象 map {"transport": {…}, "hotel": {…}, "attraction": {…},
+    # "dining": {…}}（与 state 键 travel_domain_cards 的 list 形态有意不同——map 承接
+    # 按域单键更新语义，批次 5 读侧注入时 map→list 转换）；nullable、无 default、
+    # 零回填、零索引（未跑 travel 轮恒 null）；写侧=tools/travel/persist.py
+    # persist_domain_card（TravelExpertGate 落盘即持久化消费面）。
+    travel_domain_cards: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_ms: Mapped[int | None] = mapped_column(Integer)  # 提交→done

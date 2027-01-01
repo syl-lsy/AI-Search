@@ -99,7 +99,7 @@ def _travel_spec() -> dict[str, Any]:
 
 
 def _run_node(state: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
-    return asyncio.run(travel_intake(state, config))
+    return asyncio.run(travel_intake(state, config))  # type: ignore[arg-type]
 
 
 #: 非 real_emit 测试统一 patch 节点内 emit_stage（节点直调无 runnable 上下文，
@@ -123,9 +123,16 @@ class TestL0Extraction:
         fields, pending = extract_l0("带2位大人玩3天预算5000元", DEFAULT_INTAKE_RULES)
         assert fields["party_size"]["value"] == "2"
         assert fields["duration_days"]["value"] == "3"
-        assert fields["budget"]["value"] == "5000"
+        assert fields["budget"]["value"] == "5000元"  # 单位随值捕获（L0 契约张力裁决）
         assert all(fields[k]["source"] == "l0" for k in ("party_size", "duration_days", "budget"))
         assert "party_size" not in pending and "destination" in pending
+
+    def test_budget_regex_captures_unit_or_bare_number(self) -> None:
+        """L0 budget 值带可选单位：1.5万→"1.5万"；5000→"5000"（裸数形态保留）。"""
+        wan_fields, _ = extract_l0("去杭州玩预算1.5万", DEFAULT_INTAKE_RULES)
+        assert wan_fields["budget"]["value"] == "1.5万"
+        bare_fields, _ = extract_l0("去杭州玩预算5000", DEFAULT_INTAKE_RULES)
+        assert bare_fields["budget"]["value"] == "5000"
 
     def test_date_rule_cn_range_hit(self) -> None:
         fields, _ = extract_l0("5月1日到5月3日去杭州", DEFAULT_INTAKE_RULES)

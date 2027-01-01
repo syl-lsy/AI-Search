@@ -3,9 +3,9 @@
 → 0014_b22_hitl_gate → 0015_b22_turn_query_type → 0016_decision_divergence_samples
 → 0017_m4_eval → 0018_m4_turn_images → 0019_m5_memory → 0020_kb_rerank_score
 → 0021_kb_literal_trgm → 0022_m6_memory_p1 → 0023_kb_images → 0024_memory_job_fk_cascade
-→ 0025_m7_filegen）真库验证（requires_db；跑在 .env.test 测试库）。
+→ 0025_m7_filegen → 0026_travel_domain_cards）真库验证（requires_db；跑在 .env.test 测试库）。
 
-链路：upgrade head → 断言核心表 + alembic_version=head(0021) + vector/pg_trgm 扩展；
+链路：upgrade head → 断言核心表 + alembic_version=head(0026) + vector/pg_trgm 扩展；
 downgrade base → 断言表与 alembic_version 清除、vector 扩展保留（0001 契约：downgrade
 不删 extension）；再 upgrade head → 全链可重复；末尾 `alembic check` 零漂移
 （迁移产物 == ORM metadata，即 autogenerate 闭环的运行时验证）。
@@ -104,8 +104,10 @@ CORE_TABLES = (
 #: FK 补 ON DELETE CASCADE〔删线程 500 缺陷修复，memory-data-model v1.9 钉正〕；
 #: 0025=artifacts.content_type varchar(64)→varchar(120)〔M7 file_gen OQ-70〕+
 #: artifacts.turn_id FK NO ACTION→CASCADE〔删线程先删 turns 撞 FK 预存缺陷治本，
-#: plan-m7-filegen-20261223.md 批次 2 单元①〕）
-CHAIN_HEAD = "0025"
+#: plan-m7-filegen-20261223.md 批次 2 单元①〕；
+#: 0026=turns.travel_domain_cards jsonb 单列〔travel 批次 4——钉定书 §一 OQ-16 定案：
+#: 域卡独立列，nullable 无 default 零回填零索引；迁移逻辑名 0026_travel_domain_cards〕）
+CHAIN_HEAD = "0026"
 
 
 def _connect(info):

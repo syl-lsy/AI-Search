@@ -105,6 +105,57 @@ def _stop_service() -> None:
     _process = None
 
 
+def _stale_port_pids() -> list[int]:
+    """18000 端口当前 LISTEN 进程 PID 列表（lsof；工具缺失/超时返回空——尽力语义）。"""
+    try:
+        out = subprocess.run(
+            ["lsof", "-t", "-iTCP:18000", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    pids: list[int] = []
+    for token in out.stdout.split():
+        try:
+            pids.append(int(token))
+        except ValueError:
+            continue
+    return pids
+
+
+def _kill_stale_port_listeners() -> None:
+    """清 18000 端口残留监听者（跨会话服务端口交接竞态防线——2027-01-01 04:32 实证）。
+
+    失效签名：上一会话孤儿服务仍占 18000 → 本会话 health 探活命中旧服务即开工 →
+    新轮落在垂死服务上（``PoolClosed: langgraph-checkpointer-pool`` → 轮次执行失败
+    内部错误）＋ 本会话 sessionstart 的 DROP 重建把旧服务在途轮行抹掉 → error 事件
+    持久化 ``turn_events_turn_id_fkey`` 违例（turns 行只存在于被 DROP 的库）——
+    与 2026-12-06「并发会话互污」同族，flock 只护 DB 重建、未护端口交接。
+    18000 为 e2e 专属端口（用户 dev=8300、fliggy 桥=8399，互不相干），强清安全：
+    SIGTERM → ≤10s 宽限 → 残留补 SIGKILL。
+    """
+    for pid in _stale_port_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, ValueError, PermissionError):
+            continue
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _stale_port_pids():
+            return
+        time.sleep(0.5)
+    for pid in _stale_port_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, ValueError, PermissionError):
+            continue
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _stale_port_pids():
+        time.sleep(0.5)
+
+
 # ---- 数据库引导：重建测试库 + alembic upgrade head（docstring 预留完整版） ----
 
 # 运维受控标识符（.env.test 库名/角色名）预校验：字母/数字/下划线，防标识符逃逸
@@ -206,6 +257,10 @@ def pytest_sessionstart(session):
     # threads_user_id_fkey / turn_events_turn_id_fkey、建轮 500）。后到会话在 flock
     # 上排队串行，锁持有至进程退出内核自动释放（pytest_sessionfinish 无需动作）。
     acquire_test_db_lock()
+    # 端口交接防线（必须先于 Popen——上一会话孤儿服务占 18000 时，本会话 uvicorn
+    # 绑定失败而 health 探活命中旧服务，新轮落在垂死服务上：见 _kill_stale_port_
+    # listeners docstring 的 2027-01-01 04:32 实证签名）
+    _kill_stale_port_listeners()
     _bootstrap_test_db()
     _process = subprocess.Popen(
         [

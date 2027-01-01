@@ -64,6 +64,7 @@ from app.agent.graphs.main import graph as main_graph
 from app.agent.graphs.regenerate import graph as regenerate_graph
 from app.agent.guards import ContentRejectedError, TurnCanceledSignal, TurnDeadline
 from app.agent.mode import first_stage_key_for_mode, is_deep_mode, is_fast_mode, is_travel_mode
+from app.agent.travel_middleware import ToolCallRecorder
 from app.agent.nodes.synthesis import SynthesisError, SynthesisFallback
 from app.agent.decision_client import resolve_shadow_collect
 from app.agent.safety import SafetyConfig, detect_pii, load_safety_config, sanitize
@@ -1230,6 +1231,21 @@ def _file_gen_artifact_briefs(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     `{artifact_id, artifact_type:"file_gen", filename, content_type, size_bytes}`——
     size_bytes 归一 int（register 返回 str 形态）、rel_path/sandbox_path 不出事件面；
     畸形条目（非 Mapping/缺 artifact_id）防御跳过，不伪造不置 null）。"""
+    return _artifact_briefs(rows, default_type="file_gen")
+
+
+def _travel_artifact_briefs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """travel trip 登记行 dict → 契约 ArtifactBrief 五键投影（批次 4——钉定书 §八③；
+    artifact_type 取行值 "trip"（register 透传），其余口径与 file_gen 投影逐键一致）。"""
+    return _artifact_briefs(rows, default_type="trip")
+
+
+def _artifact_briefs(rows: list[dict[str, Any]], *, default_type: str) -> list[dict[str, Any]]:
+    """登记行 dict → 契约 ArtifactBrief 五键投影（file_gen/travel 共用机械面——
+    `{artifact_id, artifact_type, filename, content_type, size_bytes}`——size_bytes
+    归一 int（register 返回 str 形态）、rel_path/sandbox_path 不出事件面；畸形条目
+    （非 Mapping/缺 artifact_id）防御跳过，不伪造不置 null；artifact_type=行值优先、
+    缺省回落 default_type）。"""
     briefs: list[dict[str, Any]] = []
     for item in rows:
         if not isinstance(item, Mapping):
@@ -1244,7 +1260,7 @@ def _file_gen_artifact_briefs(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         briefs.append(
             {
                 "artifact_id": artifact_id,
-                "artifact_type": "file_gen",
+                "artifact_type": str(item.get("artifact_type") or default_type),
                 "filename": str(item.get("filename") or ""),
                 "content_type": str(item.get("content_type") or ""),
                 "size_bytes": size_bytes,
@@ -1379,6 +1395,9 @@ class _RunContext:
     file_gen_artifacts: list[dict[str, Any]] = field(default_factory=list)
     file_gen_intent: bool = False
     timeout_handle: Any = None
+    # travel 批次 4（钉定书 §八③——file_gen 同款惯例）：travel_writer trip 登记行
+    # （顶层 updates 帧旁路捕获）→ done.artifacts 投影源（_travel_artifact_briefs）
+    travel_artifacts: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---- sources 限长 varchar 列截断护栏（D2-01，探针实证缺陷修复 2026-11-21）----
@@ -3871,8 +3890,12 @@ class ThreadScheduler:
         # ArtifactBrief 五键；**仅本构造点携带**——fallback/degraded/canceled 三个
         # done 构造点不带（OQ-60 统一成败：失败/取消轮零产物行）。
         file_gen_briefs = _file_gen_artifact_briefs(ctx.file_gen_artifacts)
-        if file_gen_briefs:
-            done_business["artifacts"] = file_gen_briefs
+        # travel 批次 4（钉定书 §八③）：trip 登记行并入同一 artifacts 面（travel 轮
+        # 零 file_gen 产物、fast/deep 轮零 trip 产物——互斥面合并零碰撞）
+        travel_briefs = _travel_artifact_briefs(ctx.travel_artifacts)
+        artifact_briefs = [*file_gen_briefs, *travel_briefs]
+        if artifact_briefs:
+            done_business["artifacts"] = artifact_briefs
         # M5 批次 2b（memory-api.md §5.1 / api.md §7.2 v1.32 冻结形态；发布点沿 2a
         # settle 先例=_persist_terminal 后 done 前）：memory_saved=int 仅 >0 出现；
         # memory_pii_rejected=boolean 恒 true 仅拦截轮出现（互补——拦截轮
@@ -5361,6 +5384,11 @@ class ThreadScheduler:
                 "travel_domain_cards": [],
                 "travel_conflicts": [],
                 "travel_fixed": 0,
+                # travel 批次 4 扩三键逐轮重置（钉定书 §四/§五/§八——回路计数/TripPlan
+                # 载体/登记行旁路源；关闸期 travel 轮不存在=零行为变化 G3）
+                "travel_plan": {},
+                "travel_conflict_round": 0,
+                "travel_artifacts": [],
                 "degraded": False,
                 "degraded_reason": None,
                 "errors": [],
@@ -5595,6 +5623,22 @@ class ThreadScheduler:
                             #   轮启动一次建立，不可节点内重建否则回路重入会重置预算）
                             "usage_collector": ctx.usage_collector,
                             "turn_deadline": TurnDeadline(timeout_s),
+                            # travel 批次 4（B4-01/B4-03 评审修复——钉定书 §十.1 第三
+                            # 触点随批钉正授权；deep/fast 轮零消费零影响）：
+                            # - mcp_snapshot：轮内 mcp.json 快照（ctx.mcp_payload，
+                            #   :5277 tools_registry.bind 同源）——travel MCP 面
+                            #   （fliggy/amap/qweather G3 门 entry.enabled + conflict
+                            #   r4 amap 族装载）经 configurable 注入缝取用；
+                            # - travel_tool_recorder：travel 轮级 ToolCallRecorder
+                            #   单实例（§7.1 观测投影供料链首环——四专家 Observation
+                            #   middleware 与 travel_writer 同轮共享，聚合单份
+                            #   tools_summary_compact；非 travel 轮零键零构造）。
+                            "mcp_snapshot": ctx.mcp_payload,
+                            **(
+                                {"travel_tool_recorder": ToolCallRecorder()}
+                                if is_travel_mode(ctx.mode)
+                                else {}
+                            ),
                         },
                         # Langfuse trace root=轮（ARCH §6.6）：trace_id=turn_id 对账、
                         # session=thread_id 经 langfuse_* metadata 键承载（v3 契约键）。
@@ -5693,6 +5737,16 @@ class ThreadScheduler:
                                     ctx.file_gen_artifacts = [
                                         dict(item)
                                         for item in artifacts_update
+                                        if isinstance(item, Mapping)
+                                    ]
+                                # travel 批次 4（钉定书 §八③）：travel_writer trip 登记行
+                                # 旁路捕获（file_gen 同款惯例——键缺席/形态非法零副作用，
+                                # 非 travel 轮 G3 逐字节）
+                                travel_artifacts_update = update.get("travel_artifacts")
+                                if isinstance(travel_artifacts_update, list) and travel_artifacts_update:
+                                    ctx.travel_artifacts = [
+                                        dict(item)
+                                        for item in travel_artifacts_update
                                         if isinstance(item, Mapping)
                                     ]
                                 if update.get("needs_file_gen") is True:

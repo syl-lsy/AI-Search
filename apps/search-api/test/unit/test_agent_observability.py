@@ -50,6 +50,14 @@ _EXEMPT_CALL_SITES: dict[str, dict[str, str]] = {
         "_SubagentGate.run": "子代理门控内层 graph run（R14③ 子代理帧零泄漏面）",
         "research": "research 主 agent 编排调用（非用户可见产出面）",
     },
+    "travel_experts": {
+        "TravelExpertGate.run": (
+            "travel 四专家门控内层 graph run（deep_research._SubagentGate.run 同型先例——"
+            "travel 版 _SubagentGate，钉定书 §三3.1）；评估器挂点=统筹/writer（立项 §3.10 表"
+            "#1#2：tools_summary_compact/trip_plan_compact 均 挂 travel_writer GENERATION），"
+            "专家门控调用非评估对象面"
+        ),
+    },
     "deep_code_exec": {
         "_generate_code": "code_exec 代码生成调用（沙箱执行技术面），非答案/计划产出面",
     },
@@ -469,12 +477,23 @@ def test_ast_sentinel_exempt_entries_match_exact_call_sites() -> None:
 
 
 def test_eval_metadata_helper_only_used_by_deep_nodes() -> None:
-    """混染防护结构锁：`with_eval_metadata` 只允许 deep_ 前缀节点引用——fast 面
-    （synthesis 等）走 `_with_strategy_metadata`（search_strategy 键族），不写任何
-    eval_* 键；未调 helper 的假模型测试桩天然无 eval_answer（规则不串线的根基）。"""
+    """混染防护结构锁：`with_eval_metadata` 只允许 deep_ 前缀节点与 travel 面两个
+    评估挂点引用——fast 面（synthesis 等）走 `_with_strategy_metadata`
+    （search_strategy 键族），不写任何 eval_* 键；未调 helper 的假模型测试桩天然无
+    eval_answer（规则不串线的根基）。
+    travel 增量（钉定书 §7.1 契约钉面：eval_answer/eval_plan 归 travel_writer/
+    orchestrate 批次 4——writer=answer 面〔travel_writer.py:293 已接线〕、
+    orchestrate=plan 面〔travel_orchestrate.py 已接线〕；intake 面**不发** eval_*
+    键——批次 2 注记与本文件头注一致，故 travel_intake 不在允许集）。"""
     users = {
         path.stem
         for path in sorted(_NODES_DIR.glob("*.py"))
         if "with_eval_metadata" in path.read_text(encoding="utf-8")
     }
-    assert users == {"deep_writer", "deep_degraded_writer", "deep_planner"}
+    assert users == {
+        "deep_writer",
+        "deep_degraded_writer",
+        "deep_planner",
+        "travel_writer",
+        "travel_orchestrate",
+    }

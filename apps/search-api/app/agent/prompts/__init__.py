@@ -82,8 +82,22 @@ BUILTIN_PROMPT_FILES: dict[str, str] = {
     "file_gen.guide_xlsx": "file_gen/guide_xlsx.txt",
     # travel 批次 2 第二段（v1.77 §1 六键之一——intake 结构化解析；占位符集契约钉死
     # {query, fields_registry, l0_extracted, pending_fields, confidence_floor}，单测
-    # 锁死；消费方=nodes/travel_intake.py；expert 五键批次 4 实装批随批注册）
+    # 锁死；消费方=nodes/travel_intake.py）
     "travel.intake.parse": "travel/intake_parse.txt",
+    # travel 批次 4（钉定书 docs/research/travel-b4-interface-sheet-20261231.md §6.1/
+    # §6.2/§九 A 路——expert 五键补值注册 + travel.writer.system 新键注册）：
+    # 占位符面单测锁死（test_prompts_travel_experts.py）——expert 四专家=
+    # {brief_block}（DynamicPromptMiddleware 轮内快照渲染面）、orchestrator=
+    # {brief_block, domains_block}（钉定书 §四 装配钉字）、writer={trip_plan_json,
+    # brief_block, conflicts_block, data_sources_block, max_chars}（钉定书 §6.1）；
+    # 消费方=travel_orchestrate / travel_experts / travel_middleware / travel_writer
+    # （批次 4 B/C/D 路接线）；内置 txt ≡ defaults.py ≡ nacos_init.py 三源 parity。
+    "travel.expert.orchestrator": "travel/expert_orchestrator.txt",
+    "travel.expert.transport": "travel/expert_transport.txt",
+    "travel.expert.hotel": "travel/expert_hotel.txt",
+    "travel.expert.attraction": "travel/expert_attraction.txt",
+    "travel.expert.dining": "travel/expert_dining.txt",
+    "travel.writer.system": "travel/writer_system.txt",
 }
 
 _BUILTIN_DIR = Path(__file__).resolve().parent

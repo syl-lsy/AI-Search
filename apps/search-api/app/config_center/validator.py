@@ -911,10 +911,15 @@ class RoutingSpec(BaseModel):
 # ---- §3 travel 节（v1.77/v1.78 增，travel 旅游规划子图——REQ-079/M8/ADR-026）----
 
 class TravelOrchestrateSpec(BaseModel):
-    """§3 v1.77：统筹反思重派上限（redispatch_max——2026-12-25 裁决键，缺省 1）。"""
+    """§3 v1.77：统筹反思重派上限（redispatch_max——2026-12-25 裁决键，缺省 1）。
+    批次 4 扩两键（钉定书 §6.1——本批唯一 spec 键增量）：recursion_limit=统筹图
+    recursion_limit（提案值 40）；token_budget=统筹面 token 预算闸（镜像
+    spec.deep.token_budget 形态，提案值 500000，TravelExpertGate task 前查）。"""
 
     model_config = ConfigDict(extra="allow")
     redispatch_max: int = Field(default=1, ge=0)
+    recursion_limit: int = Field(default=40, ge=1)
+    token_budget: int = Field(default=500000, ge=1)
 
 
 class TravelApprovalSpec(BaseModel):

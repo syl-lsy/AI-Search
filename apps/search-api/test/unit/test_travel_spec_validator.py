@@ -108,6 +108,16 @@ class TestTravelSeedDefaults:
         assert expert["pii_guard_enabled"] is True
         assert expert["pii_guard_strategy"] == "mask"
 
+    def test_seed_orchestrate_recursion_and_budget_keys_b4(self) -> None:
+        """批次 4（钉定书 §6.1——本批唯一 spec 键增量）：orchestrate 扩两键提案值
+        ——recursion_limit=40（统筹图 recursion_limit，deep 用 25 配三子代理、
+        travel 四专家+重派给余量）/ token_budget=500000（镜像 spec.deep.token_budget
+        形态，TravelExpertGate task 前查）；既有 redispatch_max=1 不动。"""
+        orch = _travel_section()["orchestrate"]
+        assert orch["redispatch_max"] == 1
+        assert orch["recursion_limit"] == 40
+        assert orch["token_budget"] == 500000
+
     def test_seed_routing_modes_travel_row(self) -> None:
         """routing.modes +travel 行（v1.77；未注册期层②兜底+400001 灰度闸=行为零变化）。"""
         routing = copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID])["routing"]
@@ -128,8 +138,9 @@ class TestTravelSeedDefaults:
             Path(__file__).resolve().parents[4] / "scripts" / "nacos_init.py"
         )
         spec = importlib.util.spec_from_file_location("nacos_init_travel_parity", script_path)
+        assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)  # type: ignore[arg-type]
+        spec.loader.exec_module(module)  # 脚本有 __main__ 守卫，导入不触发发布
         script_spec = dict(module.DATA_IDS)[SPEC_DATA_ID]
         assert script_spec["travel"] == _travel_section()
         assert script_spec["routing"] == copy.deepcopy(BUILTIN_DEFAULTS[SPEC_DATA_ID])["routing"]
@@ -243,6 +254,36 @@ class TestTravelSpecValidation:
                 SPEC_DATA_ID,
                 _mutated(lambda p: p["travel"]["tool_limits"].update({"web_search": "ten"})),
             )
+
+    def test_orchestrate_recursion_and_budget_validation(self) -> None:
+        """批次 4 扩两键校验面（钉定书 §6.1 Field 形态：recursion_limit ge=1 /
+        token_budget ge=1）——零值/非数值串/带小数浮点发布口拒收；合法种子整份过
+        校验。注：pydantic 宽类型对数值字符串（"40"）做强制接受，与全库 int 键
+        口径一致（tool_limits 同判据——非数值串拒收、数值串强制）。"""
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["orchestrate"].update({"recursion_limit": 0})),
+            )
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["orchestrate"].update({"token_budget": 0})),
+            )
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["orchestrate"].update({"recursion_limit": "abc"})),
+            )
+        with pytest.raises(AssetValidationError):
+            validate_asset(
+                SPEC_DATA_ID,
+                _mutated(lambda p: p["travel"]["orchestrate"].update({"token_budget": 50.5})),
+            )
+        payload = _mutated(
+            lambda p: p["travel"]["orchestrate"].update({"recursion_limit": 1, "token_budget": 1})
+        )
+        assert validate_asset(SPEC_DATA_ID, payload) is not None
 
 
 class TestMcpPlaceholderEntriesContractShape:

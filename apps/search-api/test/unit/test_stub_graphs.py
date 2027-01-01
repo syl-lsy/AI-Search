@@ -44,7 +44,7 @@ from app.agent.graphs.main import DEFAULT_GRAPH, graph as main_graph, route_by_m
 from app.agent.graphs.registry import GRAPH_REGISTRY
 from app.agent.nodes import fuse_rerank as fuse_module
 from app.agent.nodes import merge_dedupe as merge_module
-from app.agent.state import DeepState, FastState, MainState
+from app.agent.state import DeepState, FastState, MainState, TravelState
 from app.agent.tools.registry import ReadChain, SearchChain, ToolRegistry
 
 
@@ -345,6 +345,15 @@ def test_registry_exposes_two_stub_graphs() -> None:
     REQ-079/M8，批次 2 任务 mandated 注册；关闸期 spec.travel.enabled=false 行为零
     变化，断言随 mandate 同批更新）。"""
     assert set(GRAPH_REGISTRY) == {"fast", "deep", "travel"}
+
+
+def test_travel_batch4_output_keys_projected() -> None:
+    """travel 批次 4 扩三键双侧投影锁（R14① 增量——钉定书 §九 C 路）：travel_plan/
+    travel_conflict_round/travel_artifacts 在 TravelState 产出与 MainState 同名回填
+    两侧在位（回路计数面/TripPlan 载体/登记行旁路捕获源）。"""
+    batch4_keys = {"travel_plan", "travel_conflict_round", "travel_artifacts"}
+    assert batch4_keys <= set(TravelState.__annotations__)
+    assert batch4_keys <= set(MainState.__annotations__)
 
 
 # ---- 主图拓扑契约（B13：START→safety_check→条件边后移）----

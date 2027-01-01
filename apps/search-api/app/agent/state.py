@@ -248,6 +248,12 @@ class MainState(TypedDict, total=False):
     travel_domain_cards: list[dict[str, Any]]  # travel_orchestrate 四域卡片（批次 4 真件）
     travel_conflicts: list[dict[str, Any]]  # conflict_check 产出（批次 4 冲突引擎）
     travel_fixed: int  # conflict_resolve 回路 auto-fix 修复处数（stage(conflict,done).extra.fixed 同源）
+    # travel 批次 4 真件扩三键（钉定书 §四/§五/§八——route_after_conflict 回路计数面/
+    # TripPlan 汇总载体/writer trip artifact 登记行旁路捕获源；test_stub_graphs 增量
+    # 锁双面投影）
+    travel_plan: dict[str, Any]  # travel_orchestrate 汇总 TripPlan.model_dump（snake dict）
+    travel_conflict_round: int  # conflict_check 入口 +1 回路计数（route_after_conflict 判据）
+    travel_artifacts: list[dict[str, Any]]  # travel_writer trip 登记行（TurnRunner 旁路捕获→done.artifacts，file_gen 同款惯例）
     # 横切（批次 2a ADR-M3 落型：**MainState 侧改普通类型**——checkpointer 挂根图后
     # 全通道跨轮持久，add/or_ 无法经输入重置，前轮 errors/degraded 会污染后轮图内判据
     # （merge_dedupe _has_real_source_failure 等）与 done.diagnostics 聚合；普通
@@ -479,6 +485,9 @@ class TravelState(TypedDict, total=False):
     travel_domain_cards: list[dict[str, Any]]  # 四域卡片（transport|hotel|attraction|dining）
     travel_conflicts: list[dict[str, Any]]  # 冲突清单（批次 4 冲突引擎产出）
     travel_fixed: int  # conflict_resolve auto-fix 修复处数（extra.fixed 同源；桩恒 0）
+    travel_plan: dict[str, Any]  # TripPlan.model_dump（travel_orchestrate 汇总——批次 4 真件）
+    travel_conflict_round: int  # conflict_check 回路计数（批次 4 真件；初始 0）
+    travel_artifacts: list[dict[str, Any]]  # trip 登记行（travel_writer 产出→done.artifacts）
     answer_md: str  # TurnRunner 终态落库统一读该键（travel_writer 产出——行程报告）
     # 横切（与 DeepState 同形——批次 4/5 消费面预声明，桩轮零写入）
     usage_total: int

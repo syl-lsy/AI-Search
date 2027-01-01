@@ -17,7 +17,9 @@
  *     `citation_dropped` v1.27 先例〕在本文件尚未落型——随批次 4〔conflict_resolve 回路批〕与发射
  *     侧同批落型（api.md v1.67 钉字「api.d.ts 补型与发射侧同批落」；v1.67 修复仅落 api.md、不代改
  *     镜像文件）〔2026-12-25 修复轮 2 补登记行——评审 finding：该欠账此前从头注检索不到，本行闭合
- *     检索路径〕
+ *     检索路径〕〔2026-12-31 travel 批次 4 清偿：`StageExtra.fixed?: number` 已落型（下方 StageExtra
+ *     成员 + 注释行，钉定书 §7.2）——与发射侧 conflict_resolve 真件同批落型（api.md v1.67 钉字），
+ *     欠账自此闭合〕
  *   - api.md v1.66（travel T3 批次 1 契约先行批——本批日期 2026-12-25、契约设计决定书 2026-12-26 编制；
  *     形状变更批；同批面=frontend-api.md v1.61（2026-12-26 钉正：frontend-api 修复轮终态）前端消费面登记）：AskMode +'travel'〔灰度总闸
  *     spec.travel.enabled 缺省 false——关闸期 mode=travel 服务端一律 400001=现状逐字节 G3，批次 2
@@ -254,6 +256,8 @@ export interface StageExtra {
   decision_source?: string
   /** api.md §7.2/§2.5 v1.27 finalize 越界引用剔除计数留痕：deep 轮 stage(write,done) extra 携带剔除处数（**仅 >0 时携带**，零剔除零键——键可省略不置 null，沿 v1.12 images 先例）；观测/评测判读键、前端零渲染义务（宽松 number 类型；值本身即计数无值域扩容面） */
   citation_dropped?: number
+  /** api.md §7.2 `extra` 可选键 `fixed`（v1.66 增〔§7.4 travel 序列冻结例钉〕、v1.67 补随批扩型钉注，REQ-079）：travel 轮 stage(conflict,done) 携带 {"fixed": <int>}——conflict_resolve 回路 auto-fix 修复处数（含桩轮恒 0）；观测/评测判读键、前端零渲染义务（批次 6 消费面）；宽松 number 同 citation_dropped v1.27 先例【v1.67 镜像欠账批次 4 清偿 2026-12-31（钉定书 §7.2）：api.d.ts 补型与发射侧（conflict_resolve 真件）同批落】 */
+  fixed?: number
   /** api.md v1.33 零面判定行（B19）：kb_route 三档路由留痕——值域 kb_only|kb_first|hybrid，仅 stage(rewrite,done) 携带且仅非缺省值（hybrid=灰度缺省键可省，沿 v1.12 images 先例不置 null）；前端零渲染义务（宽松 string 同 strategy/decision_source 先例，值域扩容零类型形状变更） */
   kb_route?: string
   /** api.md v1.33 零面判定行（B19）：fast 有界纠错轮标记——纠错第二趟的 stage(rewrite,done) extra 携带 correction:true（纠错轮=既有 stage 事件重复发射〔同 key 多次出现合法〕，零新事件类型）；前端零渲染义务（宽松 boolean） */

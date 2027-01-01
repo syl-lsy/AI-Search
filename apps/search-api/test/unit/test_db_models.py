@@ -245,6 +245,9 @@ def test_turns_columns():
         # M5 批次 1（0019_m5_memory / §5 v1.2，REQ-036）：incognito 列——无痕轮标志
         "incognito",
         "memory_hits",  # 0022（M6 批次 6 REQ-040）：记忆命中投影列
+        # travel 域卡独立列（0026_travel_domain_cards / 钉定书 §一 travel-OQ-16）：
+        # 按域键对象 map（与 state list 形态有意不同——批次 5 读侧 map→list 转换）
+        "travel_domain_cards",
         "started_at",
         "finished_at",
         "duration_ms",
@@ -366,6 +369,14 @@ def test_turns_excludes_later_migration_columns():
     assert memory_hits.nullable is False
     assert memory_hits.server_default is not None
     assert "false" in str(incognito.server_default.arg)
+
+    # 0026_travel_domain_cards（钉定书 §一 travel-OQ-16）：travel_domain_cards jsonb
+    # **nullable、无 default、零回填、零索引**——按域键对象 map（与 state 键 list
+    # 形态有意不同，批次 5 读侧 map→list 转换）；写侧=tools/travel/persist.py
+    travel_cards = _col(turns, "travel_domain_cards")
+    assert isinstance(travel_cards.type, JSONB)
+    assert travel_cards.nullable is True
+    assert travel_cards.server_default is None
 
 
 def test_turns_indexes():

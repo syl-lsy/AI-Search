@@ -101,7 +101,7 @@ DEFAULT_INTAKE_RULES: dict[str, list[str]] = {
         "origin::从(?P<v>[\\u4e00-\\u9fa5]{2,6}?)(?:出发|启程|走)",
         "party_size::(?P<v>\\d+)\\s*(?:位|人|大|成)",
         "duration_days::(?P<v>\\d+)\\s*天",
-        "budget::(?P<v>\\d+(?:\\.\\d+)?)\\s*(?:万|元|块|k)",
+        "budget::(?P<v>\\d+(?:\\.\\d+)?\\s*(?:万|元|块|k)|(?<=预算)\\s*\\d+(?:\\.\\d+)?)",
     ],
     "date_rules": ["travel_dates::cn_range", "travel_dates::cn_holiday"],
     "city_lexicon": [
