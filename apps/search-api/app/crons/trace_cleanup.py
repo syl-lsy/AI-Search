@@ -128,6 +128,7 @@ def _http_client(
         ),
         timeout=httpx.Timeout(_REST_TIMEOUT_S),
         transport=transport,
+        trust_env=False,  # 回环 Langfuse 调用不采纳 shell 代理环境变量
     )
 
 
